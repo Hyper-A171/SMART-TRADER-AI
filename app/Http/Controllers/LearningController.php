@@ -1,0 +1,156 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Instrument;
+use App\Models\LearningAlert;
+use App\Models\LearningExperiment;
+use App\Models\ModelVersion;
+use App\Models\PaperTrade;
+use App\Models\TradeErrorReport;
+use App\Services\Learning\ExperimentValidationService;
+use App\Services\Learning\PostTradeInvestigationService;
+use App\Services\MarketData\MarketDataService;
+use Carbon\Carbon;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Validation\Rule;
+use Illuminate\View\View;
+use InvalidArgumentException;
+
+class LearningController extends Controller
+{
+    public function index(): View
+    {
+        $user = Auth::user();
+
+        $alerts = LearningAlert::query()
+            ->where('user_id', $user->id)
+            ->with(['strategy', 'errorReport', 'experiment'])
+            ->latest('id')
+            ->limit(30)
+            ->get();
+
+        $reports = TradeErrorReport::query()
+            ->where(function ($query) use ($user): void {
+                $query->where('user_id', $user->id)
+                    ->orWhereHas('trade.portfolio', fn ($pq) => $pq->where('user_id', $user->id));
+            })
+            ->with(['trade.instrument', 'strategy'])
+            ->latest('investigated_at')
+            ->limit(30)
+            ->get();
+
+        $experiments = LearningExperiment::query()
+            ->when(! $user->isAdmin(), fn ($q) => $q->where('user_id', $user->id))
+            ->with(['strategy', 'candidateModelVersion'])
+            ->latest('id')
+            ->limit(25)
+            ->get();
+
+        $modelVersions = ModelVersion::query()
+            ->where(function ($query) use ($user): void {
+                $query->where('is_promoted', true)
+                    ->orWhereIn('id', LearningExperiment::query()
+                        ->when(! $user->isAdmin(), fn ($q) => $q->where('user_id', $user->id))
+                        ->whereNotNull('candidate_model_version_id')
+                        ->select('candidate_model_version_id'));
+            })
+            ->with('strategy')
+            ->latest('id')
+            ->limit(20)
+            ->get();
+
+        $instruments = Instrument::query()->active()->watchlist()->orderBy('symbol')->get();
+
+        return view('learning.index', [
+            'alerts' => $alerts,
+            'unreadCount' => LearningAlert::query()->where('user_id', $user->id)->where('is_read', false)->count(),
+            'reports' => $reports,
+            'experiments' => $experiments,
+            'modelVersions' => $modelVersions,
+            'instruments' => $instruments,
+        ]);
+    }
+
+    public function investigatePending(PostTradeInvestigationService $investigationService): RedirectResponse
+    {
+        $user = Auth::user();
+
+        $pendingTrades = PaperTrade::query()
+            ->whereHas('portfolio', fn ($q) => $q->where('user_id', $user->id))
+            ->whereNotIn('id', TradeErrorReport::query()->select('trade_id'))
+            ->get();
+
+        foreach ($pendingTrades as $trade) {
+            $investigationService->investigate($trade);
+        }
+
+        return redirect()->route('learning.index')->with(
+            'status',
+            sprintf('Investigated %d completed trade(s).', $pendingTrades->count())
+        );
+    }
+
+    public function validateExperiment(
+        Request $request,
+        LearningExperiment $experiment,
+        ExperimentValidationService $validationService,
+    ): RedirectResponse {
+        Gate::authorize('validate', $experiment);
+
+        $validated = $request->validate([
+            'instrument_id' => ['required', 'integer', 'exists:instruments,id'],
+            'timeframe' => ['required', 'string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
+        ]);
+
+        $instrument = Instrument::query()->findOrFail((int) $validated['instrument_id']);
+
+        try {
+            $updated = $validationService->validateOnUnseenData($experiment, $instrument, $validated['timeframe']);
+        } catch (InvalidArgumentException $e) {
+            return back()->withErrors(['experiment' => $e->getMessage()]);
+        }
+
+        return redirect()->route('learning.index')->with(
+            'status',
+            sprintf(
+                'Experiment #%d unseen validation %s.',
+                $updated->id,
+                $updated->passed_unseen_validation ? 'PASSED (awaiting manual approval)' : 'FAILED (blocked from promotion)'
+            )
+        );
+    }
+
+    public function promoteExperiment(
+        LearningExperiment $experiment,
+        ExperimentValidationService $validationService,
+    ): RedirectResponse {
+        Gate::authorize('promote', $experiment);
+
+        try {
+            $validationService->promoteExperiment($experiment);
+        } catch (InvalidArgumentException $e) {
+            return back()->withErrors(['experiment' => $e->getMessage()]);
+        }
+
+        return redirect()->route('learning.index')->with(
+            'status',
+            sprintf('Experiment #%d promoted after verified unseen validation.', $experiment->id)
+        );
+    }
+
+    public function markAlertRead(LearningAlert $alert): RedirectResponse
+    {
+        Gate::authorize('update', $alert);
+
+        $alert->update([
+            'is_read' => true,
+            'read_at' => Carbon::now(),
+        ]);
+
+        return redirect()->route('learning.index');
+    }
+}

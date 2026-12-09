@@ -1,0 +1,936 @@
+<?php
+
+namespace App\Services\Trading;
+
+use App\Enums\OrderSide;
+use App\Enums\OrderStatus;
+use App\Enums\OrderType;
+use App\Enums\PositionStatus;
+use App\Enums\TradingStyle;
+use App\Exceptions\PaperOrderRejectedException;
+use App\Jobs\InvestigateCompletedTradeJob;
+use App\Models\Instrument;
+use App\Models\PaperOrder;
+use App\Models\PaperPortfolio;
+use App\Models\PaperPosition;
+use App\Models\PaperTrade;
+use App\Models\TradeDecisionLog;
+use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use InvalidArgumentException;
+
+class ManualPaperTradingEngine
+{
+    public function __construct(
+        private readonly VirtualPortfolioService $portfolioService,
+        private readonly TransactionChargesService $chargesService,
+        private readonly RiskManagementService $riskService,
+    ) {}
+
+    /**
+     * Place and (if marketable) immediately execute a manual paper BUY or SELL order.
+     *
+     * @param  array{
+     *     instrument_id: int,
+     *     side: string|OrderSide,
+     *     order_type: string|OrderType,
+     *     trading_style: string|TradingStyle,
+     *     quantity: int,
+     *     limit_price?: float|null,
+     *     stop_loss_price?: float|null,
+     *     target_price?: float|null,
+     *     idempotency_key?: string|null,
+     *     strategy_id?: int|null,
+     *     notes?: string|null,
+     *     exit_reason?: string|null
+     * }  $payload
+     *
+     * @throws PaperOrderRejectedException
+     */
+    public function placeOrder(PaperPortfolio $portfolio, array $payload): PaperOrder
+    {
+        $side = $payload['side'] instanceof OrderSide
+            ? $payload['side']
+            : OrderSide::from(strtoupper((string) $payload['side']));
+        $orderType = $payload['order_type'] instanceof OrderType
+            ? $payload['order_type']
+            : OrderType::from(strtoupper((string) $payload['order_type']));
+        $style = $payload['trading_style'] instanceof TradingStyle
+            ? $payload['trading_style']
+            : TradingStyle::from(strtoupper((string) $payload['trading_style']));
+
+        if (! in_array($orderType, [OrderType::Market, OrderType::Limit], true)) {
+            throw new InvalidArgumentException('Manual orders currently support MARKET and LIMIT order types.');
+        }
+
+        $quantity = (int) $payload['quantity'];
+        $limitPrice = isset($payload['limit_price']) && $payload['limit_price'] !== ''
+            ? round((float) $payload['limit_price'], 4)
+            : null;
+        $stopLossPrice = isset($payload['stop_loss_price']) && $payload['stop_loss_price'] !== ''
+            ? round((float) $payload['stop_loss_price'], 4)
+            : null;
+        $targetPrice = isset($payload['target_price']) && $payload['target_price'] !== ''
+            ? round((float) $payload['target_price'], 4)
+            : null;
+        $idempotencyKey = $payload['idempotency_key'] ?? (string) Str::uuid();
+        $strategyId = isset($payload['strategy_id']) ? (int) $payload['strategy_id'] : null;
+        $notes = $payload['notes'] ?? null;
+        $exitReason = $payload['exit_reason'] ?? 'MANUAL_SELL';
+
+        $rejectedOrder = null;
+        $rejectionMessage = null;
+
+        $resultOrder = DB::transaction(function () use (
+            $portfolio,
+            $payload,
+            $side,
+            $orderType,
+            $style,
+            $quantity,
+            $limitPrice,
+            $stopLossPrice,
+            $targetPrice,
+            $idempotencyKey,
+            $strategyId,
+            $notes,
+            $exitReason,
+            &$rejectedOrder,
+            &$rejectionMessage
+        ): ?PaperOrder {
+            $lockedPortfolio = PaperPortfolio::query()
+                ->whereKey($portfolio->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $this->portfolioService->resetDailyLossTrackingIfNewDay($lockedPortfolio);
+
+            // Prevent duplicate execution for identical idempotency keys.
+            $existingOrder = PaperOrder::query()
+                ->where('idempotency_key', $idempotencyKey)
+                ->first();
+
+            if ($existingOrder !== null) {
+                return $existingOrder;
+            }
+
+            $instrument = Instrument::query()
+                ->whereKey((int) $payload['instrument_id'])
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id);
+            $requestedPrice = $orderType === OrderType::Limit && $limitPrice !== null
+                ? $limitPrice
+                : $marketPrice;
+
+            $openPosition = PaperPosition::query()
+                ->where('portfolio_id', $lockedPortfolio->id)
+                ->where('instrument_id', $instrument->id)
+                ->where('trading_style', $style->value)
+                ->where('status', PositionStatus::Open->value)
+                ->lockForUpdate()
+                ->first();
+
+            $execSim = $this->chargesService->simulateExecutionPrice(
+                side: $side,
+                orderType: $orderType,
+                marketPrice: $marketPrice,
+                quantity: max(1, $quantity),
+                limitPrice: $limitPrice,
+            );
+
+            $chargesPreview = $this->chargesService->calculateCharges(
+                side: $side,
+                style: $style,
+                executedPrice: $execSim['executed_price'],
+                quantity: max(1, $quantity),
+            );
+
+            $riskResult = $this->riskService->validateOrder(
+                portfolio: $lockedPortfolio,
+                instrument: $instrument,
+                side: $side,
+                orderType: $orderType,
+                style: $style,
+                quantity: $quantity,
+                referencePrice: $marketPrice,
+                limitPrice: $limitPrice,
+                stopLossPrice: $stopLossPrice,
+                targetPrice: $targetPrice,
+                requiredNetCash: $chargesPreview['net_value'],
+                openPosition: $openPosition,
+                estimatedEntryCharges: $chargesPreview['total_charges'],
+                estimatedEntrySlippage: $execSim['slippage_amount'],
+            );
+
+            $now = Carbon::now();
+
+            if (! $riskResult['passed']) {
+                $rejectedOrder = PaperOrder::query()->create([
+                    'portfolio_id' => $lockedPortfolio->id,
+                    'instrument_id' => $instrument->id,
+                    'strategy_id' => $strategyId,
+                    'idempotency_key' => $idempotencyKey,
+                    'execution_mode' => 'PAPER',
+                    'side' => $side->value,
+                    'order_type' => $orderType->value,
+                    'trading_style' => $style->value,
+                    'quantity' => max(1, $quantity),
+                    'filled_quantity' => 0,
+                    'limit_price' => $limitPrice,
+                    'stop_loss_price' => $stopLossPrice,
+                    'target_price' => $targetPrice,
+                    'requested_price' => $requestedPrice,
+                    'status' => OrderStatus::Rejected->value,
+                    'rejection_reason' => $riskResult['reason'],
+                    'notes' => $notes,
+                    'placed_at' => $now,
+                ]);
+
+                TradeDecisionLog::query()->create([
+                    'portfolio_id' => $lockedPortfolio->id,
+                    'instrument_id' => $instrument->id,
+                    'order_id' => $rejectedOrder->id,
+                    'position_id' => $openPosition?->id,
+                    'strategy_id' => $strategyId,
+                    'event_type' => 'RISK_CHECK_FAILED',
+                    'decision' => 'REJECTED',
+                    'reason' => $riskResult['reason'],
+                    'risk_snapshot' => $riskResult['snapshot'],
+                    'charges_snapshot' => $chargesPreview,
+                    'market_snapshot' => [
+                        'symbol' => $instrument->symbol,
+                        'last_price' => $marketPrice,
+                        'is_demo_data' => (bool) $instrument->is_demo_data,
+                    ],
+                    'logged_at' => $now,
+                ]);
+
+                $rejectionMessage = $riskResult['reason'] ?? 'Order rejected by risk management.';
+
+                return null;
+            }
+
+            $isImmediatelyMarketable = $orderType === OrderType::Market
+                || ($side === OrderSide::Buy && $limitPrice !== null && $limitPrice >= $marketPrice)
+                || ($side === OrderSide::Sell && $limitPrice !== null && $limitPrice <= $marketPrice);
+
+            if (! $isImmediatelyMarketable) {
+                return $this->createOpenLimitOrder(
+                    portfolio: $lockedPortfolio,
+                    instrument: $instrument,
+                    side: $side,
+                    style: $style,
+                    quantity: $quantity,
+                    limitPrice: (float) $limitPrice,
+                    stopLossPrice: $stopLossPrice,
+                    targetPrice: $targetPrice,
+                    chargesPreview: $chargesPreview,
+                    riskSnapshot: $riskResult['snapshot'],
+                    idempotencyKey: $idempotencyKey,
+                    strategyId: $strategyId,
+                    notes: $notes,
+                    now: $now,
+                );
+            }
+
+            if ($side === OrderSide::Buy) {
+                return $this->executeBuyFill(
+                    portfolio: $lockedPortfolio,
+                    instrument: $instrument,
+                    orderType: $orderType,
+                    style: $style,
+                    quantity: $quantity,
+                    limitPrice: $limitPrice,
+                    stopLossPrice: (float) $stopLossPrice,
+                    targetPrice: $targetPrice,
+                    requestedPrice: $requestedPrice,
+                    execSim: $execSim,
+                    charges: $chargesPreview,
+                    riskSnapshot: $riskResult['snapshot'],
+                    openPosition: $openPosition,
+                    idempotencyKey: $idempotencyKey,
+                    strategyId: $strategyId,
+                    notes: $notes,
+                    now: $now,
+                );
+            }
+
+            return $this->executeSellFill(
+                portfolio: $lockedPortfolio,
+                instrument: $instrument,
+                orderType: $orderType,
+                style: $style,
+                quantity: $quantity,
+                limitPrice: $limitPrice,
+                requestedPrice: $requestedPrice,
+                execSim: $execSim,
+                charges: $chargesPreview,
+                riskSnapshot: $riskResult['snapshot'],
+                openPosition: $openPosition,
+                idempotencyKey: $idempotencyKey,
+                strategyId: $strategyId,
+                notes: $notes,
+                exitReason: $exitReason,
+                now: $now,
+            );
+        });
+
+        if ($rejectedOrder !== null) {
+            throw new PaperOrderRejectedException((string) $rejectionMessage, $rejectedOrder);
+        }
+
+        return $resultOrder;
+    }
+
+    /**
+     * Cancel an OPEN pending limit order and release any reserved virtual cash.
+     */
+    public function cancelOrder(PaperOrder $order): PaperOrder
+    {
+        return DB::transaction(function () use ($order): PaperOrder {
+            $lockedOrder = PaperOrder::query()
+                ->whereKey($order->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($lockedOrder->status !== OrderStatus::Open) {
+                throw new InvalidArgumentException('Only OPEN orders can be cancelled.');
+            }
+
+            $lockedPortfolio = PaperPortfolio::query()
+                ->whereKey($lockedOrder->portfolio_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($lockedOrder->side === OrderSide::Buy) {
+                $reservedToRelease = min((float) $lockedOrder->net_value, (float) $lockedPortfolio->reserved_cash);
+                $lockedPortfolio->reserved_cash = round((float) $lockedPortfolio->reserved_cash - $reservedToRelease, 4);
+                $lockedPortfolio->available_cash = round((float) $lockedPortfolio->available_cash + $reservedToRelease, 4);
+                $lockedPortfolio->save();
+            }
+
+            $now = Carbon::now();
+            $lockedOrder->status = OrderStatus::Cancelled->value;
+            $lockedOrder->cancelled_at = $now;
+            $lockedOrder->save();
+
+            TradeDecisionLog::query()->create([
+                'portfolio_id' => $lockedPortfolio->id,
+                'instrument_id' => $lockedOrder->instrument_id,
+                'order_id' => $lockedOrder->id,
+                'event_type' => 'ORDER_CANCELLED',
+                'decision' => 'CANCELLED',
+                'reason' => 'Manual order cancellation by user.',
+                'logged_at' => $now,
+            ]);
+
+            return $lockedOrder->fresh();
+        });
+    }
+
+    /**
+     * Fill a previously OPEN limit order when the simulated or market price crosses its limit price.
+     */
+    public function fillOpenLimitOrder(PaperOrder $order, ?float $overrideMarketPrice = null): PaperOrder
+    {
+        return DB::transaction(function () use ($order, $overrideMarketPrice): PaperOrder {
+            $lockedOrder = PaperOrder::query()
+                ->whereKey($order->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($lockedOrder->status !== OrderStatus::Open) {
+                throw new InvalidArgumentException('Only OPEN limit orders can be filled.');
+            }
+
+            $lockedPortfolio = PaperPortfolio::query()
+                ->whereKey($lockedOrder->portfolio_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $instrument = Instrument::query()
+                ->whereKey($lockedOrder->instrument_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $marketPrice = $overrideMarketPrice ?? $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id);
+            $limitPrice = (float) $lockedOrder->limit_price;
+            $side = $lockedOrder->side;
+            $style = $lockedOrder->trading_style;
+
+            $canFill = ($side === OrderSide::Buy && $marketPrice <= $limitPrice)
+                || ($side === OrderSide::Sell && $marketPrice >= $limitPrice);
+
+            if (! $canFill) {
+                throw new InvalidArgumentException(
+                    sprintf('Market price ₹%.2f has not reached limit price ₹%.2f.', $marketPrice, $limitPrice)
+                );
+            }
+
+            if ($side === OrderSide::Buy) {
+                $reservedRelease = min((float) $lockedOrder->net_value, (float) $lockedPortfolio->reserved_cash);
+                $lockedPortfolio->reserved_cash = round((float) $lockedPortfolio->reserved_cash - $reservedRelease, 4);
+                $lockedPortfolio->available_cash = round((float) $lockedPortfolio->available_cash + $reservedRelease, 4);
+                $lockedPortfolio->save();
+            }
+
+            $execSim = $this->chargesService->simulateExecutionPrice(
+                side: $side,
+                orderType: OrderType::Limit,
+                marketPrice: $marketPrice,
+                quantity: $lockedOrder->quantity,
+                limitPrice: $limitPrice,
+            );
+
+            $charges = $this->chargesService->calculateCharges(
+                side: $side,
+                style: $style,
+                executedPrice: $execSim['executed_price'],
+                quantity: $lockedOrder->quantity,
+            );
+
+            $openPosition = PaperPosition::query()
+                ->where('portfolio_id', $lockedPortfolio->id)
+                ->where('instrument_id', $instrument->id)
+                ->where('trading_style', $style->value)
+                ->where('status', PositionStatus::Open->value)
+                ->lockForUpdate()
+                ->first();
+
+            $now = Carbon::now();
+
+            if ($side === OrderSide::Buy) {
+                $riskResult = $this->riskService->validateOrder(
+                    portfolio: $lockedPortfolio,
+                    instrument: $instrument,
+                    side: $side,
+                    orderType: OrderType::Limit,
+                    style: $style,
+                    quantity: $lockedOrder->quantity,
+                    referencePrice: $marketPrice,
+                    limitPrice: $limitPrice,
+                    stopLossPrice: $lockedOrder->stop_loss_price !== null ? (float) $lockedOrder->stop_loss_price : null,
+                    targetPrice: $lockedOrder->target_price !== null ? (float) $lockedOrder->target_price : null,
+                    requiredNetCash: $charges['net_value'],
+                    openPosition: $openPosition,
+                    estimatedEntryCharges: $charges['total_charges'],
+                    estimatedEntrySlippage: $execSim['slippage_amount'],
+                    excludeOrderId: $lockedOrder->id,
+                );
+
+                if (! $riskResult['passed']) {
+                    throw new InvalidArgumentException($riskResult['reason'] ?? 'Risk validation failed for BUY limit fill.');
+                }
+
+                return $this->applyBuyFillToExistingOrder(
+                    order: $lockedOrder,
+                    portfolio: $lockedPortfolio,
+                    instrument: $instrument,
+                    style: $style,
+                    stopLossPrice: (float) $lockedOrder->stop_loss_price,
+                    targetPrice: $lockedOrder->target_price !== null ? (float) $lockedOrder->target_price : null,
+                    execSim: $execSim,
+                    charges: $charges,
+                    openPosition: $openPosition,
+                    now: $now,
+                    riskSnapshot: $riskResult['snapshot'],
+                );
+            }
+
+            if ($openPosition === null || $openPosition->quantity < $lockedOrder->quantity) {
+                throw new InvalidArgumentException('Insufficient open position quantity to fill SELL limit order.');
+            }
+
+            return $this->applySellFillToExistingOrder(
+                order: $lockedOrder,
+                portfolio: $lockedPortfolio,
+                instrument: $instrument,
+                style: $style,
+                execSim: $execSim,
+                charges: $charges,
+                openPosition: $openPosition,
+                exitReason: 'LIMIT_SELL',
+                now: $now,
+            );
+        });
+    }
+
+    /**
+     * Persist an OPEN non-marketable limit order (reserving cash for BUY orders).
+     *
+     * @param  array<string, float>  $chargesPreview
+     * @param  array<string, mixed>  $riskSnapshot
+     */
+    private function createOpenLimitOrder(
+        PaperPortfolio $portfolio,
+        Instrument $instrument,
+        OrderSide $side,
+        TradingStyle $style,
+        int $quantity,
+        float $limitPrice,
+        ?float $stopLossPrice,
+        ?float $targetPrice,
+        array $chargesPreview,
+        array $riskSnapshot,
+        string $idempotencyKey,
+        ?int $strategyId,
+        ?string $notes,
+        Carbon $now,
+    ): PaperOrder {
+        if ($side === OrderSide::Buy) {
+            $portfolio->available_cash = round((float) $portfolio->available_cash - $chargesPreview['net_value'], 4);
+            $portfolio->reserved_cash = round((float) $portfolio->reserved_cash + $chargesPreview['net_value'], 4);
+            $portfolio->save();
+        }
+
+        $order = PaperOrder::query()->create([
+            'portfolio_id' => $portfolio->id,
+            'instrument_id' => $instrument->id,
+            'strategy_id' => $strategyId,
+            'idempotency_key' => $idempotencyKey,
+            'execution_mode' => 'PAPER',
+            'side' => $side->value,
+            'order_type' => OrderType::Limit->value,
+            'trading_style' => $style->value,
+            'quantity' => $quantity,
+            'filled_quantity' => 0,
+            'limit_price' => $limitPrice,
+            'stop_loss_price' => $stopLossPrice,
+            'target_price' => $targetPrice,
+            'requested_price' => $limitPrice,
+            'brokerage' => $chargesPreview['brokerage'],
+            'taxes_and_charges' => $chargesPreview['taxes_and_charges'],
+            'total_charges' => $chargesPreview['total_charges'],
+            'gross_value' => $chargesPreview['gross_value'],
+            'net_value' => $chargesPreview['net_value'],
+            'status' => OrderStatus::Open->value,
+            'notes' => $notes,
+            'placed_at' => $now,
+        ]);
+
+        TradeDecisionLog::query()->create([
+            'portfolio_id' => $portfolio->id,
+            'instrument_id' => $instrument->id,
+            'order_id' => $order->id,
+            'strategy_id' => $strategyId,
+            'event_type' => 'LIMIT_ORDER_OPENED',
+            'decision' => 'APPROVED',
+            'reason' => sprintf('LIMIT %s order placed at ₹%.2f (current LTP ₹%.2f).', $side->value, $limitPrice, (float) $instrument->last_price),
+            'risk_snapshot' => $riskSnapshot,
+            'charges_snapshot' => $chargesPreview,
+            'market_snapshot' => [
+                'symbol' => $instrument->symbol,
+                'last_price' => (float) $instrument->last_price,
+                'is_demo_data' => (bool) $instrument->is_demo_data,
+            ],
+            'logged_at' => $now,
+        ]);
+
+        return $order;
+    }
+
+    /**
+     * Create and immediately fill a BUY order.
+     *
+     * @param  array{executed_price: float, slippage_per_unit: float, slippage_amount: float}  $execSim
+     * @param  array<string, float>  $charges
+     * @param  array<string, mixed>  $riskSnapshot
+     */
+    private function executeBuyFill(
+        PaperPortfolio $portfolio,
+        Instrument $instrument,
+        OrderType $orderType,
+        TradingStyle $style,
+        int $quantity,
+        ?float $limitPrice,
+        float $stopLossPrice,
+        ?float $targetPrice,
+        float $requestedPrice,
+        array $execSim,
+        array $charges,
+        array $riskSnapshot,
+        ?PaperPosition $openPosition,
+        string $idempotencyKey,
+        ?int $strategyId,
+        ?string $notes,
+        Carbon $now,
+    ): PaperOrder {
+        $order = PaperOrder::query()->create([
+            'portfolio_id' => $portfolio->id,
+            'instrument_id' => $instrument->id,
+            'strategy_id' => $strategyId,
+            'idempotency_key' => $idempotencyKey,
+            'execution_mode' => 'PAPER',
+            'side' => OrderSide::Buy->value,
+            'order_type' => $orderType->value,
+            'trading_style' => $style->value,
+            'quantity' => $quantity,
+            'filled_quantity' => 0,
+            'limit_price' => $limitPrice,
+            'stop_loss_price' => $stopLossPrice,
+            'target_price' => $targetPrice,
+            'requested_price' => $requestedPrice,
+            'status' => OrderStatus::Pending->value,
+            'notes' => $notes,
+            'placed_at' => $now,
+        ]);
+
+        return $this->applyBuyFillToExistingOrder(
+            order: $order,
+            portfolio: $portfolio,
+            instrument: $instrument,
+            style: $style,
+            stopLossPrice: $stopLossPrice,
+            targetPrice: $targetPrice,
+            execSim: $execSim,
+            charges: $charges,
+            openPosition: $openPosition,
+            now: $now,
+            riskSnapshot: $riskSnapshot,
+        );
+    }
+
+    /**
+     * Apply BUY execution updates to order, position, portfolio balances, and audit logs.
+     *
+     * @param  array{executed_price: float, slippage_per_unit: float, slippage_amount: float}  $execSim
+     * @param  array<string, float>  $charges
+     * @param  array<string, mixed>|null  $riskSnapshot
+     */
+    private function applyBuyFillToExistingOrder(
+        PaperOrder $order,
+        PaperPortfolio $portfolio,
+        Instrument $instrument,
+        TradingStyle $style,
+        float $stopLossPrice,
+        ?float $targetPrice,
+        array $execSim,
+        array $charges,
+        ?PaperPosition $openPosition,
+        Carbon $now,
+        ?array $riskSnapshot = null,
+    ): PaperOrder {
+        $executedPrice = $execSim['executed_price'];
+        $grossValue = $charges['gross_value'];
+        $totalCharges = $charges['total_charges'];
+        $netDebit = $charges['net_value'];
+
+        $order->filled_quantity = $order->quantity;
+        $order->executed_price = $executedPrice;
+        $order->slippage_amount = $execSim['slippage_amount'];
+        $order->brokerage = $charges['brokerage'];
+        $order->taxes_and_charges = $charges['taxes_and_charges'];
+        $order->total_charges = $totalCharges;
+        $order->gross_value = $grossValue;
+        $order->net_value = $netDebit;
+        $order->status = OrderStatus::Filled->value;
+        $order->executed_at = $now;
+        $order->save();
+
+        $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id);
+
+        if ($openPosition !== null) {
+            $newQuantity = $openPosition->quantity + $order->quantity;
+            $newInvested = DecimalMath::add((float) $openPosition->invested_value, $grossValue);
+            $avgEntry = DecimalMath::div($newInvested, $newQuantity);
+
+            $openPosition->quantity = $newQuantity;
+            $openPosition->average_entry_price = $avgEntry;
+            $openPosition->invested_value = $newInvested;
+            $openPosition->stop_loss_price = $stopLossPrice;
+            if ($targetPrice !== null) {
+                $openPosition->target_price = $targetPrice;
+            }
+            $openPosition->current_price = $marketPrice;
+            $openPosition->total_charges = DecimalMath::add((float) $openPosition->total_charges, $totalCharges);
+            $openPosition->unrealised_pnl = DecimalMath::mul(DecimalMath::sub($marketPrice, $avgEntry), $newQuantity);
+            $openPosition->save();
+        } else {
+            $openPosition = PaperPosition::query()->create([
+                'portfolio_id' => $portfolio->id,
+                'instrument_id' => $instrument->id,
+                'strategy_id' => $order->strategy_id,
+                'trading_style' => $style->value,
+                'side' => 'LONG',
+                'quantity' => $order->quantity,
+                'average_entry_price' => $executedPrice,
+                'invested_value' => $grossValue,
+                'stop_loss_price' => $stopLossPrice,
+                'target_price' => $targetPrice,
+                'current_price' => $marketPrice,
+                'unrealised_pnl' => DecimalMath::mul(DecimalMath::sub($marketPrice, $executedPrice), $order->quantity),
+                'realised_pnl' => 0.0000,
+                'total_charges' => $totalCharges,
+                'status' => PositionStatus::Open->value,
+                'opened_at' => $now,
+            ]);
+        }
+
+        $portfolio->available_cash = DecimalMath::sub((float) $portfolio->available_cash, $netDebit);
+        $portfolio->total_charges = DecimalMath::add((float) $portfolio->total_charges, $totalCharges);
+        $this->recomputePortfolioAggregateBalances($portfolio);
+
+        TradeDecisionLog::query()->create([
+            'portfolio_id' => $portfolio->id,
+            'instrument_id' => $instrument->id,
+            'order_id' => $order->id,
+            'position_id' => $openPosition->id,
+            'strategy_id' => $order->strategy_id,
+            'event_type' => 'ORDER_FILLED',
+            'decision' => 'EXECUTED',
+            'reason' => sprintf(
+                'Paper BUY %d %s (%s) filled at ₹%.2f (SL ₹%.2f).',
+                $order->quantity,
+                $instrument->symbol,
+                $style->value,
+                $executedPrice,
+                $stopLossPrice
+            ),
+            'risk_snapshot' => $riskSnapshot,
+            'charges_snapshot' => $charges,
+            'market_snapshot' => [
+                'symbol' => $instrument->symbol,
+                'last_price' => $marketPrice,
+                'slippage_amount' => $execSim['slippage_amount'],
+                'is_demo_data' => (bool) $instrument->is_demo_data,
+            ],
+            'logged_at' => $now,
+        ]);
+
+        return $order->fresh();
+    }
+
+    /**
+     * Create and immediately fill a SELL order.
+     *
+     * @param  array{executed_price: float, slippage_per_unit: float, slippage_amount: float}  $execSim
+     * @param  array<string, float>  $charges
+     * @param  array<string, mixed>  $riskSnapshot
+     */
+    private function executeSellFill(
+        PaperPortfolio $portfolio,
+        Instrument $instrument,
+        OrderType $orderType,
+        TradingStyle $style,
+        int $quantity,
+        ?float $limitPrice,
+        float $requestedPrice,
+        array $execSim,
+        array $charges,
+        array $riskSnapshot,
+        PaperPosition $openPosition,
+        string $idempotencyKey,
+        ?int $strategyId,
+        ?string $notes,
+        string $exitReason,
+        Carbon $now,
+    ): PaperOrder {
+        $order = PaperOrder::query()->create([
+            'portfolio_id' => $portfolio->id,
+            'instrument_id' => $instrument->id,
+            'strategy_id' => $strategyId,
+            'idempotency_key' => $idempotencyKey,
+            'execution_mode' => 'PAPER',
+            'side' => OrderSide::Sell->value,
+            'order_type' => $orderType->value,
+            'trading_style' => $style->value,
+            'quantity' => $quantity,
+            'filled_quantity' => 0,
+            'limit_price' => $limitPrice,
+            'stop_loss_price' => $openPosition->stop_loss_price,
+            'target_price' => $openPosition->target_price,
+            'requested_price' => $requestedPrice,
+            'status' => OrderStatus::Pending->value,
+            'notes' => $notes,
+            'placed_at' => $now,
+        ]);
+
+        return $this->applySellFillToExistingOrder(
+            order: $order,
+            portfolio: $portfolio,
+            instrument: $instrument,
+            style: $style,
+            execSim: $execSim,
+            charges: $charges,
+            openPosition: $openPosition,
+            exitReason: $exitReason,
+            now: $now,
+            riskSnapshot: $riskSnapshot,
+        );
+    }
+
+    /**
+     * Apply SELL execution updates to order, position, trade history, portfolio balances, and audit logs.
+     *
+     * @param  array{executed_price: float, slippage_per_unit: float, slippage_amount: float}  $execSim
+     * @param  array<string, float>  $charges
+     * @param  array<string, mixed>|null  $riskSnapshot
+     */
+    private function applySellFillToExistingOrder(
+        PaperOrder $order,
+        PaperPortfolio $portfolio,
+        Instrument $instrument,
+        TradingStyle $style,
+        array $execSim,
+        array $charges,
+        PaperPosition $openPosition,
+        string $exitReason,
+        Carbon $now,
+        ?array $riskSnapshot = null,
+    ): PaperOrder {
+        $sellQty = $order->quantity;
+        $executedPrice = $execSim['executed_price'];
+        $grossSaleValue = $charges['gross_value'];
+        $sellCharges = $charges['total_charges'];
+        $netCredit = $charges['net_value'];
+
+        $proportionClosed = $sellQty / $openPosition->quantity;
+        $entryCostClosed = round((float) $openPosition->invested_value * $proportionClosed, 4);
+        $entryChargesClosed = round((float) $openPosition->total_charges * $proportionClosed, 4);
+
+        $grossPnl = round($grossSaleValue - $entryCostClosed, 4);
+        $combinedTradeCharges = round($entryChargesClosed + $sellCharges, 4);
+        $netPnl = round($grossPnl - $combinedTradeCharges, 4);
+        $returnPct = $entryCostClosed > 0
+            ? round(($netPnl / $entryCostClosed) * 100.0, 4)
+            : 0.0;
+
+        $order->filled_quantity = $sellQty;
+        $order->executed_price = $executedPrice;
+        $order->slippage_amount = $execSim['slippage_amount'];
+        $order->brokerage = $charges['brokerage'];
+        $order->taxes_and_charges = $charges['taxes_and_charges'];
+        $order->total_charges = $sellCharges;
+        $order->gross_value = $grossSaleValue;
+        $order->net_value = $netCredit;
+        $order->status = OrderStatus::Filled->value;
+        $order->executed_at = $now;
+        $order->save();
+
+        $buyOrder = PaperOrder::query()
+            ->where('portfolio_id', $portfolio->id)
+            ->where('instrument_id', $instrument->id)
+            ->where('side', OrderSide::Buy->value)
+            ->where('trading_style', $style->value)
+            ->where('status', OrderStatus::Filled->value)
+            ->latest('executed_at')
+            ->first();
+
+        $holdingSeconds = max(0, (int) $openPosition->opened_at->diffInSeconds($now));
+
+        $trade = PaperTrade::query()->create([
+            'portfolio_id' => $portfolio->id,
+            'instrument_id' => $instrument->id,
+            'position_id' => $openPosition->id,
+            'buy_order_id' => $buyOrder?->id,
+            'sell_order_id' => $order->id,
+            'strategy_id' => $order->strategy_id ?? $openPosition->strategy_id,
+            'trading_style' => $style->value,
+            'quantity' => $sellQty,
+            'entry_price' => $openPosition->average_entry_price,
+            'exit_price' => $executedPrice,
+            'stop_loss_price' => $openPosition->stop_loss_price,
+            'target_price' => $openPosition->target_price,
+            'gross_pnl' => $grossPnl,
+            'total_charges' => $combinedTradeCharges,
+            'net_pnl' => $netPnl,
+            'return_pct' => $returnPct,
+            'holding_seconds' => $holdingSeconds,
+            'exit_reason' => $exitReason,
+            'entered_at' => $openPosition->opened_at,
+            'exited_at' => $now,
+        ]);
+
+        $remainingQty = $openPosition->quantity - $sellQty;
+        $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id);
+
+        $openPosition->realised_pnl = DecimalMath::add((float) $openPosition->realised_pnl, $netPnl);
+        if ($remainingQty <= 0) {
+            $openPosition->quantity = 0;
+            $openPosition->invested_value = 0.0000;
+            $openPosition->total_charges = 0.0000;
+            $openPosition->unrealised_pnl = 0.0000;
+            $openPosition->current_price = $marketPrice;
+            $openPosition->status = PositionStatus::Closed->value;
+            $openPosition->closed_at = $now;
+        } else {
+            $openPosition->quantity = $remainingQty;
+            $openPosition->invested_value = DecimalMath::sub((float) $openPosition->invested_value, $entryCostClosed);
+            $openPosition->total_charges = DecimalMath::sub((float) $openPosition->total_charges, $entryChargesClosed);
+            $openPosition->current_price = $marketPrice;
+            $openPosition->unrealised_pnl = DecimalMath::mul(DecimalMath::sub($marketPrice, (float) $openPosition->average_entry_price), $remainingQty);
+        }
+        $openPosition->save();
+
+        $portfolio->available_cash = DecimalMath::add((float) $portfolio->available_cash, $netCredit);
+        $portfolio->realised_pnl = DecimalMath::add((float) $portfolio->realised_pnl, $netPnl);
+        $portfolio->daily_realised_pnl = DecimalMath::add((float) $portfolio->daily_realised_pnl, $netPnl);
+        $portfolio->total_charges = DecimalMath::add((float) $portfolio->total_charges, $sellCharges);
+        $this->recomputePortfolioAggregateBalances($portfolio);
+
+        TradeDecisionLog::query()->create([
+            'portfolio_id' => $portfolio->id,
+            'instrument_id' => $instrument->id,
+            'order_id' => $order->id,
+            'position_id' => $openPosition->id,
+            'trade_id' => $trade->id,
+            'strategy_id' => $order->strategy_id ?? $openPosition->strategy_id,
+            'event_type' => $remainingQty <= 0 ? 'POSITION_CLOSED' : 'ORDER_FILLED',
+            'decision' => 'EXECUTED',
+            'reason' => sprintf(
+                'Paper SELL %d %s (%s) filled at ₹%.2f. Net P&L: ₹%.2f (Charges ₹%.2f).',
+                $sellQty,
+                $instrument->symbol,
+                $style->value,
+                $executedPrice,
+                $netPnl,
+                $combinedTradeCharges
+            ),
+            'risk_snapshot' => $riskSnapshot,
+            'charges_snapshot' => $charges,
+            'market_snapshot' => [
+                'symbol' => $instrument->symbol,
+                'last_price' => $marketPrice,
+                'slippage_amount' => $execSim['slippage_amount'],
+                'is_demo_data' => (bool) $instrument->is_demo_data,
+            ],
+            'logged_at' => $now,
+        ]);
+
+        InvestigateCompletedTradeJob::dispatch($trade->id)->afterCommit();
+
+        return $order->fresh();
+    }
+
+    /**
+     * Recompute invested capital, unrealised P&L, and virtual balance from open positions.
+     */
+    private function recomputePortfolioAggregateBalances(PaperPortfolio $portfolio): void
+    {
+        $openPositions = PaperPosition::query()
+            ->where('portfolio_id', $portfolio->id)
+            ->where('status', PositionStatus::Open->value)
+            ->get();
+
+        $invested = 0.0;
+        $unrealised = 0.0;
+
+        foreach ($openPositions as $pos) {
+            $invested += (float) $pos->invested_value;
+            $unrealised += (float) $pos->unrealised_pnl;
+        }
+
+        $portfolio->invested_capital = round($invested, 4);
+        $portfolio->unrealised_pnl = round($unrealised, 4);
+        $portfolio->virtual_balance = round(
+            (float) $portfolio->available_cash
+            + (float) $portfolio->reserved_cash
+            + $invested,
+            4
+        );
+        $portfolio->save();
+    }
+}

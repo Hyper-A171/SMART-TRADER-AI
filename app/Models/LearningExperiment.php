@@ -1,0 +1,61 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+#[Fillable([
+    'user_id',
+    'strategy_id',
+    'baseline_model_version_id',
+    'candidate_model_version_id',
+    'title',
+    'status',
+    'hypothesis',
+    'proposed_changes_json',
+    'validation_results_json',
+    'passed_unseen_validation',
+    'requires_manual_approval',
+    'validated_at',
+])]
+class LearningExperiment extends Model
+{
+    use HasFactory;
+
+    /**
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'proposed_changes_json' => 'array',
+            'validation_results_json' => 'array',
+            'passed_unseen_validation' => 'boolean',
+            'requires_manual_approval' => 'boolean',
+            'validated_at' => 'datetime',
+        ];
+    }
+
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function strategy(): BelongsTo
+    {
+        return $this->belongsTo(TradingStrategy::class, 'strategy_id');
+    }
+
+    public function baselineModelVersion(): BelongsTo
+    {
+        return $this->belongsTo(ModelVersion::class, 'baseline_model_version_id');
+    }
+
+    public function candidateModelVersion(): BelongsTo
+    {
+        return $this->belongsTo(ModelVersion::class, 'candidate_model_version_id');
+    }
+}

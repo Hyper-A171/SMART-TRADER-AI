@@ -1,0 +1,478 @@
+<?php
+
+namespace App\Services\MarketData;
+
+use App\Models\Instrument;
+use App\Models\MarketCandle;
+use App\Models\TechnicalIndicator;
+use App\Services\Math\StatisticsMathService;
+use App\Services\Math\TechnicalIndicatorService;
+use Carbon\Carbon;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+
+class MarketDataService
+{
+    public const SUPPORTED_TIMEFRAMES = ['5m', '15m', '1h', '1d'];
+
+    public function __construct(
+        private readonly TechnicalIndicatorService $indicatorService,
+        private readonly StatisticsMathService $statsService,
+    ) {}
+
+    /**
+     * Import real or user-supplied OHLCV CSV candles into historical storage.
+     *
+     * Expected header columns (case-insensitive): time|candle_time|date, open, high, low, close, volume
+     *
+     * @return array{imported: int, skipped: int}
+     */
+    public function importCsvCandles(
+        Instrument $instrument,
+        string $timeframe,
+        string $csvContent,
+        string $source = 'csv_upload',
+        bool $isDemo = false,
+    ): array {
+        $this->assertValidTimeframe($timeframe);
+
+        $lines = preg_split('/\r\n|\r|\n/', trim($csvContent)) ?: [];
+        if (count($lines) < 2) {
+            throw new InvalidArgumentException('CSV must contain a header row and at least one OHLCV candle row.');
+        }
+
+        $header = array_map(
+            fn (string $col): string => strtolower(trim($col)),
+            str_getcsv(array_shift($lines))
+        );
+
+        $timeCol = $this->findColumnIndex($header, ['candle_time', 'timestamp', 'datetime', 'date', 'time']);
+        $openCol = $this->findColumnIndex($header, ['open', 'o']);
+        $highCol = $this->findColumnIndex($header, ['high', 'h']);
+        $lowCol = $this->findColumnIndex($header, ['low', 'l']);
+        $closeCol = $this->findColumnIndex($header, ['close', 'c']);
+        $volCol = $this->findColumnIndex($header, ['volume', 'vol', 'v'], required: false);
+
+        $rowsToUpsert = [];
+        $skipped = 0;
+        $now = Carbon::now();
+        $latestClose = null;
+        $latestTime = null;
+
+        foreach ($lines as $line) {
+            if (trim($line) === '') {
+                continue;
+            }
+
+            $cols = str_getcsv($line);
+            if (! isset($cols[$timeCol], $cols[$openCol], $cols[$highCol], $cols[$lowCol], $cols[$closeCol])) {
+                $skipped++;
+
+                continue;
+            }
+
+            try {
+                $candleTime = Carbon::parse(trim((string) $cols[$timeCol]));
+            } catch (\Throwable) {
+                $skipped++;
+
+                continue;
+            }
+
+            $open = (float) $cols[$openCol];
+            $high = (float) $cols[$highCol];
+            $low = (float) $cols[$lowCol];
+            $close = (float) $cols[$closeCol];
+            $volume = $volCol !== null && isset($cols[$volCol]) ? max(0, (int) $cols[$volCol]) : 0;
+
+            if ($open <= 0.0 || $high <= 0.0 || $low <= 0.0 || $close <= 0.0 || $high < $low || $high < max($open, $close) || $low > min($open, $close)) {
+                $skipped++;
+
+                continue;
+            }
+
+            $candleTimeStr = $candleTime->format('Y-m-d H:i:s');
+            $rowsToUpsert[] = [
+                'instrument_id' => $instrument->id,
+                'timeframe' => $timeframe,
+                'candle_time' => $candleTimeStr,
+                'open' => round($open, 4),
+                'high' => round($high, 4),
+                'low' => round($low, 4),
+                'close' => round($close, 4),
+                'volume' => $volume,
+                'source' => $source,
+                'is_demo' => $isDemo,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+
+            if ($latestTime === null || $candleTime->greaterThan($latestTime)) {
+                $latestTime = $candleTime;
+                $latestClose = $close;
+            }
+        }
+
+        if ($rowsToUpsert === []) {
+            throw new InvalidArgumentException('No valid OHLCV rows were found in the uploaded CSV.');
+        }
+
+        DB::transaction(function () use ($rowsToUpsert, $instrument, $latestClose, $latestTime, $isDemo): void {
+            foreach (array_chunk($rowsToUpsert, 250) as $chunk) {
+                MarketCandle::query()->upsert(
+                    $chunk,
+                    ['instrument_id', 'timeframe', 'candle_time'],
+                    ['open', 'high', 'low', 'close', 'volume', 'source', 'is_demo', 'updated_at']
+                );
+            }
+
+            if ($latestClose !== null && $latestTime !== null) {
+                $instrument->update([
+                    'last_price' => round($latestClose, 4),
+                    'is_demo_data' => $isDemo,
+                    'price_updated_at' => $latestTime,
+                ]);
+            }
+        });
+
+        return [
+            'imported' => count($rowsToUpsert),
+            'skipped' => $skipped,
+        ];
+    }
+
+    /**
+     * Generate clearly tagged simulated demo historical candles anchored to the instrument's demo LTP.
+     * Note: Used strictly as clearly labeled DEMO DATA when no real historical CSV has been imported.
+     */
+    public function seedDemoCandles(Instrument $instrument, string $timeframe = '1d', int $bars = 90): int
+    {
+        $this->assertValidTimeframe($timeframe);
+
+        $anchorClose = max(5.0, (float) ($instrument->last_price ?? 100.0));
+        $stepMinutes = match ($timeframe) {
+            '5m' => 5,
+            '15m' => 15,
+            '1h' => 60,
+            default => 1440,
+        };
+
+        $seed = crc32($instrument->symbol.'|'.$timeframe);
+        $now = Carbon::now(config('trading.timezone', 'Asia/Kolkata'))->startOfMinute();
+        if ($timeframe === '1d') {
+            $now = $now->setTime(15, 30, 0);
+        }
+
+        // Build deterministic normalized synthetic closes ending right at anchorClose.
+        $rawPrices = [];
+        $price = $anchorClose * 0.90;
+        for ($i = 0; $i < $bars; $i++) {
+            $wave = sin(($i + ($seed % 17)) * 0.28) * 0.012;
+            $drift = 0.0012;
+            $micro = ((($seed + ($i * 7919)) % 100) - 48) / 10000.0;
+            $price = max(1.0, $price * (1.0 + $drift + $wave + $micro));
+            $rawPrices[] = $price;
+        }
+
+        $scaleFactor = $anchorClose / $rawPrices[$bars - 1];
+        $rows = [];
+        $prevClose = round($rawPrices[0] * $scaleFactor * 0.995, 2);
+        $timestampNow = Carbon::now();
+
+        for ($i = 0; $i < $bars; $i++) {
+            $barTime = $now->copy()->subMinutes(($bars - 1 - $i) * $stepMinutes);
+            $close = round($rawPrices[$i] * $scaleFactor, 2);
+            $open = $prevClose;
+            $rangePad = max(0.10, round(abs($close - $open) * 0.65 + ($close * 0.006), 2));
+            $high = round(max($open, $close) + $rangePad, 2);
+            $low = round(max(0.05, min($open, $close) - ($rangePad * 0.85)), 2);
+            $volume = 25000 + (($seed + ($i * 3571)) % 75000);
+
+            $rows[] = [
+                'instrument_id' => $instrument->id,
+                'timeframe' => $timeframe,
+                'candle_time' => $barTime->format('Y-m-d H:i:s'),
+                'open' => $open,
+                'high' => $high,
+                'low' => $low,
+                'close' => $close,
+                'volume' => $volume,
+                'source' => 'demo_simulated',
+                'is_demo' => true,
+                'created_at' => $timestampNow,
+                'updated_at' => $timestampNow,
+            ];
+
+            $prevClose = $close;
+        }
+
+        MarketCandle::query()->upsert(
+            $rows,
+            ['instrument_id', 'timeframe', 'candle_time'],
+            ['open', 'high', 'low', 'close', 'volume', 'source', 'is_demo', 'updated_at']
+        );
+
+        return count($rows);
+    }
+
+    /**
+     * Fetch ordered historical candles for an instrument and timeframe.
+     *
+     * @return Collection<int, MarketCandle>
+     */
+    public function getCandles(Instrument $instrument, string $timeframe = '1d', int $limit = 150): Collection
+    {
+        $this->assertValidTimeframe($timeframe);
+
+        return MarketCandle::query()
+            ->where('instrument_id', $instrument->id)
+            ->where('timeframe', $timeframe)
+            ->orderByDesc('candle_time')
+            ->limit($limit)
+            ->get()
+            ->reverse()
+            ->values();
+    }
+
+    /**
+     * Compute technical indicators across stored candles, persist latest snapshots, and return chart payload.
+     *
+     * @return array{
+     *     instrument: array<string, mixed>,
+     *     timeframe: string,
+     *     is_demo_candles: bool,
+     *     candles: array<int, array<string, mixed>>,
+     *     indicators: array<string, mixed>,
+     *     latest: array<string, mixed>
+     * }
+     */
+    public function buildChartAndIndicatorPayload(
+        Instrument $instrument,
+        string $timeframe = '1d',
+        int $limit = 120,
+    ): array {
+        $this->assertValidTimeframe($timeframe);
+
+        $candles = $this->getCandles($instrument, $timeframe, $limit);
+        if ($candles->isEmpty()) {
+            $this->seedDemoCandles($instrument, $timeframe, 90);
+            $candles = $this->getCandles($instrument, $timeframe, $limit);
+        }
+
+        $candleList = $candles->map(fn (MarketCandle $c): array => [
+            'candle_time' => $c->candle_time->format('Y-m-d H:i:s'),
+            'x' => $c->candle_time->getTimestampMs(),
+            'o' => (float) $c->open,
+            'h' => (float) $c->high,
+            'l' => (float) $c->low,
+            'c' => (float) $c->close,
+            'high' => (float) $c->high,
+            'low' => (float) $c->low,
+            'close' => (float) $c->close,
+            'volume' => (int) $c->volume,
+            'source' => $c->source,
+            'is_demo' => (bool) $c->is_demo,
+        ])->values()->all();
+
+        $closes = array_column($candleList, 'close');
+        $volumes = array_column($candleList, 'volume');
+        $count = count($candleList);
+
+        $sma20 = $count >= 20 ? $this->indicatorService->sma($closes, 20) : array_fill(0, $count, null);
+        $ema9 = $count >= 9 ? $this->indicatorService->ema($closes, 9) : array_fill(0, $count, null);
+        $ema21 = $count >= 21 ? $this->indicatorService->ema($closes, 21) : array_fill(0, $count, null);
+        $rsi14 = $count >= 15 ? $this->indicatorService->rsi($closes, 14) : array_fill(0, $count, null);
+        $macd = $count >= 34
+            ? $this->indicatorService->macd($closes, 12, 26, 9)
+            : ['macd' => array_fill(0, $count, null), 'signal' => array_fill(0, $count, null), 'histogram' => array_fill(0, $count, null)];
+        $vwap = $count >= 1 ? $this->indicatorService->vwap($candleList, resetDaily: true) : [];
+        $atr14 = $count >= 14 ? $this->indicatorService->atr($candleList, 14) : array_fill(0, $count, null);
+        $adx14 = $count >= 28
+            ? $this->indicatorService->adx($candleList, 14)
+            : ['adx' => array_fill(0, $count, null), 'plus_di' => array_fill(0, $count, null), 'minus_di' => array_fill(0, $count, null)];
+        $bollinger = $count >= 20
+            ? $this->indicatorService->bollingerBands($closes, 20, 2.0)
+            : ['upper' => array_fill(0, $count, null), 'middle' => array_fill(0, $count, null), 'lower' => array_fill(0, $count, null), 'bandwidth' => array_fill(0, $count, null)];
+        $rvol20 = $count >= 21 ? $this->indicatorService->relativeVolume($volumes, 20) : array_fill(0, $count, null);
+
+        $regression = $count >= 10
+            ? $this->statsService->linearRegressionTrend(array_slice($closes, -20))
+            : null;
+        $stdDev20 = $count >= 20
+            ? $this->statsService->standardDeviation(array_slice($closes, -20), sample: false)
+            : null;
+        $variance20 = $count >= 20
+            ? $this->statsService->variance(array_slice($closes, -20), sample: false)
+            : null;
+
+        $lastIdx = $count - 1;
+        $latest = [
+            'candle_time' => $candleList[$lastIdx]['candle_time'] ?? null,
+            'close' => $closes[$lastIdx] ?? null,
+            'sma_20' => $sma20[$lastIdx] ?? null,
+            'ema_9' => $ema9[$lastIdx] ?? null,
+            'ema_21' => $ema21[$lastIdx] ?? null,
+            'rsi_14' => $rsi14[$lastIdx] ?? null,
+            'macd' => $macd['macd'][$lastIdx] ?? null,
+            'macd_signal' => $macd['signal'][$lastIdx] ?? null,
+            'macd_histogram' => $macd['histogram'][$lastIdx] ?? null,
+            'vwap' => $vwap[$lastIdx] ?? null,
+            'atr_14' => $atr14[$lastIdx] ?? null,
+            'adx_14' => $adx14['adx'][$lastIdx] ?? null,
+            'plus_di' => $adx14['plus_di'][$lastIdx] ?? null,
+            'minus_di' => $adx14['minus_di'][$lastIdx] ?? null,
+            'bb_upper' => $bollinger['upper'][$lastIdx] ?? null,
+            'bb_middle' => $bollinger['middle'][$lastIdx] ?? null,
+            'bb_lower' => $bollinger['lower'][$lastIdx] ?? null,
+            'rvol_20' => $rvol20[$lastIdx] ?? null,
+            'std_dev_20' => $stdDev20,
+            'variance_20' => $variance20,
+            'regression_slope' => $regression['slope'] ?? null,
+            'regression_r2' => $regression['r_squared'] ?? null,
+        ];
+
+        $this->persistLatestIndicators($instrument, $timeframe, $latest);
+
+        $isDemoCandles = $candles->contains(fn (MarketCandle $c): bool => (bool) $c->is_demo);
+
+        return [
+            'instrument' => [
+                'id' => $instrument->id,
+                'symbol' => $instrument->symbol,
+                'name' => $instrument->name,
+                'last_price' => (float) $instrument->last_price,
+                'is_demo_data' => (bool) $instrument->is_demo_data,
+            ],
+            'timeframe' => $timeframe,
+            'is_demo_candles' => $isDemoCandles,
+            'candles' => $candleList,
+            'indicators' => [
+                'sma_20' => $sma20,
+                'ema_9' => $ema9,
+                'ema_21' => $ema21,
+                'rsi_14' => $rsi14,
+                'macd' => $macd,
+                'vwap' => $vwap,
+                'atr_14' => $atr14,
+                'adx_14' => $adx14,
+                'bollinger' => $bollinger,
+                'rvol_20' => $rvol20,
+            ],
+            'latest' => $latest,
+        ];
+    }
+
+    /**
+     * Persist latest computed indicator values to `technical_indicators`.
+     *
+     * @param  array<string, mixed>  $latest
+     */
+    private function persistLatestIndicators(Instrument $instrument, string $timeframe, array $latest): void
+    {
+        if (empty($latest['candle_time'])) {
+            return;
+        }
+
+        $now = Carbon::now();
+        $candleTime = $latest['candle_time'];
+
+        $records = [
+            ['name' => 'SMA_20', 'params' => ['period' => 20], 'value' => $latest['sma_20'], 'json' => null],
+            ['name' => 'EMA_9', 'params' => ['period' => 9], 'value' => $latest['ema_9'], 'json' => null],
+            ['name' => 'EMA_21', 'params' => ['period' => 21], 'value' => $latest['ema_21'], 'json' => null],
+            ['name' => 'RSI_14', 'params' => ['period' => 14], 'value' => $latest['rsi_14'], 'json' => null],
+            [
+                'name' => 'MACD',
+                'params' => ['fast' => 12, 'slow' => 26, 'signal' => 9],
+                'value' => $latest['macd'],
+                'json' => [
+                    'macd' => $latest['macd'],
+                    'signal' => $latest['macd_signal'],
+                    'histogram' => $latest['macd_histogram'],
+                ],
+            ],
+            ['name' => 'VWAP', 'params' => ['resetDaily' => true], 'value' => $latest['vwap'], 'json' => null],
+            ['name' => 'ATR_14', 'params' => ['period' => 14], 'value' => $latest['atr_14'], 'json' => null],
+            [
+                'name' => 'ADX_14',
+                'params' => ['period' => 14],
+                'value' => $latest['adx_14'],
+                'json' => [
+                    'adx' => $latest['adx_14'],
+                    'plus_di' => $latest['plus_di'],
+                    'minus_di' => $latest['minus_di'],
+                ],
+            ],
+            [
+                'name' => 'BOLLINGER_20_2',
+                'params' => ['period' => 20, 'stdDev' => 2.0],
+                'value' => $latest['bb_middle'],
+                'json' => [
+                    'upper' => $latest['bb_upper'],
+                    'middle' => $latest['bb_middle'],
+                    'lower' => $latest['bb_lower'],
+                ],
+            ],
+            ['name' => 'RVOL_20', 'params' => ['period' => 20], 'value' => $latest['rvol_20'], 'json' => null],
+        ];
+
+        $upsertRows = [];
+        foreach ($records as $rec) {
+            if ($rec['value'] === null) {
+                continue;
+            }
+
+            $upsertRows[] = [
+                'instrument_id' => $instrument->id,
+                'timeframe' => $timeframe,
+                'candle_time' => $candleTime,
+                'indicator_name' => $rec['name'],
+                'params_hash' => hash('sha256', json_encode($rec['params'], JSON_THROW_ON_ERROR)),
+                'value' => round((float) $rec['value'], 6),
+                'values_json' => $rec['json'] !== null ? json_encode($rec['json'], JSON_THROW_ON_ERROR) : null,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+        }
+
+        if ($upsertRows !== []) {
+            TechnicalIndicator::query()->upsert(
+                $upsertRows,
+                ['instrument_id', 'timeframe', 'candle_time', 'indicator_name', 'params_hash'],
+                ['value', 'values_json', 'updated_at']
+            );
+        }
+    }
+
+    private function assertValidTimeframe(string $timeframe): void
+    {
+        if (! in_array($timeframe, self::SUPPORTED_TIMEFRAMES, true)) {
+            throw new InvalidArgumentException(
+                sprintf('Unsupported timeframe "%s". Allowed: %s.', $timeframe, implode(', ', self::SUPPORTED_TIMEFRAMES))
+            );
+        }
+    }
+
+    /**
+     * @param  array<int, string>  $header
+     * @param  array<int, string>  $aliases
+     */
+    private function findColumnIndex(array $header, array $aliases, bool $required = true): ?int
+    {
+        foreach ($aliases as $alias) {
+            $idx = array_search($alias, $header, true);
+            if ($idx !== false) {
+                return (int) $idx;
+            }
+        }
+
+        if ($required) {
+            throw new InvalidArgumentException(
+                sprintf('Missing required CSV column (%s).', implode(' / ', $aliases))
+            );
+        }
+
+        return null;
+    }
+}
