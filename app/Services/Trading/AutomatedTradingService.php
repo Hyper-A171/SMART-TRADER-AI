@@ -65,13 +65,21 @@ class AutomatedTradingService
             ];
         }
 
-        $candleCollection = $this->marketDataService->getCandles($instrument, $timeframe, 120);
-        if ($candleCollection->count() < 25) {
+        $effectiveStrategy = $strategy;
+        if ($userSetting !== null && is_array($userSetting->custom_parameters) && $userSetting->custom_parameters !== []) {
+            $effectiveStrategy = $strategy->replicate();
+            $effectiveStrategy->id = $strategy->id;
+            $effectiveStrategy->parameters = $userSetting->custom_parameters;
+        }
+
+        $minBars = $this->signalEvaluator->warmupBarsRequired($effectiveStrategy);
+        $candleCollection = $this->marketDataService->getCandles($instrument, $timeframe, max(120, $minBars + 20));
+        if ($candleCollection->count() < $minBars) {
             return [
                 'status' => 'SKIPPED',
                 'action' => 'HOLD',
                 'order_id' => null,
-                'message' => sprintf('Insufficient %s candles for %s.', $timeframe, $instrument->symbol),
+                'message' => sprintf('Insufficient %s candles for %s (need %d, found %d).', $timeframe, $instrument->symbol, $minBars, $candleCollection->count()),
             ];
         }
 
@@ -84,7 +92,7 @@ class AutomatedTradingService
             'volume' => (int) $c->volume,
         ])->values()->all();
 
-        $signal = $this->signalEvaluator->evaluate($strategy, $candles);
+        $signal = $this->signalEvaluator->evaluate($effectiveStrategy, $candles, null, $timeframe);
         $candleKey = preg_replace('/[^0-9]/', '', (string) ($signal['candle_time'] ?? 'latest'));
         $style = $strategy->trading_style;
 
@@ -126,7 +134,7 @@ class AutomatedTradingService
                 ];
             }
 
-            $idempotencyKey = sprintf('auto:%d:%d:%s:BUY', $strategy->id, $instrument->id, $candleKey);
+            $idempotencyKey = sprintf('auto:%d:%d:%d:%s:BUY', $portfolio->id, $strategy->id, $instrument->id, $candleKey);
 
             try {
                 $order = $this->engine->placeOrder($portfolio, [
@@ -159,7 +167,7 @@ class AutomatedTradingService
         }
 
         if ($signal['action'] === 'SELL' && $openPosition !== null && ($openPosition->strategy_id === $strategy->id || $openPosition->strategy_id === null)) {
-            $idempotencyKey = sprintf('auto:%d:%d:%s:SELL', $strategy->id, $instrument->id, $candleKey);
+            $idempotencyKey = sprintf('auto:%d:%d:%d:%s:SELL', $portfolio->id, $strategy->id, $instrument->id, $candleKey);
 
             try {
                 $order = $this->engine->placeOrder($portfolio, [
@@ -260,7 +268,27 @@ class AutomatedTradingService
             }
 
             $exitReason = $hitStopLoss ? 'STOP_LOSS' : 'TARGET';
-            $idempotencyKey = sprintf('risk:%s:%d:%d', $exitReason, $position->id, $position->quantity);
+            $idempotencyKey = sprintf('risk:%d:%s:%d:%d', $portfolio->id, $exitReason, $position->id, $position->quantity);
+
+            // Release any pending SELL limit reservations on this position so protective exits never conflict.
+            $conflictingSellOrders = PaperOrder::query()
+                ->where('portfolio_id', $portfolio->id)
+                ->where('instrument_id', $position->instrument_id)
+                ->where('trading_style', $position->trading_style->value)
+                ->where('side', OrderSide::Sell->value)
+                ->where('status', OrderStatus::Open->value)
+                ->get();
+
+            foreach ($conflictingSellOrders as $pendingSell) {
+                try {
+                    $this->engine->cancelOrder(
+                        $pendingSell,
+                        sprintf('Released automatically prior to protective %s exit at ₹%.2f.', $exitReason, $ltp)
+                    );
+                } catch (InvalidArgumentException) {
+                    // Already filled or cancelled concurrently.
+                }
+            }
 
             try {
                 $this->engine->placeOrder($portfolio, [

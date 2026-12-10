@@ -286,7 +286,8 @@ class MarketDataService
         $macd = $count >= 34
             ? $this->indicatorService->macd($closes, 12, 26, 9)
             : ['macd' => array_fill(0, $count, null), 'signal' => array_fill(0, $count, null), 'histogram' => array_fill(0, $count, null)];
-        $vwap = $count >= 1 ? $this->indicatorService->vwap($candleList, resetDaily: true) : [];
+        $dailyVwapPeriod = (int) config('trading.daily_vwap_rolling_period', 20);
+        $vwap = $count >= 1 ? $this->indicatorService->vwapForTimeframe($candleList, $timeframe, $dailyVwapPeriod) : [];
         $atr14 = $count >= 14 ? $this->indicatorService->atr($candleList, 14) : array_fill(0, $count, null);
         $adx14 = $count >= 28
             ? $this->indicatorService->adx($candleList, 14)
@@ -318,6 +319,7 @@ class MarketDataService
             'macd_signal' => $macd['signal'][$lastIdx] ?? null,
             'macd_histogram' => $macd['histogram'][$lastIdx] ?? null,
             'vwap' => $vwap[$lastIdx] ?? null,
+            'vwap_mode' => $timeframe === '1d' ? 'rolling_'.$dailyVwapPeriod : 'session_intraday',
             'atr_14' => $atr14[$lastIdx] ?? null,
             'adx_14' => $adx14['adx'][$lastIdx] ?? null,
             'plus_di' => $adx14['plus_di'][$lastIdx] ?? null,
@@ -392,7 +394,7 @@ class MarketDataService
                     'histogram' => $latest['macd_histogram'],
                 ],
             ],
-            ['name' => 'VWAP', 'params' => ['resetDaily' => true], 'value' => $latest['vwap'], 'json' => null],
+            ['name' => 'VWAP', 'params' => ['timeframe' => $timeframe, 'mode' => $latest['vwap_mode']], 'value' => $latest['vwap'], 'json' => null],
             ['name' => 'ATR_14', 'params' => ['period' => 14], 'value' => $latest['atr_14'], 'json' => null],
             [
                 'name' => 'ADX_14',

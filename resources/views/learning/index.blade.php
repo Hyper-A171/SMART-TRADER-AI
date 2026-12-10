@@ -76,6 +76,30 @@
                     <td>
                         <div class="fw-semibold">{{ $exp->title }}</div>
                         <div class="text-muted">{{ $exp->hypothesis }}</div>
+                        @php
+                            $changes = $exp->proposed_changes_json ?? [];
+                        @endphp
+                        @if (!empty($changes['parameter_rationale']))
+                            <ul class="mb-0 mt-1 ps-3 text-muted">
+                                @foreach ($changes['parameter_rationale'] as $diff)
+                                    <li>
+                                        <code>{{ $diff['parameter'] ?? '' }}</code>:
+                                        <span class="mono">{{ $diff['from'] ?? '—' }} &rarr; <strong>{{ $diff['to'] ?? '—' }}</strong></span>
+                                        — {{ $diff['reason'] ?? '' }}
+                                    </li>
+                                @endforeach
+                            </ul>
+                        @elseif (!empty($changes['baseline_parameters']) && !empty($changes['candidate_parameters']))
+                            <div class="mt-1 small mono text-muted">
+                                @foreach ($changes['candidate_parameters'] as $k => $v)
+                                    @if (($changes['baseline_parameters'][$k] ?? null) !== $v)
+                                        <span class="badge bg-light text-dark border me-1">
+                                            {{ $k }}: {{ $changes['baseline_parameters'][$k] ?? '—' }} &rarr; {{ $v }}
+                                        </span>
+                                    @endif
+                                @endforeach
+                            </div>
+                        @endif
                     </td>
                     <td>
                         @php
@@ -87,6 +111,20 @@
                             };
                         @endphp
                         <span class="badge {{ $expBadge }}">{{ $exp->status }}</span>
+                        @php($val = $exp->validation_results_json ?? null)
+                        @if (is_array($val))
+                            <div class="mt-1 small mono text-muted">
+                                {{ $val['instrument'] ?? '' }} ({{ $val['timeframe'] ?? '' }}):
+                                Cand {{ $val['candidate']['total_trades'] ?? 0 }} tr / ₹{{ number_format((float) ($val['candidate']['final_capital'] ?? 0), 2) }}
+                                (PF {{ number_format((float) ($val['candidate']['profit_factor'] ?? 0), 2) }},
+                                Exp ₹{{ number_format((float) ($val['candidate']['expectancy'] ?? 0), 2) }})
+                            </div>
+                            @if (!empty($val['rejection_reasons']))
+                                <div class="text-danger small mt-1">
+                                    {{ implode(' ', $val['rejection_reasons']) }}
+                                </div>
+                            @endif
+                        @endif
                     </td>
                     <td>
                         <form method="POST" action="{{ route('learning.experiments.validate', $exp) }}" class="d-flex gap-1">
@@ -118,6 +156,63 @@
                 </tr>
             @empty
                 <tr><td colspan="6" class="text-center text-muted py-4">No proposed learning experiments yet.</td></tr>
+            @endforelse
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{{-- Model & Rule Version History --}}
+<div class="card border-0 shadow-sm rounded-3 mb-4">
+    <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
+        <h5 class="mb-0 fw-bold">Strategy &amp; Model Version History ({{ $modelVersions->count() }})</h5>
+        <span class="badge bg-secondary-subtle text-secondary-emphasis">Rule-Tuning Snapshots (No ML Training)</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0 small">
+            <thead class="table-light">
+            <tr>
+                <th>Version</th>
+                <th>Strategy</th>
+                <th>Type</th>
+                <th>Status</th>
+                <th>Validation Metrics</th>
+                <th>Hyperparameters</th>
+                <th>Validated / Promoted</th>
+            </tr>
+            </thead>
+            <tbody>
+            @forelse ($modelVersions as $mv)
+                <tr>
+                    <td class="mono fw-semibold">{{ $mv->version }}</td>
+                    <td>{{ $mv->strategy?->code ?? '—' }}</td>
+                    <td><code>{{ $mv->model_type }}</code></td>
+                    <td>
+                        <span class="badge {{ $mv->is_promoted ? 'bg-success' : ($mv->is_validated ? 'bg-info text-dark' : 'bg-danger') }}">
+                            {{ $mv->status }}
+                        </span>
+                    </td>
+                    <td class="mono">
+                        @if (is_array($mv->validation_metrics))
+                            {{ $mv->validation_metrics['instrument'] ?? '' }} ({{ $mv->validation_metrics['timeframe'] ?? '' }}):
+                            {{ $mv->validation_metrics['total_trades'] ?? 0 }} tr |
+                            PF {{ number_format((float) ($mv->validation_metrics['profit_factor'] ?? 0), 2) }} |
+                            MDD {{ number_format((float) ($mv->validation_metrics['max_drawdown_pct'] ?? 0), 2) }}%
+                        @else
+                            —
+                        @endif
+                    </td>
+                    <td class="mono text-muted">
+                        @foreach ($mv->hyperparameters ?? [] as $k => $v)
+                            <span class="me-2">{{ $k }}={{ $v }}</span>
+                        @endforeach
+                    </td>
+                    <td class="text-muted">
+                        {{ $mv->promoted_at?->format('d M H:i') ?? $mv->validated_at?->format('d M H:i') ?? '—' }}
+                    </td>
+                </tr>
+            @empty
+                <tr><td colspan="7" class="text-center text-muted py-4">No rule-tuning model versions recorded yet.</td></tr>
             @endforelse
             </tbody>
         </table>

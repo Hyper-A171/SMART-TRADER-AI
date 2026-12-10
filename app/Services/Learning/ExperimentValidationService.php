@@ -7,23 +7,27 @@ use App\Models\LearningAlert;
 use App\Models\LearningExperiment;
 use App\Models\ModelVersion;
 use App\Models\TradingStrategy;
+use App\Models\UserStrategySetting;
 use App\Services\Backtesting\BacktestService;
+use App\Services\Strategy\StrategySignalEvaluator;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 
 /**
- * Validates proposed strategy improvements on unseen out-of-sample historical data
- * and enforces strict gating so unvalidated experiments can never be promoted.
+ * Validates proposed deterministic rule-parameter experiments on unseen out-of-sample
+ * historical data, preventing zero-trade or insufficient-trade false passes and requiring
+ * revalidation and manual approval prior to promotion.
  */
 class ExperimentValidationService
 {
     public function __construct(
         private readonly BacktestService $backtestService,
+        private readonly StrategySignalEvaluator $signalEvaluator,
     ) {}
 
     /**
-     * Validate a proposed experiment against baseline on unseen out-of-sample candles.
+     * Validate a proposed rule-parameter experiment against baseline on unseen out-of-sample candles.
      */
     public function validateOnUnseenData(
         LearningExperiment $experiment,
@@ -32,41 +36,33 @@ class ExperimentValidationService
     ): LearningExperiment {
         $strategy = $experiment->strategy()->firstOrFail();
         $changes = $experiment->proposed_changes_json ?? [];
-        $candidateParams = $changes['candidate_parameters'] ?? ($strategy->parameters ?? []);
+        $rawCandidateParams = $changes['candidate_parameters'] ?? null;
 
-        $baselineResult = $this->backtestService->run(
+        if (! is_array($rawCandidateParams)) {
+            throw new InvalidArgumentException('Experiment does not contain valid candidate parameters.');
+        }
+
+        $baselineParams = $this->signalEvaluator->validateParametersForCode(
+            (string) $strategy->code,
+            $strategy->parameters ?? []
+        );
+        $candidateParams = $this->signalEvaluator->validateParametersForCode(
+            (string) $strategy->code,
+            $rawCandidateParams
+        );
+
+        $eval = $this->evaluateCandidateAgainstBaseline(
             strategy: $strategy,
+            baselineParams: $baselineParams,
+            candidateParams: $candidateParams,
             instrument: $instrument,
             timeframe: $timeframe,
-            outOfSampleOnly: true,
             userId: $experiment->user_id,
         );
 
-        // Run candidate parameters in-memory without mutating the live strategy.
-        $candidateStrategy = new TradingStrategy([
-            'code' => $strategy->code,
-            'name' => $strategy->name.' (Candidate)',
-            'trading_style' => $strategy->trading_style->value,
-            'status' => 'CANDIDATE',
-            'is_experimental' => true,
-            'is_auto_enabled' => false,
-            'parameters' => $candidateParams,
-            'risk_rules' => $strategy->risk_rules,
-        ]);
-        $candidateStrategy->id = $strategy->id;
-
-        $candidateResult = $this->backtestService->run(
-            strategy: $candidateStrategy,
-            instrument: $instrument,
-            timeframe: $timeframe,
-            outOfSampleOnly: true,
-            userId: $experiment->user_id,
-        );
-
-        $passed = ((float) $candidateResult->final_capital >= (float) $baselineResult->final_capital)
-            && ((float) $candidateResult->profit_factor >= (float) $baselineResult->profit_factor)
-            && ((float) $candidateResult->max_drawdown_pct <= ((float) $baselineResult->max_drawdown_pct + 0.50));
-
+        $passed = $eval['passed'];
+        $candidateResult = $eval['candidate_result'];
+        $baselineResult = $eval['baseline_result'];
         $now = Carbon::now();
         $versionCount = ModelVersion::query()->where('strategy_id', $strategy->id)->count() + 1;
 
@@ -79,13 +75,20 @@ class ExperimentValidationService
             'is_promoted' => false,
             'hyperparameters' => $candidateParams,
             'validation_metrics' => [
+                'instrument_id' => $instrument->id,
                 'instrument' => $instrument->symbol,
                 'timeframe' => $timeframe,
+                'total_trades' => (int) $candidateResult->total_trades,
+                'baseline_trades' => (int) $baselineResult->total_trades,
+                'min_trades_required' => $eval['min_trades_required'],
                 'final_capital' => (float) $candidateResult->final_capital,
+                'net_pnl' => round((float) $candidateResult->final_capital - (float) $candidateResult->initial_capital, 4),
                 'win_rate' => (float) $candidateResult->win_rate,
                 'profit_factor' => (float) $candidateResult->profit_factor,
+                'expectancy' => (float) $candidateResult->expectancy,
                 'max_drawdown_pct' => (float) $candidateResult->max_drawdown_pct,
                 'sharpe_ratio' => (float) $candidateResult->sharpe_ratio,
+                'rejection_reasons' => $eval['rejection_reasons'],
             ],
             'validated_at' => $now,
         ]);
@@ -94,25 +97,13 @@ class ExperimentValidationService
             'candidate_model_version_id' => $candidateModel->id,
             'status' => $passed ? 'VALIDATED' : 'REJECTED',
             'passed_unseen_validation' => $passed,
-            'validation_results_json' => [
-                'instrument' => $instrument->symbol,
-                'timeframe' => $timeframe,
-                'baseline' => [
-                    'final_capital' => (float) $baselineResult->final_capital,
-                    'profit_factor' => (float) $baselineResult->profit_factor,
-                    'max_drawdown_pct' => (float) $baselineResult->max_drawdown_pct,
-                    'win_rate' => (float) $baselineResult->win_rate,
-                ],
-                'candidate' => [
-                    'final_capital' => (float) $candidateResult->final_capital,
-                    'profit_factor' => (float) $candidateResult->profit_factor,
-                    'max_drawdown_pct' => (float) $candidateResult->max_drawdown_pct,
-                    'win_rate' => (float) $candidateResult->win_rate,
-                ],
-                'passed' => $passed,
-            ],
+            'validation_results_json' => $eval['summary_json'],
             'validated_at' => $now,
         ]);
+
+        $rejectionSummary = $eval['rejection_reasons'] !== []
+            ? ' Reasons: '.implode(' ', $eval['rejection_reasons'])
+            : '';
 
         LearningAlert::query()->create([
             'user_id' => $experiment->user_id,
@@ -127,18 +118,23 @@ class ExperimentValidationService
                 $strategy->code
             ),
             'message' => sprintf(
-                'Unseen %s (%s) test: Candidate final ₹%.2f (PF %.2f, MDD %.2f%%) vs Baseline ₹%.2f (PF %.2f, MDD %.2f%%). %s',
+                'Unseen %s (%s) test: Candidate %d trade(s), final ₹%.2f (PF %.2f, Exp ₹%.2f, MDD %.2f%%) vs Baseline %d trade(s), final ₹%.2f (PF %.2f, Exp ₹%.2f, MDD %.2f%%). %s%s',
                 $instrument->symbol,
                 $timeframe,
+                (int) $candidateResult->total_trades,
                 (float) $candidateResult->final_capital,
                 (float) $candidateResult->profit_factor,
+                (float) $candidateResult->expectancy,
                 (float) $candidateResult->max_drawdown_pct,
+                (int) $baselineResult->total_trades,
                 (float) $baselineResult->final_capital,
                 (float) $baselineResult->profit_factor,
+                (float) $baselineResult->expectancy,
                 (float) $baselineResult->max_drawdown_pct,
-                $passed ? 'Ready for manual approval.' : 'Blocked from promotion.'
+                $passed ? 'Ready for manual approval.' : 'Blocked from promotion.',
+                $rejectionSummary
             ),
-            'context_json' => $experiment->validation_results_json,
+            'context_json' => $eval['summary_json'],
             'is_read' => false,
         ]);
 
@@ -146,7 +142,7 @@ class ExperimentValidationService
     }
 
     /**
-     * Promote a validated experiment to the live strategy parameters only after unseen validation passes.
+     * Promote a validated experiment only after revalidating against current baseline and unseen data.
      */
     public function promoteExperiment(LearningExperiment $experiment): LearningExperiment
     {
@@ -156,17 +152,100 @@ class ExperimentValidationService
             );
         }
 
-        return DB::transaction(function () use ($experiment): LearningExperiment {
-            $strategy = $experiment->strategy()->lockForUpdate()->firstOrFail();
-            $candidateParams = $experiment->proposed_changes_json['candidate_parameters'] ?? null;
+        $strategy = $experiment->strategy()->firstOrFail();
+        $rawCandidateParams = $experiment->proposed_changes_json['candidate_parameters'] ?? null;
 
-            if (! is_array($candidateParams)) {
-                throw new InvalidArgumentException('Experiment is missing valid candidate parameters.');
+        if (! is_array($rawCandidateParams)) {
+            throw new InvalidArgumentException('Experiment is missing valid candidate parameters.');
+        }
+
+        $candidateParams = $this->signalEvaluator->validateParametersForCode((string) $strategy->code, $rawCandidateParams);
+        $validationJson = $experiment->validation_results_json;
+
+        if (! is_array($validationJson) || ! ($validationJson['passed'] ?? false)) {
+            throw new InvalidArgumentException(
+                'Experiment lacks a verified passing unseen validation record and cannot be promoted.'
+            );
+        }
+
+        if ($experiment->candidate_model_version_id !== null) {
+            $candidateModel = ModelVersion::query()->find($experiment->candidate_model_version_id);
+            if ($candidateModel === null || ! $candidateModel->is_validated) {
+                throw new InvalidArgumentException(
+                    'Linked candidate model version is not validated and cannot be promoted.'
+                );
             }
+        }
 
+        $currentBaselineParams = $this->signalEvaluator->validateParametersForCode(
+            (string) $strategy->code,
+            $strategy->parameters ?? []
+        );
+        $currentBaselineHash = $this->hashParameters($currentBaselineParams);
+        $validatedBaselineHash = $validationJson['baseline_parameters_hash'] ?? null;
+
+        if ($validatedBaselineHash !== null && $validatedBaselineHash !== $currentBaselineHash) {
+            $experiment->update([
+                'status' => 'REJECTED',
+                'passed_unseen_validation' => false,
+            ]);
+            throw new InvalidArgumentException(
+                'Strategy parameters changed since this experiment was validated. Re-run unseen validation before promoting.'
+            );
+        }
+
+        // Revalidate on the stored unseen instrument and timeframe before allowing activation.
+        $instrumentId = (int) ($validationJson['instrument_id'] ?? 0);
+        $timeframe = (string) ($validationJson['timeframe'] ?? '1d');
+        $instrument = $instrumentId > 0 ? Instrument::query()->find($instrumentId) : null;
+
+        if ($instrument === null) {
+            throw new InvalidArgumentException(
+                'Validation instrument record is unavailable for mandatory pre-promotion revalidation.'
+            );
+        }
+
+        $recheck = $this->evaluateCandidateAgainstBaseline(
+            strategy: $strategy,
+            baselineParams: $currentBaselineParams,
+            candidateParams: $candidateParams,
+            instrument: $instrument,
+            timeframe: $timeframe,
+            userId: $experiment->user_id,
+        );
+
+        if (! $recheck['passed']) {
+            $experiment->update([
+                'status' => 'REJECTED',
+                'passed_unseen_validation' => false,
+                'validation_results_json' => $recheck['summary_json'],
+            ]);
+
+            throw new InvalidArgumentException(
+                'Pre-promotion revalidation failed: '.implode(' ', $recheck['rejection_reasons'])
+            );
+        }
+
+        return DB::transaction(function () use ($experiment, $strategy, $candidateParams, $currentBaselineParams, $recheck): LearningExperiment {
+            $lockedStrategy = TradingStrategy::query()->whereKey($strategy->id)->lockForUpdate()->firstOrFail();
             $now = Carbon::now();
 
-            $strategy->update([
+            // Preserve active settings of other users who had auto-trading enabled on the prior parameters
+            // so promoting an experiment never silently alters another user's live active rule set.
+            $otherAutoUsers = UserStrategySetting::query()
+                ->where('strategy_id', $lockedStrategy->id)
+                ->where('is_auto_enabled', true)
+                ->whereNull('custom_parameters')
+                ->when($experiment->user_id !== null, fn ($q) => $q->where('user_id', '!=', $experiment->user_id))
+                ->get();
+
+            foreach ($otherAutoUsers as $otherSetting) {
+                $otherSetting->update([
+                    'custom_parameters' => $currentBaselineParams,
+                ]);
+            }
+
+            $lockedStrategy->update([
                 'parameters' => $candidateParams,
                 'status' => 'ACTIVE',
                 'is_experimental' => false,
@@ -174,7 +253,7 @@ class ExperimentValidationService
 
             if ($experiment->candidate_model_version_id !== null) {
                 ModelVersion::query()
-                    ->where('strategy_id', $strategy->id)
+                    ->where('strategy_id', $lockedStrategy->id)
                     ->update(['is_promoted' => false]);
 
                 ModelVersion::query()
@@ -188,20 +267,200 @@ class ExperimentValidationService
 
             $experiment->update([
                 'status' => 'PROMOTED',
+                'validation_results_json' => $recheck['summary_json'],
             ]);
 
             LearningAlert::query()->create([
                 'user_id' => $experiment->user_id,
-                'strategy_id' => $strategy->id,
+                'strategy_id' => $lockedStrategy->id,
                 'experiment_id' => $experiment->id,
                 'alert_type' => 'MODEL_PROMOTED',
                 'severity' => 'INFO',
-                'title' => sprintf('Experiment #%d manually promoted to %s', $experiment->id, $strategy->code),
-                'message' => 'Validated candidate parameters are now active on the paper-trading strategy.',
+                'title' => sprintf('Experiment #%d manually promoted to %s', $experiment->id, $lockedStrategy->code),
+                'message' => 'Revalidated candidate rule parameters are now active on the paper-trading strategy.',
                 'is_read' => false,
             ]);
 
             return $experiment->fresh();
         });
+    }
+
+    /**
+     * Execute baseline vs candidate out-of-sample comparison and enforce quantitative acceptance gates.
+     *
+     * @param  array<string, int|float>  $baselineParams
+     * @param  array<string, int|float>  $candidateParams
+     * @return array{
+     *     passed: bool,
+     *     min_trades_required: int,
+     *     rejection_reasons: array<int, string>,
+     *     baseline_result: \App\Models\BacktestResult,
+     *     candidate_result: \App\Models\BacktestResult,
+     *     summary_json: array<string, mixed>
+     * }
+     */
+    private function evaluateCandidateAgainstBaseline(
+        TradingStrategy $strategy,
+        array $baselineParams,
+        array $candidateParams,
+        Instrument $instrument,
+        string $timeframe,
+        ?int $userId,
+    ): array {
+        $baselineStrategy = $strategy->replicate();
+        $baselineStrategy->id = $strategy->id;
+        $baselineStrategy->parameters = $baselineParams;
+
+        $candidateStrategy = new TradingStrategy([
+            'code' => $strategy->code,
+            'name' => $strategy->name.' (Candidate)',
+            'trading_style' => $strategy->trading_style->value,
+            'status' => 'CANDIDATE',
+            'is_experimental' => true,
+            'is_auto_enabled' => false,
+            'parameters' => $candidateParams,
+            'risk_rules' => $strategy->risk_rules,
+        ]);
+        $candidateStrategy->id = $strategy->id;
+
+        $baselineResult = $this->backtestService->run(
+            strategy: $baselineStrategy,
+            instrument: $instrument,
+            timeframe: $timeframe,
+            outOfSampleOnly: true,
+            userId: $userId,
+        );
+
+        $candidateResult = $this->backtestService->run(
+            strategy: $candidateStrategy,
+            instrument: $instrument,
+            timeframe: $timeframe,
+            outOfSampleOnly: true,
+            userId: $userId,
+        );
+
+        $minTrades = max(1, (int) config('trading.learning.min_validation_trades', 5));
+        $rejectionReasons = [];
+
+        $baseTrades = (int) $baselineResult->total_trades;
+        $candTrades = (int) $candidateResult->total_trades;
+
+        $baseCapital = (float) $baselineResult->final_capital;
+        $candCapital = (float) $candidateResult->final_capital;
+        $baseNetPnl = round($baseCapital - (float) $baselineResult->initial_capital, 4);
+        $candNetPnl = round($candCapital - (float) $candidateResult->initial_capital, 4);
+        $basePf = (float) $baselineResult->profit_factor;
+        $candPf = (float) $candidateResult->profit_factor;
+        $baseExp = (float) $baselineResult->expectancy;
+        $candExp = (float) $candidateResult->expectancy;
+        $baseMdd = (float) $baselineResult->max_drawdown_pct;
+        $candMdd = (float) $candidateResult->max_drawdown_pct;
+
+        foreach ([$baseCapital, $candCapital, $basePf, $candPf, $baseExp, $candExp, $baseMdd, $candMdd] as $metric) {
+            if (! is_finite($metric)) {
+                $rejectionReasons[] = 'Undefined or non-finite backtest metric encountered.';
+
+                break;
+            }
+        }
+
+        if ($candTrades === 0 || $baseTrades === 0) {
+            $rejectionReasons[] = sprintf(
+                'Zero-trade backtests cannot validate a strategy improvement (baseline trades: %d, candidate trades: %d).',
+                $baseTrades,
+                $candTrades
+            );
+        } elseif ($candTrades < $minTrades || $baseTrades < $minTrades) {
+            $rejectionReasons[] = sprintf(
+                'Insufficient trade count for preliminary validation (baseline: %d, candidate: %d; minimum %d completed trades required).',
+                $baseTrades,
+                $candTrades,
+                $minTrades
+            );
+        }
+
+        if ($candNetPnl <= $baseNetPnl) {
+            $rejectionReasons[] = sprintf(
+                'Candidate net P&L (₹%.2f) did not strictly improve over baseline (₹%.2f).',
+                $candNetPnl,
+                $baseNetPnl
+            );
+        }
+
+        $minRequiredPf = max(1.0, $basePf);
+        if ($candPf < $minRequiredPf) {
+            $rejectionReasons[] = sprintf(
+                'Candidate profit factor (%.2f) is below required %.2f.',
+                $candPf,
+                $minRequiredPf
+            );
+        }
+
+        if ($candExp <= $baseExp) {
+            $rejectionReasons[] = sprintf(
+                'Candidate expectancy (₹%.2f) did not improve over baseline (₹%.2f).',
+                $candExp,
+                $baseExp
+            );
+        }
+
+        if ($candMdd > ($baseMdd + 0.50)) {
+            $rejectionReasons[] = sprintf(
+                'Candidate max drawdown (%.2f%%) degraded beyond 0.50%% tolerance vs baseline (%.2f%%).',
+                $candMdd,
+                $baseMdd
+            );
+        }
+
+        $passed = $rejectionReasons === [];
+
+        $summaryJson = [
+            'instrument_id' => $instrument->id,
+            'instrument' => $instrument->symbol,
+            'timeframe' => $timeframe,
+            'min_trades_required' => $minTrades,
+            'note' => sprintf('%d trades is a preliminary engineering check, not statistical proof of live market edge.', $minTrades),
+            'baseline_parameters_hash' => $this->hashParameters($baselineParams),
+            'candidate_parameters_hash' => $this->hashParameters($candidateParams),
+            'baseline' => [
+                'total_trades' => $baseTrades,
+                'final_capital' => $baseCapital,
+                'net_pnl' => $baseNetPnl,
+                'profit_factor' => $basePf,
+                'expectancy' => $baseExp,
+                'max_drawdown_pct' => $baseMdd,
+                'win_rate' => (float) $baselineResult->win_rate,
+            ],
+            'candidate' => [
+                'total_trades' => $candTrades,
+                'final_capital' => $candCapital,
+                'net_pnl' => $candNetPnl,
+                'profit_factor' => $candPf,
+                'expectancy' => $candExp,
+                'max_drawdown_pct' => $candMdd,
+                'win_rate' => (float) $candidateResult->win_rate,
+            ],
+            'rejection_reasons' => $rejectionReasons,
+            'passed' => $passed,
+        ];
+
+        return [
+            'passed' => $passed,
+            'min_trades_required' => $minTrades,
+            'rejection_reasons' => $rejectionReasons,
+            'baseline_result' => $baselineResult,
+            'candidate_result' => $candidateResult,
+            'summary_json' => $summaryJson,
+        ];
+    }
+
+    /**
+     * @param  array<string, int|float>  $params
+     */
+    private function hashParameters(array $params): string
+    {
+        ksort($params);
+
+        return hash('sha256', json_encode($params, JSON_THROW_ON_ERROR));
     }
 }

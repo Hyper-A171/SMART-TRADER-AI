@@ -106,6 +106,412 @@ class RiskManagementService
     }
 
     /**
+     * Pure, side-effect-free BUY evaluation over portfolio/simulation state snapshots.
+     * Shared across live manual orders, automated paper trading, and historical backtesting.
+     *
+     * @param  array{quantity: int, invested_value: float, average_entry_price: float, current_price: float, total_charges: float}|null  $existingPositionState
+     * @return array{
+     *     passed: bool,
+     *     failure_category: ?string,
+     *     reason: ?string,
+     *     exec_sim: array{executed_price: float, slippage_per_unit: float, slippage_amount: float},
+     *     charges_preview: array<string, float>,
+     *     snapshot: array<string, mixed>
+     * }
+     */
+    public function evaluateSimulatedBuyState(
+        OrderType $orderType,
+        TradingStyle $style,
+        int $quantity,
+        float $referencePrice,
+        ?float $limitPrice,
+        ?float $stopLossPrice,
+        ?float $targetPrice,
+        float $availableCash,
+        float $equity,
+        float $dailyStartEquity,
+        float $dailyRealisedPnl,
+        float $unrealisedPnl,
+        float $riskPerTradePct,
+        float $maxDailyLossPct,
+        float $maxAggregateRiskPct,
+        float $otherEntryToSlRisk = 0.0,
+        float $otherCurrentToSlDownside = 0.0,
+        ?array $existingPositionState = null,
+    ): array {
+        $safeQty = max(1, $quantity);
+        $execSim = $this->chargesService->simulateExecutionPrice(
+            side: OrderSide::Buy,
+            orderType: $orderType,
+            marketPrice: $referencePrice,
+            quantity: $safeQty,
+            limitPrice: $limitPrice,
+        );
+        $chargesPreview = $this->chargesService->calculateCharges(
+            side: OrderSide::Buy,
+            style: $style,
+            executedPrice: $execSim['executed_price'],
+            quantity: $safeQty,
+        );
+
+        $equityClean = max(0.0, $equity);
+        $maxRiskAmount = DecimalMath::mul($equityClean, DecimalMath::div($riskPerTradePct, 100.0, 8));
+        $baseDailyEquity = $dailyStartEquity > 0.0 ? $dailyStartEquity : $equityClean;
+        $maxDailyLoss = DecimalMath::mul($baseDailyEquity, DecimalMath::div($maxDailyLossPct, 100.0, 8));
+        $maxAggregateRiskCap = DecimalMath::mul($equityClean, DecimalMath::div($maxAggregateRiskPct, 100.0, 8));
+        $dailyPnl = DecimalMath::add($dailyRealisedPnl, $unrealisedPnl);
+        $remainingDailyLossBudget = max(0.0, DecimalMath::add($maxDailyLoss, $dailyPnl));
+
+        $snapshot = [
+            'risk_calculation_inputs' => [
+                'portfolio_equity' => $equityClean,
+                'risk_per_trade_pct' => $riskPerTradePct,
+                'max_daily_loss_pct' => $maxDailyLossPct,
+                'max_aggregate_open_risk_pct' => $maxAggregateRiskPct,
+                'market_slippage_bps' => (float) config('trading.charges.market_slippage_bps', 5.0),
+                'trading_style' => $style->value,
+                'order_type' => $orderType->value,
+                'side' => OrderSide::Buy->value,
+            ],
+            'paper_only' => (bool) config('trading.paper_only', true),
+            'real_trading_enabled' => (bool) config('trading.real_trading_enabled', false),
+            'entry_reference_price' => $referencePrice,
+            'expected_execution_price' => $execSim['executed_price'],
+            'stop_loss_price' => $stopLossPrice,
+            'target_price' => $targetPrice,
+            'quantity' => $quantity,
+            'estimated_slippage' => $execSim['slippage_amount'],
+            'estimated_charges' => $chargesPreview['total_charges'],
+            'per_trade_risk' => 0.0,
+            'aggregate_open_risk' => 0.0,
+            'daily_loss_status' => [
+                'daily_realised_pnl' => $dailyRealisedPnl,
+                'unrealised_pnl' => $unrealisedPnl,
+                'daily_pnl' => $dailyPnl,
+                'max_daily_loss' => $maxDailyLoss,
+                'remaining_daily_loss_budget' => $remainingDailyLossBudget,
+            ],
+            'max_risk_per_trade' => $maxRiskAmount,
+            'max_aggregate_risk_cap' => $maxAggregateRiskCap,
+            'available_cash' => $availableCash,
+            'required_net_cash' => $chargesPreview['net_value'],
+            'final_decision' => 'PENDING',
+            'rejection_reason' => null,
+        ];
+
+        $buildResult = static function (bool $passed, ?string $category, ?string $reason, array $snap) use ($execSim, $chargesPreview): array {
+            $snap['final_decision'] = $passed ? 'APPROVED' : 'REJECTED';
+            $snap['rejection_reason'] = $reason;
+
+            return [
+                'passed' => $passed,
+                'failure_category' => $category,
+                'reason' => $reason,
+                'exec_sim' => $execSim,
+                'charges_preview' => $chargesPreview,
+                'snapshot' => $snap,
+            ];
+        };
+
+        if ($quantity <= 0 || $referencePrice <= 0.0) {
+            return $buildResult(false, 'EXECUTION_REJECTED', 'Quantity and market price must be greater than zero.', $snapshot);
+        }
+
+        if ($orderType === OrderType::Limit && ($limitPrice === null || $limitPrice <= 0.0)) {
+            return $buildResult(false, 'EXECUTION_REJECTED', 'A valid positive limit price is required for LIMIT orders.', $snapshot);
+        }
+
+        if ($dailyPnl <= -$maxDailyLoss) {
+            return $buildResult(
+                false,
+                'RISK_LIMIT_EXCEEDED',
+                sprintf(
+                    'Maximum daily loss limit of ₹%.2f (%.2f%%) reached (current daily P&L: ₹%.2f). New BUY orders are blocked today.',
+                    $maxDailyLoss,
+                    $maxDailyLossPct,
+                    $dailyPnl
+                ),
+                $snapshot
+            );
+        }
+
+        if (config('trading.mandatory_stop_loss', true) && ($stopLossPrice === null || $stopLossPrice <= 0.0)) {
+            return $buildResult(false, 'EXECUTION_REJECTED', 'A mandatory stop-loss price is required for every BUY order.', $snapshot);
+        }
+
+        $orderRisk = $this->calculateSlippageAdjustedOrderRisk(
+            side: OrderSide::Buy,
+            orderType: $orderType,
+            style: $style,
+            quantity: $quantity,
+            referencePrice: $referencePrice,
+            limitPrice: $limitPrice,
+            stopLossPrice: (float) $stopLossPrice,
+        );
+
+        $expectedEntry = $orderRisk['expected_entry_price'];
+        $snapshot['expected_execution_price'] = $expectedEntry;
+        $snapshot['estimated_slippage'] = DecimalMath::add($orderRisk['estimated_entry_slippage'], $orderRisk['estimated_exit_slippage']);
+        $snapshot['estimated_charges'] = DecimalMath::add($orderRisk['estimated_entry_charges'], $orderRisk['estimated_exit_charges']);
+
+        if ($stopLossPrice !== null && $stopLossPrice >= $expectedEntry) {
+            return $buildResult(
+                false,
+                'EXECUTION_REJECTED',
+                sprintf(
+                    'Stop-loss price (₹%.2f) must be strictly below expected entry price (₹%.2f) for a LONG BUY.',
+                    $stopLossPrice,
+                    $expectedEntry
+                ),
+                $snapshot
+            );
+        }
+
+        if ($targetPrice !== null && $targetPrice <= $expectedEntry) {
+            return $buildResult(
+                false,
+                'EXECUTION_REJECTED',
+                sprintf(
+                    'Target price (₹%.2f) must be strictly above expected entry price (₹%.2f) for a LONG BUY.',
+                    $targetPrice,
+                    $expectedEntry
+                ),
+                $snapshot
+            );
+        }
+
+        if ($existingPositionState !== null && $existingPositionState['quantity'] > 0) {
+            $oldQty = $existingPositionState['quantity'];
+            $totalQty = $oldQty + $quantity;
+            $oldEntryValue = $existingPositionState['invested_value'];
+            $newEntryValue = DecimalMath::mul($expectedEntry, $quantity);
+            $newAvgEntry = DecimalMath::div(DecimalMath::add($oldEntryValue, $newEntryValue), $totalQty);
+
+            if ($stopLossPrice >= $newAvgEntry) {
+                return $buildResult(
+                    false,
+                    'EXECUTION_REJECTED',
+                    sprintf(
+                        'Proposed stop-loss (₹%.2f) must be strictly below new weighted-average entry (₹%.2f).',
+                        $stopLossPrice,
+                        $newAvgEntry
+                    ),
+                    $snapshot
+                );
+            }
+
+            $combinedSlExitSim = $this->chargesService->simulateExecutionPrice(
+                side: OrderSide::Sell,
+                orderType: OrderType::Market,
+                marketPrice: (float) $stopLossPrice,
+                quantity: $totalQty,
+            );
+            $combinedSlExitPrice = $combinedSlExitSim['executed_price'];
+            $combinedExitCharges = $this->chargesService->calculateCharges(
+                side: OrderSide::Sell,
+                style: $style,
+                executedPrice: $combinedSlExitPrice,
+                quantity: $totalQty,
+            )['total_charges'];
+
+            $combinedPriceRisk = DecimalMath::mul(DecimalMath::sub($newAvgEntry, $combinedSlExitPrice), $totalQty);
+            $resultingPositionRisk = DecimalMath::add(
+                DecimalMath::add($combinedPriceRisk, $existingPositionState['total_charges']),
+                DecimalMath::add($orderRisk['estimated_entry_charges'], $combinedExitCharges)
+            );
+
+            $snapshot['position_averaging'] = [
+                'old_quantity' => $oldQty,
+                'added_quantity' => $quantity,
+                'total_quantity' => $totalQty,
+                'old_average_entry' => $existingPositionState['average_entry_price'],
+                'new_average_entry' => $newAvgEntry,
+                'resulting_position_risk' => $resultingPositionRisk,
+            ];
+            $snapshot['per_trade_risk'] = $resultingPositionRisk;
+            $effectiveTradeRisk = $resultingPositionRisk;
+
+            $oldDownsideFromCurrent = DecimalMath::mul(
+                max(0.0, DecimalMath::sub($existingPositionState['current_price'], $combinedSlExitPrice)),
+                $oldQty
+            );
+            $newSliceDownside = DecimalMath::mul(max(0.0, DecimalMath::sub($expectedEntry, $combinedSlExitPrice)), $quantity);
+            $remainingDownsideFromCurrent = DecimalMath::add(
+                DecimalMath::add($oldDownsideFromCurrent, $newSliceDownside),
+                DecimalMath::add($orderRisk['estimated_entry_charges'], $combinedExitCharges)
+            );
+        } else {
+            $effectiveTradeRisk = $orderRisk['planned_trade_risk'];
+            $snapshot['per_trade_risk'] = $effectiveTradeRisk;
+            $remainingDownsideFromCurrent = $effectiveTradeRisk;
+        }
+
+        if ($effectiveTradeRisk > ($maxRiskAmount + 0.0001)) {
+            $riskPerShare = max(0.0001, $orderRisk['risk_per_share']);
+            $maxQty = (int) floor($maxRiskAmount / $riskPerShare);
+
+            return $buildResult(
+                false,
+                'QUANTITY_ZERO',
+                sprintf(
+                    'Slippage & charge-adjusted risk ₹%.2f exceeds the %.2f%% per-trade limit of ₹%.2f (max ~%d shares at this stop-loss).',
+                    $effectiveTradeRisk,
+                    $riskPerTradePct,
+                    $maxRiskAmount,
+                    $maxQty
+                ),
+                $snapshot
+            );
+        }
+
+        $newAggregateOpenRisk = DecimalMath::add($otherEntryToSlRisk, $effectiveTradeRisk);
+        $totalRemainingDownside = DecimalMath::add($otherCurrentToSlDownside, $remainingDownsideFromCurrent);
+
+        $snapshot['aggregate_open_risk'] = $newAggregateOpenRisk;
+        $snapshot['total_remaining_downside_to_sl'] = $totalRemainingDownside;
+
+        if ($newAggregateOpenRisk > ($maxAggregateRiskCap + 0.0001)) {
+            return $buildResult(
+                false,
+                'RISK_LIMIT_EXCEEDED',
+                sprintf(
+                    'Aggregate open-position risk ₹%.2f would exceed portfolio exposure limit of ₹%.2f.',
+                    $newAggregateOpenRisk,
+                    $maxAggregateRiskCap
+                ),
+                $snapshot
+            );
+        }
+
+        if ($totalRemainingDownside > ($remainingDailyLossBudget + 0.0001)) {
+            return $buildResult(
+                false,
+                'RISK_LIMIT_EXCEEDED',
+                sprintf(
+                    'Combined remaining downside to stop-loss ₹%.2f exceeds remaining daily loss budget of ₹%.2f.',
+                    $totalRemainingDownside,
+                    $remainingDailyLossBudget
+                ),
+                $snapshot
+            );
+        }
+
+        if ($chargesPreview['net_value'] > ($availableCash + 0.0001)) {
+            return $buildResult(
+                false,
+                'INSUFFICIENT_CAPITAL',
+                sprintf(
+                    'Insufficient virtual cash. Required ₹%.2f (incl. charges), available ₹%.2f.',
+                    $chargesPreview['net_value'],
+                    $availableCash
+                ),
+                $snapshot
+            );
+        }
+
+        return $buildResult(true, null, null, $snapshot);
+    }
+
+    /**
+     * Calculate maximum safe whole-share quantity on arbitrary portfolio or backtest state.
+     *
+     * @return array{
+     *     quantity: int,
+     *     failure_category: ?string,
+     *     failure_reason: ?string,
+     *     evaluation: ?array<string, mixed>
+     * }
+     */
+    public function calculateSafeQuantityFromState(
+        int $lotSize,
+        TradingStyle $style,
+        OrderType $orderType,
+        float $referencePrice,
+        float $stopLossPrice,
+        ?float $limitPrice,
+        ?float $targetPrice,
+        float $availableCash,
+        float $equity,
+        float $dailyStartEquity,
+        float $dailyRealisedPnl,
+        float $unrealisedPnl,
+        float $riskPerTradePct,
+        float $maxDailyLossPct,
+        float $maxAggregateRiskPct,
+        float $otherEntryToSlRisk = 0.0,
+        float $otherCurrentToSlDownside = 0.0,
+    ): array {
+        if ($referencePrice <= 0.0 || $stopLossPrice <= 0.0 || $stopLossPrice >= $referencePrice) {
+            return [
+                'quantity' => 0,
+                'failure_category' => 'EXECUTION_REJECTED',
+                'failure_reason' => 'Invalid stop-loss or reference price.',
+                'evaluation' => null,
+            ];
+        }
+
+        $safeLotSize = max(1, $lotSize);
+        $maxCashQty = (int) (floor((int) floor($availableCash / $referencePrice) / $safeLotSize) * $safeLotSize);
+
+        if ($maxCashQty < $safeLotSize) {
+            return [
+                'quantity' => 0,
+                'failure_category' => 'INSUFFICIENT_CAPITAL',
+                'failure_reason' => sprintf(
+                    'Available cash ₹%.2f is insufficient to buy minimum %d share(s) at ₹%.2f.',
+                    $availableCash,
+                    $safeLotSize,
+                    $referencePrice
+                ),
+                'evaluation' => null,
+            ];
+        }
+
+        $bestQty = 0;
+        $bestEval = null;
+        $firstFailureCategory = null;
+        $firstFailureReason = null;
+
+        for ($qty = $safeLotSize; $qty <= $maxCashQty; $qty += $safeLotSize) {
+            $eval = $this->evaluateSimulatedBuyState(
+                orderType: $orderType,
+                style: $style,
+                quantity: $qty,
+                referencePrice: $referencePrice,
+                limitPrice: $limitPrice,
+                stopLossPrice: $stopLossPrice,
+                targetPrice: $targetPrice,
+                availableCash: $availableCash,
+                equity: $equity,
+                dailyStartEquity: $dailyStartEquity,
+                dailyRealisedPnl: $dailyRealisedPnl,
+                unrealisedPnl: $unrealisedPnl,
+                riskPerTradePct: $riskPerTradePct,
+                maxDailyLossPct: $maxDailyLossPct,
+                maxAggregateRiskPct: $maxAggregateRiskPct,
+                otherEntryToSlRisk: $otherEntryToSlRisk,
+                otherCurrentToSlDownside: $otherCurrentToSlDownside,
+            );
+
+            if (! $eval['passed']) {
+                $firstFailureCategory = $eval['failure_category'];
+                $firstFailureReason = $eval['reason'];
+                break;
+            }
+
+            $bestQty = $qty;
+            $bestEval = $eval;
+        }
+
+        return [
+            'quantity' => $bestQty,
+            'failure_category' => $bestQty === 0 ? $firstFailureCategory : null,
+            'failure_reason' => $bestQty === 0 ? $firstFailureReason : null,
+            'evaluation' => $bestEval,
+        ];
+    }
+
+    /**
      * Calculate maximum safe quantity for an automated or assisted BUY entry respecting:
      * 1% per-trade slippage-adjusted risk, aggregate open risk, remaining daily loss budget, and cash.
      */
@@ -118,58 +524,34 @@ class RiskManagementService
         float $stopLossPrice,
         ?float $limitPrice = null,
     ): int {
-        if ($referencePrice <= 0.0 || $stopLossPrice <= 0.0 || $stopLossPrice >= $referencePrice) {
+        if (! $instrument->is_active || $instrument->exchange !== 'NSE') {
             return 0;
         }
 
-        $lotSize = max(1, (int) $instrument->lot_size);
-        $availableCash = (float) $portfolio->available_cash;
-        $maxCashQty = (int) (floor((int) floor($availableCash / $referencePrice) / $lotSize) * $lotSize);
+        $otherExposure = $this->computeOtherOpenExposure($portfolio);
+        $maxAggregatePct = (float) config('trading.max_aggregate_open_risk_pct', (float) $portfolio->max_daily_loss_pct);
 
-        if ($maxCashQty < $lotSize) {
-            return 0;
-        }
+        $sizing = $this->calculateSafeQuantityFromState(
+            lotSize: max(1, (int) $instrument->lot_size),
+            style: $style,
+            orderType: $orderType,
+            referencePrice: $referencePrice,
+            stopLossPrice: $stopLossPrice,
+            limitPrice: $limitPrice,
+            targetPrice: null,
+            availableCash: (float) $portfolio->available_cash,
+            equity: $portfolio->totalPortfolioValue(),
+            dailyStartEquity: (float) $portfolio->daily_start_equity,
+            dailyRealisedPnl: (float) $portfolio->daily_realised_pnl,
+            unrealisedPnl: (float) $portfolio->unrealised_pnl,
+            riskPerTradePct: (float) $portfolio->risk_per_trade_pct,
+            maxDailyLossPct: (float) $portfolio->max_daily_loss_pct,
+            maxAggregateRiskPct: $maxAggregatePct,
+            otherEntryToSlRisk: $otherExposure['entry_to_sl_risk'],
+            otherCurrentToSlDownside: $otherExposure['current_to_sl_downside'],
+        );
 
-        $bestQty = 0;
-        for ($qty = $lotSize; $qty <= $maxCashQty; $qty += $lotSize) {
-            $execSim = $this->chargesService->simulateExecutionPrice(
-                side: OrderSide::Buy,
-                orderType: $orderType,
-                marketPrice: $referencePrice,
-                quantity: $qty,
-                limitPrice: $limitPrice,
-            );
-            $charges = $this->chargesService->calculateCharges(
-                side: OrderSide::Buy,
-                style: $style,
-                executedPrice: $execSim['executed_price'],
-                quantity: $qty,
-            );
-
-            $validation = $this->validateOrder(
-                portfolio: $portfolio,
-                instrument: $instrument,
-                side: OrderSide::Buy,
-                orderType: $orderType,
-                style: $style,
-                quantity: $qty,
-                referencePrice: $referencePrice,
-                limitPrice: $limitPrice,
-                stopLossPrice: $stopLossPrice,
-                targetPrice: null,
-                requiredNetCash: $charges['net_value'],
-                estimatedEntryCharges: $charges['total_charges'],
-                estimatedEntrySlippage: $execSim['slippage_amount'],
-            );
-
-            if (! $validation['passed']) {
-                break;
-            }
-
-            $bestQty = $qty;
-        }
-
-        return $bestQty;
+        return $sizing['quantity'];
     }
 
     /**
@@ -286,8 +668,7 @@ class RiskManagementService
     }
 
     /**
-     * Validate BUY entry (and position-averaging additions) with slippage-adjusted,
-     * per-trade, aggregate open-position, and daily-loss budget rules.
+     * Validate BUY entry (and position-averaging additions) using the shared portfolio risk evaluator.
      *
      * @param  array<string, mixed>  $snapshot
      * @return array{passed: bool, reason: ?string, snapshot: array<string, mixed>}
@@ -311,192 +692,45 @@ class RiskManagementService
         ?int $excludeOrderId,
         array $snapshot,
     ): array {
-        // Daily loss circuit breaker (3% max daily loss).
-        if ($dailyPnl <= -$maxDailyLoss) {
-            return $this->fail(
-                sprintf(
-                    'Maximum daily loss limit of ₹%.2f (%.2f%%) reached (current daily P&L: ₹%.2f). New BUY orders are blocked today.',
-                    $maxDailyLoss,
-                    (float) $portfolio->max_daily_loss_pct,
-                    $dailyPnl
-                ),
-                $snapshot
-            );
+        $otherExposure = $this->computeOtherOpenExposure($portfolio, $openPosition?->id, $excludeOrderId);
+        $maxAggregatePct = (float) config('trading.max_aggregate_open_risk_pct', (float) $portfolio->max_daily_loss_pct);
+
+        $existingPositionState = null;
+        if ($openPosition !== null && $openPosition->quantity > 0) {
+            $existingPositionState = [
+                'quantity' => (int) $openPosition->quantity,
+                'invested_value' => (float) $openPosition->invested_value,
+                'average_entry_price' => (float) $openPosition->average_entry_price,
+                'current_price' => (float) $openPosition->current_price,
+                'total_charges' => (float) $openPosition->total_charges,
+            ];
         }
 
-        // Mandatory Stop-Loss check.
-        if (config('trading.mandatory_stop_loss', true) && ($stopLossPrice === null || $stopLossPrice <= 0.0)) {
-            return $this->fail('A mandatory stop-loss price is required for every BUY order.', $snapshot);
-        }
-
-        $orderRisk = $this->calculateSlippageAdjustedOrderRisk(
-            side: OrderSide::Buy,
+        $evaluation = $this->evaluateSimulatedBuyState(
             orderType: $orderType,
             style: $style,
             quantity: $quantity,
             referencePrice: $referencePrice,
             limitPrice: $limitPrice,
-            stopLossPrice: (float) $stopLossPrice,
+            stopLossPrice: $stopLossPrice,
+            targetPrice: $targetPrice,
+            availableCash: (float) $portfolio->available_cash,
+            equity: max(0.0, $portfolio->totalPortfolioValue()),
+            dailyStartEquity: (float) $portfolio->daily_start_equity,
+            dailyRealisedPnl: (float) $portfolio->daily_realised_pnl,
+            unrealisedPnl: (float) $portfolio->unrealised_pnl,
+            riskPerTradePct: (float) $portfolio->risk_per_trade_pct,
+            maxDailyLossPct: (float) $portfolio->max_daily_loss_pct,
+            maxAggregateRiskPct: $maxAggregatePct,
+            otherEntryToSlRisk: $otherExposure['entry_to_sl_risk'],
+            otherCurrentToSlDownside: $otherExposure['current_to_sl_downside'],
+            existingPositionState: $existingPositionState,
         );
 
-        $expectedEntry = $orderRisk['expected_entry_price'];
-        $snapshot['expected_execution_price'] = $expectedEntry;
-        $snapshot['estimated_slippage'] = DecimalMath::add($orderRisk['estimated_entry_slippage'], $orderRisk['estimated_exit_slippage']);
-        $snapshot['estimated_charges'] = DecimalMath::add($orderRisk['estimated_entry_charges'], $orderRisk['estimated_exit_charges']);
-
-        if ($stopLossPrice !== null && $stopLossPrice >= $expectedEntry) {
-            return $this->fail(
-                sprintf(
-                    'Stop-loss price (₹%.2f) must be strictly below expected entry price (₹%.2f) for a LONG BUY.',
-                    $stopLossPrice,
-                    $expectedEntry
-                ),
-                $snapshot
-            );
-        }
-
-        if ($targetPrice !== null && $targetPrice <= $expectedEntry) {
-            return $this->fail(
-                sprintf(
-                    'Target price (₹%.2f) must be strictly above expected entry price (₹%.2f) for a LONG BUY.',
-                    $targetPrice,
-                    $expectedEntry
-                ),
-                $snapshot
-            );
-        }
-
-        // Position-averaging revalidation when adding to an existing open position.
-        if ($openPosition !== null && $openPosition->quantity > 0) {
-            $oldQty = $openPosition->quantity;
-            $totalQty = $oldQty + $quantity;
-            $oldEntryValue = (float) $openPosition->invested_value;
-            $newEntryValue = DecimalMath::mul($expectedEntry, $quantity);
-            $newAvgEntry = DecimalMath::div(DecimalMath::add($oldEntryValue, $newEntryValue), $totalQty);
-
-            if ($stopLossPrice >= $newAvgEntry) {
-                return $this->fail(
-                    sprintf(
-                        'Proposed stop-loss (₹%.2f) must be strictly below new weighted-average entry (₹%.2f).',
-                        $stopLossPrice,
-                        $newAvgEntry
-                    ),
-                    $snapshot
-                );
-            }
-
-            $combinedSlExitSim = $this->chargesService->simulateExecutionPrice(
-                side: OrderSide::Sell,
-                orderType: OrderType::Market,
-                marketPrice: (float) $stopLossPrice,
-                quantity: $totalQty,
-            );
-            $combinedSlExitPrice = $combinedSlExitSim['executed_price'];
-            $combinedExitCharges = $this->chargesService->calculateCharges(
-                side: OrderSide::Sell,
-                style: $style,
-                executedPrice: $combinedSlExitPrice,
-                quantity: $totalQty,
-            )['total_charges'];
-
-            $combinedPriceRisk = DecimalMath::mul(DecimalMath::sub($newAvgEntry, $combinedSlExitPrice), $totalQty);
-            $resultingPositionRisk = DecimalMath::add(
-                DecimalMath::add($combinedPriceRisk, (float) $openPosition->total_charges),
-                DecimalMath::add($orderRisk['estimated_entry_charges'], $combinedExitCharges)
-            );
-
-            $snapshot['position_averaging'] = [
-                'old_quantity' => $oldQty,
-                'added_quantity' => $quantity,
-                'total_quantity' => $totalQty,
-                'old_average_entry' => (float) $openPosition->average_entry_price,
-                'new_average_entry' => $newAvgEntry,
-                'resulting_position_risk' => $resultingPositionRisk,
-            ];
-            $snapshot['per_trade_risk'] = $resultingPositionRisk;
-            $effectiveTradeRisk = $resultingPositionRisk;
-
-            // Remaining downside from current/expected price to stop-loss without double-counting MTM loss.
-            $oldDownsideFromCurrent = DecimalMath::mul(max(0.0, DecimalMath::sub((float) $openPosition->current_price, $combinedSlExitPrice)), $oldQty);
-            $newSliceDownside = DecimalMath::mul(max(0.0, DecimalMath::sub($expectedEntry, $combinedSlExitPrice)), $quantity);
-            $remainingDownsideFromCurrent = DecimalMath::add(
-                DecimalMath::add($oldDownsideFromCurrent, $newSliceDownside),
-                DecimalMath::add($orderRisk['estimated_entry_charges'], $combinedExitCharges)
-            );
-        } else {
-            $effectiveTradeRisk = $orderRisk['planned_trade_risk'];
-            $snapshot['per_trade_risk'] = $effectiveTradeRisk;
-            $remainingDownsideFromCurrent = $effectiveTradeRisk;
-        }
-
-        // 1% Risk-per-trade check (after slippage and charges).
-        if ($effectiveTradeRisk > ($maxRiskAmount + 0.0001)) {
-            $riskPerShare = max(0.0001, $orderRisk['risk_per_share']);
-            $maxQty = (int) floor($maxRiskAmount / $riskPerShare);
-
-            return $this->fail(
-                sprintf(
-                    'Slippage & charge-adjusted risk ₹%.2f exceeds the %.2f%% per-trade limit of ₹%.2f (max ~%d shares at this stop-loss).',
-                    $effectiveTradeRisk,
-                    (float) $portfolio->risk_per_trade_pct,
-                    $maxRiskAmount,
-                    $maxQty
-                ),
-                $snapshot
-            );
-        }
-
-        // Aggregate open-position risk across all OTHER open positions & pending open BUY limit orders.
-        $otherExposure = $this->computeOtherOpenExposure($portfolio, $openPosition?->id, $excludeOrderId);
-        $newAggregateOpenRisk = DecimalMath::add($otherExposure['entry_to_sl_risk'], $effectiveTradeRisk);
-        $totalRemainingDownside = DecimalMath::add($otherExposure['current_to_sl_downside'], $remainingDownsideFromCurrent);
-
-        $snapshot['aggregate_open_risk'] = $newAggregateOpenRisk;
-        $snapshot['total_remaining_downside_to_sl'] = $totalRemainingDownside;
-
-        if ($newAggregateOpenRisk > ($maxAggregateRiskCap + 0.0001)) {
-            return $this->fail(
-                sprintf(
-                    'Aggregate open-position risk ₹%.2f would exceed portfolio exposure limit of ₹%.2f.',
-                    $newAggregateOpenRisk,
-                    $maxAggregateRiskCap
-                ),
-                $snapshot
-            );
-        }
-
-        if ($totalRemainingDownside > ($remainingDailyLossBudget + 0.0001)) {
-            return $this->fail(
-                sprintf(
-                    'Combined remaining downside to stop-loss ₹%.2f exceeds remaining daily loss budget of ₹%.2f.',
-                    $totalRemainingDownside,
-                    $remainingDailyLossBudget
-                ),
-                $snapshot
-            );
-        }
-
-        // Available virtual cash check (including brokerage & statutory charges).
-        $availableCash = (float) $portfolio->available_cash;
-        $snapshot['required_net_cash'] = $requiredNetCash;
-
-        if ($requiredNetCash > ($availableCash + 0.0001)) {
-            return $this->fail(
-                sprintf(
-                    'Insufficient virtual cash. Required ₹%.2f (incl. charges), available ₹%.2f.',
-                    $requiredNetCash,
-                    $availableCash
-                ),
-                $snapshot
-            );
-        }
-
-        $snapshot['final_decision'] = 'APPROVED';
-
         return [
-            'passed' => true,
-            'reason' => null,
-            'snapshot' => $snapshot,
+            'passed' => $evaluation['passed'],
+            'reason' => $evaluation['reason'],
+            'snapshot' => $evaluation['snapshot'],
         ];
     }
 
@@ -614,14 +848,21 @@ class RiskManagementService
             return $this->fail('No open LONG position found for this instrument and trading style to SELL.', $snapshot);
         }
 
-        $snapshot['open_position_quantity'] = $openPosition->quantity;
+        $reservedQty = (int) ($openPosition->reserved_quantity ?? 0);
+        $availableSellable = $openPosition->availableSellableQuantity();
 
-        if ($quantity > $openPosition->quantity) {
+        $snapshot['open_position_quantity'] = $openPosition->quantity;
+        $snapshot['reserved_sell_quantity'] = $reservedQty;
+        $snapshot['available_sellable_quantity'] = $availableSellable;
+
+        if ($quantity > $availableSellable) {
             return $this->fail(
                 sprintf(
-                    'Cannot SELL %d shares; only %d shares held in open position.',
+                    'Cannot SELL %d shares; only %d unreserved shares available (held: %d, reserved by pending SELL orders: %d).',
                     $quantity,
-                    $openPosition->quantity
+                    $availableSellable,
+                    $openPosition->quantity,
+                    $reservedQty
                 ),
                 $snapshot
             );

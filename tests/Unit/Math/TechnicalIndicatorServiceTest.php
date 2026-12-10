@@ -97,6 +97,33 @@ class TechnicalIndicatorServiceTest extends TestCase
         $this->assertEqualsWithDelta(120.0, $vwap[2], 0.0001);
     }
 
+    public function test_daily_rolling_vwap_and_zero_volume_handling(): void
+    {
+        $dailyCandles = [
+            ['candle_time' => '2026-12-01 15:30:00', 'high' => 102, 'low' => 98, 'close' => 100, 'volume' => 100], // TP=100
+            ['candle_time' => '2026-12-02 15:30:00', 'high' => 112, 'low' => 108, 'close' => 110, 'volume' => 300], // TP=110
+            ['candle_time' => '2026-12-03 15:30:00', 'high' => 122, 'low' => 118, 'close' => 120, 'volume' => 200], // TP=120
+        ];
+
+        // 2-bar rolling VWAP on daily candles:
+        // Bar 0: 100
+        // Bar 1: (100*100 + 110*300) / 400 = 107.5
+        // Bar 2: (110*300 + 120*200) / 500 = 57000 / 500 = 114.0 (NOT reset to 120.0!)
+        $rolling = $this->indicators->vwapForTimeframe($dailyCandles, '1d', dailyRollingPeriod: 2);
+        $this->assertEqualsWithDelta(100.0, $rolling[0], 0.0001);
+        $this->assertEqualsWithDelta(107.5, $rolling[1], 0.0001);
+        $this->assertEqualsWithDelta(114.0, $rolling[2], 0.0001);
+
+        // Zero or missing volume candles must return null without division-by-zero errors.
+        $zeroVol = [
+            ['candle_time' => '2026-12-08 09:15:00', 'high' => 102, 'low' => 98, 'close' => 100, 'volume' => 0],
+            ['candle_time' => '2026-12-08 09:30:00', 'high' => 105, 'low' => 99, 'close' => 104],
+        ];
+        $vwapZero = $this->indicators->vwapForTimeframe($zeroVol, '15m');
+        $this->assertNull($vwapZero[0]);
+        $this->assertNull($vwapZero[1]);
+    }
+
     public function test_atr_and_adx_calculations(): void
     {
         $candles = [];

@@ -11,6 +11,8 @@ use App\Models\MarketCandle;
 use App\Models\TradingStrategy;
 use App\Services\Math\PerformanceMathService;
 use App\Services\Strategy\StrategySignalEvaluator;
+use App\Services\Trading\DecimalMath;
+use App\Services\Trading\RiskManagementService;
 use App\Services\Trading\TransactionChargesService;
 use InvalidArgumentException;
 
@@ -20,10 +22,12 @@ class BacktestService
         private readonly StrategySignalEvaluator $signalEvaluator,
         private readonly TransactionChargesService $chargesService,
         private readonly PerformanceMathService $performanceMath,
+        private readonly RiskManagementService $riskService,
     ) {}
 
     /**
-     * Run a realistic historical backtest over stored candles with charges, slippage, and 1% risk sizing.
+     * Run a historical backtest over stored candles using the shared risk-management,
+     * slippage, transaction-charge, and whole-share sizing engine, persisting diagnostics.
      */
     public function run(
         TradingStrategy $strategy,
@@ -39,15 +43,20 @@ class BacktestService
             throw new InvalidArgumentException('Initial capital must be positive.');
         }
 
+        // Reject unsupported or invalid strategy parameters immediately.
+        $resolvedParams = $this->signalEvaluator->validateAndResolveParameters($strategy);
+        $warmupBars = $this->signalEvaluator->warmupBarsRequired($strategy);
+
         $candleRows = MarketCandle::query()
             ->where('instrument_id', $instrument->id)
             ->where('timeframe', $timeframe)
             ->orderBy('candle_time')
             ->get();
 
-        if ($candleRows->count() < 35) {
+        $totalBars = $candleRows->count();
+        if ($totalBars === 0) {
             throw new InvalidArgumentException(
-                sprintf('At least 35 candles are required to backtest %s (%s). Found %d.', $instrument->symbol, $timeframe, $candleRows->count())
+                sprintf('No %s candles found to backtest %s.', $timeframe, $instrument->symbol)
             );
         }
 
@@ -60,18 +69,80 @@ class BacktestService
             'volume' => (int) $c->volume,
         ])->values()->all();
 
-        $totalBars = count($candles);
-        $indicators = $this->signalEvaluator->computeIndicatorSeries($candles);
+        $isDemoCandles = $candleRows->contains(fn (MarketCandle $c): bool => (bool) $c->is_demo);
+        $dataSource = $isDemoCandles ? 'DEMO_SIMULATED' : 'IMPORTED_HISTORICAL';
+        $minRequiredBars = max(35, $warmupBars + 5);
 
-        $evalStartIdx = 28;
+        if ($totalBars < $minRequiredBars) {
+            $explanation = sprintf(
+                'Insufficient data: %d %s candle(s) available for %s; at least %d required (%d warm-up + evaluation window).',
+                $totalBars,
+                $timeframe,
+                $instrument->symbol,
+                $minRequiredBars,
+                $warmupBars
+            );
+
+            return BacktestResult::query()->create([
+                'user_id' => $userId,
+                'strategy_id' => $strategy->id,
+                'instrument_id' => $instrument->id,
+                'timeframe' => $timeframe,
+                'period_start' => $candles[0]['candle_time'],
+                'period_end' => $candles[$totalBars - 1]['candle_time'],
+                'initial_capital' => $capitalStart,
+                'final_capital' => $capitalStart,
+                'total_trades' => 0,
+                'win_rate' => 0.0,
+                'profit_factor' => 0.0,
+                'max_drawdown_pct' => 0.0,
+                'sharpe_ratio' => 0.0,
+                'expectancy' => 0.0,
+                'equity_curve' => [],
+                'metrics_json' => [
+                    'gross_profit' => 0.0,
+                    'gross_loss' => 0.0,
+                    'max_drawdown_amount' => 0.0,
+                    'is_demo_candles' => $isDemoCandles,
+                    'trades_sample' => [],
+                    'resolved_parameters' => $resolvedParams,
+                    'diagnostics' => [
+                        'total_candles' => $totalBars,
+                        'warmup_candles' => $warmupBars,
+                        'candles_evaluated' => 0,
+                        'buy_signals' => 0,
+                        'sell_signals' => 0,
+                        'rejected_strategy_conditions' => 0,
+                        'rejected_zero_quantity' => 0,
+                        'rejected_insufficient_capital' => 0,
+                        'rejected_risk_limits' => 0,
+                        'rejected_execution' => 0,
+                        'completed_trades' => 0,
+                        'data_source' => $dataSource,
+                        'timeframe' => $timeframe,
+                        'period_start' => $candles[0]['candle_time'],
+                        'period_end' => $candles[$totalBars - 1]['candle_time'],
+                        'is_out_of_sample' => $outOfSampleOnly,
+                        'zero_trade_status' => 'INSUFFICIENT_DATA',
+                        'explanation' => $explanation,
+                    ],
+                ],
+                'is_out_of_sample' => $outOfSampleOnly,
+            ]);
+        }
+
+        $indicators = $this->signalEvaluator->computeIndicatorSeries($candles, $strategy, $timeframe);
+
+        $evalStartIdx = max(28, $warmupBars);
         if ($outOfSampleOnly) {
             $splitIdx = (int) floor($totalBars * (1.0 - $outOfSampleFraction));
-            $evalStartIdx = max(28, min($totalBars - 5, $splitIdx));
+            $evalStartIdx = max($warmupBars, 28, min($totalBars - 5, $splitIdx));
         }
 
         $style = $strategy->trading_style ?? TradingStyle::Intraday;
         $riskPct = (float) ($strategy->risk_rules['risk_per_trade_pct'] ?? config('trading.risk_per_trade_pct', 1.0));
         $maxDailyLossPct = (float) ($strategy->risk_rules['max_daily_loss_pct'] ?? config('trading.max_daily_loss_pct', 3.0));
+        $maxAggregateRiskPct = (float) config('trading.max_aggregate_open_risk_pct', $maxDailyLossPct);
 
         $cash = $capitalStart;
         $openPos = null;
@@ -84,9 +155,29 @@ class BacktestService
         $dailyStartEquity = $capitalStart;
         $dailyRealisedPnl = 0.0;
 
+        $diagnostics = [
+            'total_candles' => $totalBars,
+            'warmup_candles' => $evalStartIdx,
+            'candles_evaluated' => 0,
+            'buy_signals' => 0,
+            'sell_signals' => 0,
+            'rejected_strategy_conditions' => 0,
+            'rejected_zero_quantity' => 0,
+            'rejected_insufficient_capital' => 0,
+            'rejected_risk_limits' => 0,
+            'rejected_execution' => 0,
+            'completed_trades' => 0,
+            'data_source' => $dataSource,
+            'timeframe' => $timeframe,
+            'period_start' => $candles[$evalStartIdx]['candle_time'],
+            'period_end' => $candles[$totalBars - 1]['candle_time'],
+            'is_out_of_sample' => $outOfSampleOnly,
+        ];
+
         for ($i = $evalStartIdx; $i < $totalBars; $i++) {
             $bar = $candles[$i];
             $barDay = substr($bar['candle_time'], 0, 10);
+            $diagnostics['candles_evaluated']++;
 
             if ($currentDay !== $barDay) {
                 $currentDay = $barDay;
@@ -111,6 +202,9 @@ class BacktestService
                     $exitReason = 'TARGET';
                 } else {
                     $signal = $this->signalEvaluator->evaluateAtIndex($strategy, $candles, $indicators, $i);
+                    if ($signal['action'] === 'SELL') {
+                        $diagnostics['sell_signals']++;
+                    }
                     if ($signal['action'] === 'SELL' || $i === $totalBars - 1) {
                         $exitPrice = $this->chargesService->simulateExecutionPrice(
                             OrderSide::Sell,
@@ -130,12 +224,12 @@ class BacktestService
                         $openPos['qty']
                     );
 
-                    $grossPnl = round(($exitPrice - $openPos['entry_price']) * $openPos['qty'], 4);
-                    $totalCharges = round($openPos['entry_charges'] + $sellCharges['total_charges'], 4);
-                    $netPnl = round($grossPnl - $totalCharges, 4);
+                    $grossPnl = DecimalMath::mul(DecimalMath::sub($exitPrice, $openPos['entry_price']), $openPos['qty']);
+                    $totalCharges = DecimalMath::add($openPos['entry_charges'], $sellCharges['total_charges']);
+                    $netPnl = DecimalMath::sub($grossPnl, $totalCharges);
 
-                    $cash = round($cash + $sellCharges['net_value'], 4);
-                    $dailyRealisedPnl += $netPnl;
+                    $cash = DecimalMath::add($cash, $sellCharges['net_value']);
+                    $dailyRealisedPnl = DecimalMath::add($dailyRealisedPnl, $netPnl);
 
                     $trades[] = [
                         'entered_at' => $openPos['entered_at'],
@@ -152,69 +246,65 @@ class BacktestService
                     $openPos = null;
                 }
             } elseif ($i < $totalBars - 1) {
-                $maxDailyLoss = $dailyStartEquity * ($maxDailyLossPct / 100.0);
-                if ($dailyRealisedPnl > -$maxDailyLoss) {
-                    $signal = $this->signalEvaluator->evaluateAtIndex($strategy, $candles, $indicators, $i);
+                $signal = $this->signalEvaluator->evaluateAtIndex($strategy, $candles, $indicators, $i);
 
-                    if ($signal['action'] === 'BUY' && $signal['stop_loss_price'] !== null && $signal['stop_loss_price'] < $bar['close']) {
-                        $sizing = $this->performanceMath->positionSizing(
-                            capital: $cash,
-                            riskPct: $riskPct,
-                            entryPrice: $bar['close'],
-                            stopLossPrice: (float) $signal['stop_loss_price'],
+                if ($signal['action'] === 'BUY') {
+                    $diagnostics['buy_signals']++;
+
+                    if ($signal['stop_loss_price'] === null || $signal['stop_loss_price'] >= $bar['close']) {
+                        $diagnostics['rejected_execution']++;
+                    } else {
+                        $sizing = $this->riskService->calculateSafeQuantityFromState(
                             lotSize: max(1, (int) $instrument->lot_size),
-                            capByCapital: true,
+                            style: $style,
+                            orderType: OrderType::Market,
+                            referencePrice: (float) $bar['close'],
+                            stopLossPrice: (float) $signal['stop_loss_price'],
+                            limitPrice: null,
+                            targetPrice: $signal['target_price'] !== null ? (float) $signal['target_price'] : null,
+                            availableCash: $cash,
+                            equity: $cash,
+                            dailyStartEquity: $dailyStartEquity,
+                            dailyRealisedPnl: $dailyRealisedPnl,
+                            unrealisedPnl: 0.0,
+                            riskPerTradePct: $riskPct,
+                            maxDailyLossPct: $maxDailyLossPct,
+                            maxAggregateRiskPct: $maxAggregateRiskPct,
                         );
 
                         $qty = $sizing['quantity'];
-                        if ($qty > 0) {
-                            $execSim = $this->chargesService->simulateExecutionPrice(
-                                OrderSide::Buy,
-                                OrderType::Market,
-                                $bar['close'],
-                                $qty
-                            );
-                            $buyCharges = $this->chargesService->calculateCharges(
-                                OrderSide::Buy,
-                                $style,
-                                $execSim['executed_price'],
-                                $qty
-                            );
+                        if ($qty > 0 && $sizing['evaluation'] !== null) {
+                            $execSim = $sizing['evaluation']['exec_sim'];
+                            $buyCharges = $sizing['evaluation']['charges_preview'];
 
-                            if ($buyCharges['net_value'] > $cash && $qty > 1) {
-                                $qty--;
-                                $execSim = $this->chargesService->simulateExecutionPrice(
-                                    OrderSide::Buy,
-                                    OrderType::Market,
-                                    $bar['close'],
-                                    $qty
-                                );
-                                $buyCharges = $this->chargesService->calculateCharges(
-                                    OrderSide::Buy,
-                                    $style,
-                                    $execSim['executed_price'],
-                                    $qty
-                                );
-                            }
-
-                            if ($buyCharges['net_value'] <= $cash && $qty > 0) {
-                                $cash = round($cash - $buyCharges['net_value'], 4);
-                                $openPos = [
-                                    'qty' => $qty,
-                                    'entry_price' => $execSim['executed_price'],
-                                    'entry_charges' => $buyCharges['total_charges'],
-                                    'stop_loss' => (float) $signal['stop_loss_price'],
-                                    'target' => $signal['target_price'] !== null ? (float) $signal['target_price'] : null,
-                                    'entered_at' => $bar['candle_time'],
-                                ];
-                            }
+                            $cash = DecimalMath::sub($cash, $buyCharges['net_value']);
+                            $openPos = [
+                                'qty' => $qty,
+                                'entry_price' => $execSim['executed_price'],
+                                'entry_charges' => $buyCharges['total_charges'],
+                                'stop_loss' => (float) $signal['stop_loss_price'],
+                                'target' => $signal['target_price'] !== null ? (float) $signal['target_price'] : null,
+                                'entered_at' => $bar['candle_time'],
+                            ];
+                        } else {
+                            match ($sizing['failure_category']) {
+                                'QUANTITY_ZERO' => $diagnostics['rejected_zero_quantity']++,
+                                'INSUFFICIENT_CAPITAL' => $diagnostics['rejected_insufficient_capital']++,
+                                'RISK_LIMIT_EXCEEDED' => $diagnostics['rejected_risk_limits']++,
+                                default => $diagnostics['rejected_execution']++,
+                            };
                         }
                     }
+                } elseif ($signal['action'] === 'SELL') {
+                    $diagnostics['sell_signals']++;
+                    $diagnostics['rejected_strategy_conditions']++;
+                } else {
+                    $diagnostics['rejected_strategy_conditions']++;
                 }
             }
 
-            $mtmValue = $openPos !== null ? ($bar['close'] * $openPos['qty']) : 0.0;
-            $equity = round($cash + $mtmValue, 4);
+            $mtmValue = $openPos !== null ? DecimalMath::mul($bar['close'], $openPos['qty']) : 0.0;
+            $equity = DecimalMath::add($cash, $mtmValue);
             $equityCurve[] = [
                 'time' => $bar['candle_time'],
                 'equity' => $equity,
@@ -225,6 +315,11 @@ class BacktestService
             }
             $prevEquity = $equity;
         }
+
+        $diagnostics['completed_trades'] = count($trades);
+        [$zeroStatus, $explanation] = $this->summarizeDiagnostics($diagnostics, $strategy->code, $instrument->symbol);
+        $diagnostics['zero_trade_status'] = $zeroStatus;
+        $diagnostics['explanation'] = $explanation;
 
         $tradePnls = array_column($trades, 'net_pnl');
         $equityValues = array_merge([$capitalStart], array_column($equityCurve, 'equity'));
@@ -267,10 +362,79 @@ class BacktestService
                 'gross_profit' => $pfData['gross_profit'],
                 'gross_loss' => $pfData['gross_loss'],
                 'max_drawdown_amount' => $mddData['max_drawdown_amount'],
-                'is_demo_candles' => $candleRows->contains(fn (MarketCandle $c): bool => (bool) $c->is_demo),
+                'is_demo_candles' => $isDemoCandles,
                 'trades_sample' => array_slice($trades, -20),
+                'resolved_parameters' => $resolvedParams,
+                'diagnostics' => $diagnostics,
             ],
             'is_out_of_sample' => $outOfSampleOnly,
         ]);
+    }
+
+    /**
+     * Build zero-trade diagnostic classification and human-readable explanation.
+     *
+     * @param  array<string, mixed>  $diagnostics
+     * @return array{0: string, 1: string}
+     */
+    private function summarizeDiagnostics(array $diagnostics, string $strategyCode, string $symbol): array
+    {
+        if ((int) $diagnostics['completed_trades'] > 0) {
+            return [
+                'EXECUTED',
+                sprintf(
+                    'Executed %d completed trade(s) from %d BUY signal(s) across %d evaluated %s candle(s).',
+                    $diagnostics['completed_trades'],
+                    $diagnostics['buy_signals'],
+                    $diagnostics['candles_evaluated'],
+                    $diagnostics['timeframe']
+                ),
+            ];
+        }
+
+        if ((int) $diagnostics['candles_evaluated'] <= 0) {
+            return [
+                'INSUFFICIENT_DATA',
+                sprintf('Insufficient %s candles for %s after indicator warm-up.', $diagnostics['timeframe'], $symbol),
+            ];
+        }
+
+        if ((int) $diagnostics['buy_signals'] === 0) {
+            return [
+                'NO_SIGNAL',
+                sprintf(
+                    'No trades executed because %s generated 0 BUY signals across %d evaluated %s candle(s) on %s.',
+                    $strategyCode,
+                    $diagnostics['candles_evaluated'],
+                    $diagnostics['timeframe'],
+                    $symbol
+                ),
+            ];
+        }
+
+        $buckets = [
+            'QUANTITY_ZERO' => (int) $diagnostics['rejected_zero_quantity'],
+            'INSUFFICIENT_CAPITAL' => (int) $diagnostics['rejected_insufficient_capital'],
+            'RISK_LIMIT_EXCEEDED' => (int) $diagnostics['rejected_risk_limits'],
+            'EXECUTION_REJECTED' => (int) $diagnostics['rejected_execution'],
+        ];
+        arsort($buckets);
+        $topReason = (string) array_key_first($buckets);
+
+        $reasonDetail = match ($topReason) {
+            'QUANTITY_ZERO' => 'all were rejected by 1% risk-per-trade whole-share position sizing constraints (quantity = 0)',
+            'INSUFFICIENT_CAPITAL' => 'available virtual capital was insufficient to purchase 1 share including brokerage & taxes',
+            'RISK_LIMIT_EXCEEDED' => 'daily loss or aggregate portfolio exposure risk limits blocked entry',
+            default => 'order validation constraints (stop-loss/target levels) rejected entry',
+        };
+
+        return [
+            $topReason,
+            sprintf(
+                'No trades executed because the strategy generated %d BUY signal(s), but %s.',
+                $diagnostics['buy_signals'],
+                $reasonDetail
+            ),
+        ];
     }
 }

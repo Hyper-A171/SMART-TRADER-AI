@@ -25,6 +25,18 @@ return [
     'max_aggregate_open_risk_pct' => (float) env('TRADING_MAX_AGGREGATE_RISK_PCT', 3.00),
     'mandatory_stop_loss' => true,
     'allow_demo_price_override' => (bool) env('TRADING_ALLOW_DEMO_PRICE_OVERRIDE', env('APP_ENV') !== 'production'),
+    'daily_vwap_rolling_period' => (int) env('TRADING_DAILY_VWAP_PERIOD', 20),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Self-Learning Validation Thresholds
+    |--------------------------------------------------------------------------
+    | Note: min_validation_trades is a preliminary engineering minimum, not
+    | statistical proof of strategy edge on live markets.
+    */
+    'learning' => [
+        'min_validation_trades' => (int) env('TRADING_MIN_VALIDATION_TRADES', 5),
+    ],
 
     /*
     |--------------------------------------------------------------------------

@@ -17,6 +17,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
     'trading_style',
     'side',
     'quantity',
+    'reserved_quantity',
     'average_entry_price',
     'invested_value',
     'stop_loss_price',
@@ -42,6 +43,7 @@ class PaperPosition extends Model
             'trading_style' => TradingStyle::class,
             'status' => PositionStatus::class,
             'quantity' => 'integer',
+            'reserved_quantity' => 'integer',
             'average_entry_price' => 'decimal:4',
             'invested_value' => 'decimal:4',
             'stop_loss_price' => 'decimal:4',
@@ -85,5 +87,17 @@ class PaperPosition extends Model
         }
 
         return round(($marketPrice - (float) $this->average_entry_price) * $this->quantity, 4);
+    }
+
+    /**
+     * Quantity currently available to sell after subtracting shares reserved by pending SELL orders.
+     */
+    public function availableSellableQuantity(): int
+    {
+        if ($this->status !== PositionStatus::Open || $this->quantity <= 0) {
+            return 0;
+        }
+
+        return max(0, (int) $this->quantity - (int) ($this->reserved_quantity ?? 0));
     }
 }

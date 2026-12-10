@@ -13,6 +13,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'instrument_id',
     'position_id',
     'buy_order_id',
+    'buy_order_allocations',
     'sell_order_id',
     'strategy_id',
     'trading_style',
@@ -42,6 +43,7 @@ class PaperTrade extends Model
         return [
             'trading_style' => TradingStyle::class,
             'quantity' => 'integer',
+            'buy_order_allocations' => 'array',
             'entry_price' => 'decimal:4',
             'exit_price' => 'decimal:4',
             'stop_loss_price' => 'decimal:4',

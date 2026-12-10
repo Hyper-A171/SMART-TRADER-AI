@@ -10,18 +10,20 @@ use App\Models\PaperTrade;
 use App\Models\TradeErrorReport;
 use App\Services\Math\PerformanceMathService;
 use App\Services\Math\TechnicalIndicatorService;
+use App\Services\Strategy\StrategySignalEvaluator;
 use Carbon\Carbon;
 use InvalidArgumentException;
 
 /**
  * Investigates every completed trade (winning and losing), detects calculation or signal issues,
- * diagnoses repeated market conditions, and proposes unpromoted learning experiments.
+ * diagnoses repeated market conditions, and proposes strategy-valid unpromoted rule experiments.
  */
 class PostTradeInvestigationService
 {
     public function __construct(
         private readonly PerformanceMathService $performanceMath,
         private readonly TechnicalIndicatorService $indicatorService,
+        private readonly StrategySignalEvaluator $signalEvaluator,
     ) {}
 
     /**
@@ -165,6 +167,7 @@ class PostTradeInvestigationService
                 'planned_risk_reward' => $plannedRr,
                 'has_calculation_error' => $hasCalculationError,
                 'repeated_pattern' => $isRepeatedPattern,
+                'is_strategy_defect' => $hasCalculationError || $isRepeatedPattern,
                 'exit_reason' => $trade->exit_reason,
                 'holding_seconds' => $trade->holding_seconds,
             ],
@@ -202,7 +205,8 @@ class PostTradeInvestigationService
     }
 
     /**
-     * Propose an unpromoted LearningExperiment candidate when repeated failure conditions occur.
+     * Propose an unpromoted LearningExperiment candidate modifying only parameters
+     * supported and evaluated by the target strategy, with explicit mathematical rationale.
      *
      * @param  array<string, mixed>  $marketConditions
      */
@@ -228,33 +232,177 @@ class PostTradeInvestigationService
             return null;
         }
 
-        $currentParams = $strategy->parameters ?? [];
-        $proposedParams = $currentParams;
-
-        if ($rootCause === 'STOP_LOSS_IN_CHOPPY_MARKET' || ($marketConditions['regime'] ?? '') === 'CHOPPY_LOW_ADX') {
-            $proposedParams['atr_sl_multiplier'] = round((float) ($currentParams['atr_sl_multiplier'] ?? 1.5) + 0.5, 2);
-            $proposedParams['adx_min'] = max(20.0, (float) ($currentParams['adx_min'] ?? 18.0) + 2.0);
-        } elseif ($rootCause === 'FEE_AND_SLIPPAGE_EROSION') {
-            $proposedParams['reward_ratio'] = round((float) ($currentParams['reward_ratio'] ?? 2.0) + 0.5, 2);
-        } else {
-            $proposedParams['atr_sl_multiplier'] = round((float) ($currentParams['atr_sl_multiplier'] ?? 1.5) + 0.25, 2);
-            $proposedParams['reward_ratio'] = round((float) ($currentParams['reward_ratio'] ?? 2.0) + 0.25, 2);
+        try {
+            $currentParams = $this->signalEvaluator->validateParametersForCode(
+                (string) $strategy->code,
+                $strategy->parameters ?? []
+            );
+        } catch (InvalidArgumentException) {
+            return null;
         }
+
+        $proposedParams = $currentParams;
+        $rationale = [];
+        $regime = (string) ($marketConditions['regime'] ?? 'NORMAL');
+        $isChoppy = $rootCause === 'STOP_LOSS_IN_CHOPPY_MARKET' || $regime === 'CHOPPY_LOW_ADX';
+
+        if ($strategy->code === 'EMA_RSI_MOMENTUM') {
+            if ($isChoppy) {
+                $newMult = min(3.0, round((float) $currentParams['atr_sl_multiplier'] + 0.5, 2));
+                $newRsiMin = min(60.0, round((float) $currentParams['rsi_min'] + 2.0, 2));
+                $rationale[] = [
+                    'parameter' => 'atr_sl_multiplier',
+                    'from' => $currentParams['atr_sl_multiplier'],
+                    'to' => $newMult,
+                    'reason' => 'Widen ATR stop distance to reduce noise whipsaws in CHOPPY_LOW_ADX conditions.',
+                ];
+                $rationale[] = [
+                    'parameter' => 'rsi_min',
+                    'from' => $currentParams['rsi_min'],
+                    'to' => $newRsiMin,
+                    'reason' => 'Require stronger RSI(14) momentum confirmation before entering.',
+                ];
+                $proposedParams['atr_sl_multiplier'] = $newMult;
+                $proposedParams['rsi_min'] = $newRsiMin;
+            } elseif ($rootCause === 'FEE_AND_SLIPPAGE_EROSION') {
+                $newRr = min(4.0, round((float) $currentParams['reward_ratio'] + 0.5, 2));
+                $rationale[] = [
+                    'parameter' => 'reward_ratio',
+                    'from' => $currentParams['reward_ratio'],
+                    'to' => $newRr,
+                    'reason' => 'Increase target risk/reward multiple so expected gross win clears round-trip slippage and NSE charges.',
+                ];
+                $proposedParams['reward_ratio'] = $newRr;
+            } else {
+                $newMult = min(3.0, round((float) $currentParams['atr_sl_multiplier'] + 0.25, 2));
+                $newRr = min(4.0, round((float) $currentParams['reward_ratio'] + 0.25, 2));
+                $rationale[] = [
+                    'parameter' => 'atr_sl_multiplier',
+                    'from' => $currentParams['atr_sl_multiplier'],
+                    'to' => $newMult,
+                    'reason' => 'Give stop-loss additional ATR breathing room after repeated stop/adverse exits.',
+                ];
+                $rationale[] = [
+                    'parameter' => 'reward_ratio',
+                    'from' => $currentParams['reward_ratio'],
+                    'to' => $newRr,
+                    'reason' => 'Increase reward target to compensate for stop-loss frequency.',
+                ];
+                $proposedParams['atr_sl_multiplier'] = $newMult;
+                $proposedParams['reward_ratio'] = $newRr;
+            }
+        } elseif ($strategy->code === 'BOLLINGER_MEAN_REVERSION') {
+            if ($isChoppy) {
+                $newMult = min(3.0, round((float) $currentParams['atr_sl_multiplier'] + 0.5, 2));
+                $newAdxMax = max(15.0, round((float) $currentParams['adx_max'] - 2.0, 2));
+                $rationale[] = [
+                    'parameter' => 'atr_sl_multiplier',
+                    'from' => $currentParams['atr_sl_multiplier'],
+                    'to' => $newMult,
+                    'reason' => 'Widen ATR stop distance during mean-reversion pullbacks.',
+                ];
+                $rationale[] = [
+                    'parameter' => 'adx_max',
+                    'from' => $currentParams['adx_max'],
+                    'to' => $newAdxMax,
+                    'reason' => 'Restrict entries to quieter range-bound regimes with lower ADX ceiling.',
+                ];
+                $proposedParams['atr_sl_multiplier'] = $newMult;
+                $proposedParams['adx_max'] = $newAdxMax;
+            } else {
+                $newRsiEntryMax = max(25.0, round((float) $currentParams['rsi_entry_max'] - 2.0, 2));
+                $newMult = min(3.0, round((float) $currentParams['atr_sl_multiplier'] + 0.25, 2));
+                $rationale[] = [
+                    'parameter' => 'rsi_entry_max',
+                    'from' => $currentParams['rsi_entry_max'],
+                    'to' => $newRsiEntryMax,
+                    'reason' => 'Demand deeper oversold RSI reading to improve distance back to Middle Bollinger Band.',
+                ];
+                $rationale[] = [
+                    'parameter' => 'atr_sl_multiplier',
+                    'from' => $currentParams['atr_sl_multiplier'],
+                    'to' => $newMult,
+                    'reason' => 'Adjust ATR stop-loss buffer after repeated loss pattern.',
+                ];
+                $proposedParams['rsi_entry_max'] = $newRsiEntryMax;
+                $proposedParams['atr_sl_multiplier'] = $newMult;
+            }
+        } elseif ($strategy->code === 'SMA_ADX_BREAKOUT') {
+            if ($isChoppy) {
+                $newAdxMin = min(35.0, round((float) $currentParams['adx_min'] + 2.0, 2));
+                $newRvolMin = min(2.5, round((float) $currentParams['rvol_min'] + 0.15, 2));
+                $rationale[] = [
+                    'parameter' => 'adx_min',
+                    'from' => $currentParams['adx_min'],
+                    'to' => $newAdxMin,
+                    'reason' => 'Raise ADX minimum floor so breakouts only fire when directional trend strength is established.',
+                ];
+                $rationale[] = [
+                    'parameter' => 'rvol_min',
+                    'from' => $currentParams['rvol_min'],
+                    'to' => $newRvolMin,
+                    'reason' => 'Require stronger relative volume participation to filter false breakouts.',
+                ];
+                $proposedParams['adx_min'] = $newAdxMin;
+                $proposedParams['rvol_min'] = $newRvolMin;
+            } elseif ($rootCause === 'FEE_AND_SLIPPAGE_EROSION') {
+                $newRr = min(4.0, round((float) $currentParams['reward_ratio'] + 0.5, 2));
+                $newRvolMin = min(2.5, round((float) $currentParams['rvol_min'] + 0.1, 2));
+                $rationale[] = [
+                    'parameter' => 'reward_ratio',
+                    'from' => $currentParams['reward_ratio'],
+                    'to' => $newRr,
+                    'reason' => 'Extend target reward multiple to overcome brokerage and slippage drag.',
+                ];
+                $rationale[] = [
+                    'parameter' => 'rvol_min',
+                    'from' => $currentParams['rvol_min'],
+                    'to' => $newRvolMin,
+                    'reason' => 'Filter lower-conviction volume breakouts.',
+                ];
+                $proposedParams['reward_ratio'] = $newRr;
+                $proposedParams['rvol_min'] = $newRvolMin;
+            } else {
+                $newMult = min(3.5, round((float) $currentParams['atr_sl_multiplier'] + 0.25, 2));
+                $newRr = min(4.0, round((float) $currentParams['reward_ratio'] + 0.25, 2));
+                $rationale[] = [
+                    'parameter' => 'atr_sl_multiplier',
+                    'from' => $currentParams['atr_sl_multiplier'],
+                    'to' => $newMult,
+                    'reason' => 'Widen ATR trailing stop buffer for swing breakout volatility.',
+                ];
+                $rationale[] = [
+                    'parameter' => 'reward_ratio',
+                    'from' => $currentParams['reward_ratio'],
+                    'to' => $newRr,
+                    'reason' => 'Raise target R:R multiple after repeated loss pattern.',
+                ];
+                $proposedParams['atr_sl_multiplier'] = $newMult;
+                $proposedParams['reward_ratio'] = $newRr;
+            }
+        } else {
+            return null;
+        }
+
+        // Strict validation check ensuring candidate parameters conform to the strategy schema.
+        $validatedCandidate = $this->signalEvaluator->validateParametersForCode((string) $strategy->code, $proposedParams);
 
         return LearningExperiment::query()->create([
             'user_id' => $userId,
             'strategy_id' => $strategy->id,
-            'title' => sprintf('Adjust %s parameters after %s', $strategy->code, $rootCause),
+            'title' => sprintf('Rule-tuning candidate for %s (%s)', $strategy->code, $rootCause),
             'status' => 'PROPOSED',
             'hypothesis' => sprintf(
-                'Repeated %s losses observed under %s regime. Adjusting parameters should improve unseen out-of-sample Expectancy & Profit Factor.',
+                'Repeated %s losses observed under %s regime. Deterministic rule-parameter adjustments should improve out-of-sample Net P&L, Expectancy, and Profit Factor (not an ML model).',
                 $rootCause,
-                $marketConditions['regime'] ?? 'current'
+                $regime
             ),
             'proposed_changes_json' => [
+                'tuning_mechanism' => 'DETERMINISTIC_RULE_PARAMETER_ADJUSTMENT',
                 'root_cause' => $rootCause,
                 'baseline_parameters' => $currentParams,
-                'candidate_parameters' => $proposedParams,
+                'candidate_parameters' => $validatedCandidate,
+                'parameter_rationale' => $rationale,
             ],
             'passed_unseen_validation' => false,
             'requires_manual_approval' => true,

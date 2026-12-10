@@ -193,17 +193,52 @@ class TechnicalIndicatorService
     /**
      * Volume Weighted Average Price (VWAP).
      *
+     * Supports:
+     * - Intraday session-reset VWAP (`$resetDaily = true`, `$rollingWindow = null`)
+     * - Rolling N-bar VWAP (`$rollingWindow >= 1`, recommended for daily/swing candles)
+     *
      * Formula:
      * - TypicalPrice_t = (High_t + Low_t + Close_t) / 3
      * - VWAP_t = sum(TypicalPrice_i * Volume_i) / sum(Volume_i)
      *
-     * @param  array<int, array{high: float|int, low: float|int, close: float|int, volume: float|int, candle_time?: string}>  $candles
+     * @param  array<int, array{high: float|int, low: float|int, close: float|int, volume?: float|int|null, candle_time?: string}>  $candles
      * @return array<int, ?float>
      */
-    public function vwap(array $candles, bool $resetDaily = true): array
+    public function vwap(array $candles, bool $resetDaily = true, ?int $rollingWindow = null): array
     {
+        if ($rollingWindow !== null && $rollingWindow < 1) {
+            throw new InvalidArgumentException('Rolling VWAP window must be at least 1.');
+        }
+
         $normalized = $this->normalizeOhlcvCandles($candles, 1, 'VWAP');
         $result = [];
+
+        if ($rollingWindow !== null) {
+            $pvQueue = [];
+            $volQueue = [];
+            $sumPv = 0.0;
+            $sumVol = 0.0;
+
+            foreach ($normalized as $candle) {
+                $typicalPrice = ($candle['high'] + $candle['low'] + $candle['close']) / 3.0;
+                $vol = max(0.0, $candle['volume']);
+                $pv = $typicalPrice * $vol;
+
+                $pvQueue[] = $pv;
+                $volQueue[] = $vol;
+                $sumPv += $pv;
+                $sumVol += $vol;
+
+                if (count($pvQueue) > $rollingWindow) {
+                    $sumPv -= array_shift($pvQueue);
+                    $sumVol -= array_shift($volQueue);
+                }
+
+                $result[] = $sumVol > 0.0 ? round($sumPv / $sumVol, 6) : null;
+            }
+
+            return $result;
+        }
 
         $cumPv = 0.0;
         $cumVol = 0.0;
@@ -216,14 +251,32 @@ class TechnicalIndicatorService
                 $currentDate = $candle['date'];
             }
 
+            $vol = max(0.0, $candle['volume']);
             $typicalPrice = ($candle['high'] + $candle['low'] + $candle['close']) / 3.0;
-            $cumPv += $typicalPrice * $candle['volume'];
-            $cumVol += $candle['volume'];
+            $cumPv += $typicalPrice * $vol;
+            $cumVol += $vol;
 
             $result[] = $cumVol > 0.0 ? round($cumPv / $cumVol, 6) : null;
         }
 
         return $result;
+    }
+
+    /**
+     * Compute timeframe-appropriate VWAP:
+     * - Intraday (`5m`, `15m`, `1h`): session-reset VWAP
+     * - Daily (`1d`): rolling N-bar VWAP so VWAP does not reset on every single daily bar
+     *
+     * @param  array<int, array{high: float|int, low: float|int, close: float|int, volume?: float|int|null, candle_time?: string}>  $candles
+     * @return array<int, ?float>
+     */
+    public function vwapForTimeframe(array $candles, string $timeframe = '15m', int $dailyRollingPeriod = 20): array
+    {
+        if ($timeframe === '1d') {
+            return $this->vwap($candles, resetDaily: false, rollingWindow: max(2, $dailyRollingPeriod));
+        }
+
+        return $this->vwap($candles, resetDaily: true, rollingWindow: null);
     }
 
     /**

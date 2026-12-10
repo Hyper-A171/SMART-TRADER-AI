@@ -214,7 +214,12 @@
                         <tr>
                             <td class="fw-bold">{{ $pos->instrument->symbol }}</td>
                             <td><span class="badge bg-secondary-subtle text-secondary-emphasis">{{ $pos->trading_style->value }}</span></td>
-                            <td class="text-end mono">{{ $pos->quantity }}</td>
+                            <td class="text-end mono">
+                                {{ $pos->quantity }}
+                                @if (($pos->reserved_quantity ?? 0) > 0)
+                                    <div class="small text-muted">Avail: {{ $pos->availableSellableQuantity() }} (Res: {{ $pos->reserved_quantity }})</div>
+                                @endif
+                            </td>
                             <td class="text-end mono">₹{{ number_format((float) $pos->average_entry_price, 2) }}</td>
                             <td class="text-end mono">₹{{ number_format((float) $pos->current_price, 2) }}</td>
                             <td class="text-end mono">
@@ -225,16 +230,20 @@
                                 {{ (float) $pos->unrealised_pnl >= 0 ? '+' : '' }}₹{{ number_format((float) $pos->unrealised_pnl, 2) }}
                             </td>
                             <td class="text-end">
-                                <form method="POST" action="{{ route('paper-orders.store') }}" class="d-inline">
-                                    @csrf
-                                    <input type="hidden" name="idempotency_key" value="{{ (string) \Illuminate\Support\Str::uuid() }}">
-                                    <input type="hidden" name="instrument_id" value="{{ $pos->instrument_id }}">
-                                    <input type="hidden" name="side" value="SELL">
-                                    <input type="hidden" name="order_type" value="MARKET">
-                                    <input type="hidden" name="trading_style" value="{{ $pos->trading_style->value }}">
-                                    <input type="hidden" name="quantity" value="{{ $pos->quantity }}">
-                                    <button type="submit" class="btn btn-sm btn-outline-danger">Square Off</button>
-                                </form>
+                                @if ($pos->availableSellableQuantity() > 0)
+                                    <form method="POST" action="{{ route('paper-orders.store') }}" class="d-inline">
+                                        @csrf
+                                        <input type="hidden" name="idempotency_key" value="{{ (string) \Illuminate\Support\Str::uuid() }}">
+                                        <input type="hidden" name="instrument_id" value="{{ $pos->instrument_id }}">
+                                        <input type="hidden" name="side" value="SELL">
+                                        <input type="hidden" name="order_type" value="MARKET">
+                                        <input type="hidden" name="trading_style" value="{{ $pos->trading_style->value }}">
+                                        <input type="hidden" name="quantity" value="{{ $pos->availableSellableQuantity() }}">
+                                        <button type="submit" class="btn btn-sm btn-outline-danger">Square Off</button>
+                                    </form>
+                                @else
+                                    <span class="badge bg-secondary-subtle text-secondary-emphasis">All Reserved</span>
+                                @endif
                             </td>
                         </tr>
                     @empty
@@ -262,7 +271,9 @@
                         <th>Company</th>
                         <th class="text-end">Demo LTP</th>
                         <th class="text-end">Prev Close</th>
-                        <th class="text-end">Simulate Price</th>
+                        @if (config('trading.allow_demo_price_override'))
+                            <th class="text-end">Simulate Price</th>
+                        @endif
                         <th class="text-end">Order</th>
                     </tr>
                     </thead>
@@ -276,15 +287,17 @@
                             </td>
                             <td class="text-end mono fw-semibold">₹{{ number_format((float) $inst->last_price, 2) }}</td>
                             <td class="text-end mono text-muted">₹{{ number_format((float) $inst->previous_close, 2) }}</td>
-                            <td class="text-end">
-                                <form method="POST" action="{{ route('watchlist.demo-price', $inst) }}" class="d-inline-flex gap-1 justify-content-end">
-                                    @csrf
-                                    <input type="number" step="0.05" min="0.05" name="demo_price"
-                                           value="{{ number_format((float) $inst->last_price, 2, '.', '') }}"
-                                           class="form-control form-control-sm mono" style="width: 90px;">
-                                    <button type="submit" class="btn btn-sm btn-outline-secondary">Set</button>
-                                </form>
-                            </td>
+                            @if (config('trading.allow_demo_price_override'))
+                                <td class="text-end">
+                                    <form method="POST" action="{{ route('watchlist.demo-price', $inst) }}" class="d-inline-flex gap-1 justify-content-end">
+                                        @csrf
+                                        <input type="number" step="0.05" min="0.05" name="demo_price"
+                                               value="{{ number_format((float) $inst->last_price, 2, '.', '') }}"
+                                               class="form-control form-control-sm mono" style="width: 90px;">
+                                        <button type="submit" class="btn btn-sm btn-outline-secondary">Set</button>
+                                    </form>
+                                </td>
+                            @endif
                             <td class="text-end">
                                 <button type="button" class="btn btn-sm btn-outline-primary select-instrument-btn"
                                         data-id="{{ $inst->id }}"
@@ -328,11 +341,14 @@
                 <option value="macd">MACD (12,26,9)</option>
                 <option value="volume">Volume &amp; RVOL</option>
             </select>
-            <button class="btn btn-outline-secondary btn-sm" type="button" data-bs-toggle="collapse" data-bs-target="#csvImportCollapse">
-                Import CSV Candles
-            </button>
+            @if (Auth::user()?->isAdmin())
+                <button class="btn btn-outline-secondary btn-sm" type="button" data-bs-toggle="collapse" data-bs-target="#csvImportCollapse">
+                    Import CSV Candles
+                </button>
+            @endif
         </div>
     </div>
+    @if (Auth::user()?->isAdmin())
     <div class="collapse border-bottom bg-light" id="csvImportCollapse">
         <div class="p-3">
             <form method="POST" action="{{ route('market-data.import-csv') }}" enctype="multipart/form-data" class="row g-2 align-items-end small">
@@ -363,6 +379,7 @@
             </form>
         </div>
     </div>
+    @endif
     <div class="card-body">
         <div class="d-flex flex-wrap gap-3 mb-2 small">
             <div class="form-check form-check-inline">

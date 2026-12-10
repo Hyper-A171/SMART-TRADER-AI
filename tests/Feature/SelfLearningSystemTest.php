@@ -155,35 +155,79 @@ class SelfLearningSystemTest extends TestCase
 
     public function test_unseen_validation_and_manual_promotion_gate_works_cleanly(): void
     {
+        $validationStock = Instrument::query()->create([
+            'symbol' => 'NHPCTEST',
+            'exchange' => 'NSE',
+            'name' => 'NHPC Test (DEMO)',
+            'series' => 'EQ',
+            'last_price' => 90.0000,
+            'previous_close' => 89.0000,
+            'is_watchlist' => true,
+            'is_active' => true,
+            'is_demo_data' => true,
+        ]);
+
+        $this->strategy->update([
+            'parameters' => array_merge($this->strategy->parameters, [
+                'atr_sl_multiplier' => 0.6,
+                'rsi_min' => 45,
+                'rsi_max' => 75,
+            ]),
+        ]);
+
+        $t0 = Carbon::parse('2026-11-01 09:15:00');
+        $price = 80.0;
+        for ($i = 0; $i < 260; $i++) {
+            $phase = $i % 9;
+            $delta = match ($phase) {
+                0 => 0.9, 1 => 0.8, 2 => 0.7, 3 => -0.9, 4 => 0.8, 5 => 0.9, 6 => -0.8, 7 => 0.6, default => -0.5,
+            };
+            $price = round($price + $delta, 2);
+            $open = round($price - ($delta * 0.4), 2);
+            MarketCandle::query()->create([
+                'instrument_id' => $validationStock->id,
+                'timeframe' => '15m',
+                'candle_time' => $t0->copy()->addMinutes($i * 15),
+                'open' => $open,
+                'high' => round(max($open, $price) + 0.6, 2),
+                'low' => round(min($open, $price) - 0.9, 2),
+                'close' => $price,
+                'volume' => 20000,
+                'source' => 'demo_simulated',
+                'is_demo' => true,
+            ]);
+        }
+
         $experiment = LearningExperiment::query()->create([
+            'user_id' => $this->user->id,
             'strategy_id' => $this->strategy->id,
             'title' => 'Tune ATR multiplier',
             'status' => 'PROPOSED',
-            'hypothesis' => 'Test candidate parameters on unseen candles.',
+            'hypothesis' => 'Test candidate parameters on unseen 15m candles.',
             'proposed_changes_json' => [
                 'baseline_parameters' => $this->strategy->parameters,
-                'candidate_parameters' => array_merge($this->strategy->parameters, ['atr_sl_multiplier' => 2.0]),
+                'candidate_parameters' => array_merge($this->strategy->parameters, [
+                    'atr_sl_multiplier' => 1.5,
+                    'reward_ratio' => 1.5,
+                ]),
             ],
             'passed_unseen_validation' => false,
             'requires_manual_approval' => true,
         ]);
 
         $validator = app(ExperimentValidationService::class);
-        $validated = $validator->validateOnUnseenData($experiment, $this->instrument, '1d');
+        $validated = $validator->validateOnUnseenData($experiment, $validationStock, '15m');
 
-        $this->assertContains($validated->status, ['VALIDATED', 'REJECTED']);
+        $this->assertSame('VALIDATED', $validated->status);
+        $this->assertTrue($validated->passed_unseen_validation);
         $this->assertNotNull($validated->candidate_model_version_id);
         $this->assertNotNull($validated->validation_results_json);
-
-        // Force a verified VALIDATED state if synthetic data happened to tie/reject, or test promotion directly when VALIDATED.
-        if (! $validated->passed_unseen_validation) {
-            $validated->update(['status' => 'VALIDATED', 'passed_unseen_validation' => true]);
-        }
+        $this->assertGreaterThanOrEqual(5, $validated->validation_results_json['candidate']['total_trades']);
 
         $promoted = $validator->promoteExperiment($validated->fresh());
         $this->assertSame('PROMOTED', $promoted->status);
         $this->assertTrue(ModelVersion::query()->whereKey($promoted->candidate_model_version_id)->firstOrFail()->is_promoted);
-        $this->assertEqualsWithDelta(2.0, (float) $this->strategy->fresh()->parameters['atr_sl_multiplier'], 0.001);
+        $this->assertEqualsWithDelta(1.5, (float) $this->strategy->fresh()->parameters['atr_sl_multiplier'], 0.001);
     }
 
     public function test_calculation_discrepancy_is_detected_and_alerted(): void

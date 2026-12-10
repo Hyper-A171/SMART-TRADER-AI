@@ -155,6 +155,30 @@
             </div>
         </div>
         <div class="card-body">
+            @php($diag = $selectedBacktest->metrics_json['diagnostics'] ?? null)
+            @if (is_array($diag))
+                <div class="alert {{ ($selectedBacktest->total_trades ?? 0) > 0 ? 'alert-light border' : 'alert-warning' }} small mb-3">
+                    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
+                        <div>
+                            <span class="badge {{ ($diag['zero_trade_status'] ?? '') === 'EXECUTED' ? 'bg-success' : 'bg-warning text-dark' }} me-1">
+                                {{ $diag['zero_trade_status'] ?? 'INFO' }}
+                            </span>
+                            <strong>{{ $diag['explanation'] ?? '' }}</strong>
+                        </div>
+                        <span class="text-muted mono">Source: {{ $diag['data_source'] ?? 'DEMO' }}</span>
+                    </div>
+                    <div class="d-flex flex-wrap gap-3 text-muted mono mt-2">
+                        <span>Total Bars: <strong>{{ $diag['total_candles'] ?? 0 }}</strong></span>
+                        <span>Warm-up: <strong>{{ $diag['warmup_candles'] ?? 0 }}</strong></span>
+                        <span>Evaluated: <strong>{{ $diag['candles_evaluated'] ?? 0 }}</strong></span>
+                        <span>BUY Signals: <strong>{{ $diag['buy_signals'] ?? 0 }}</strong></span>
+                        <span>SELL Signals: <strong>{{ $diag['sell_signals'] ?? 0 }}</strong></span>
+                        <span>Qty=0 Rejects: <strong>{{ $diag['rejected_zero_quantity'] ?? 0 }}</strong></span>
+                        <span>Capital Rejects: <strong>{{ $diag['rejected_insufficient_capital'] ?? 0 }}</strong></span>
+                        <span>Risk Rejects: <strong>{{ $diag['rejected_risk_limits'] ?? 0 }}</strong></span>
+                    </div>
+                </div>
+            @endif
             <div style="height: 240px;">
                 <canvas id="backtestEquityChart"></canvas>
             </div>
@@ -196,7 +220,12 @@
                             {{ $bt->is_out_of_sample ? 'Out-of-Sample' : 'Full' }}
                         </span>
                     </td>
-                    <td class="text-end mono">{{ $bt->total_trades }}</td>
+                    <td class="text-end mono">
+                        {{ $bt->total_trades }}
+                        @if ($bt->total_trades === 0 && isset($bt->metrics_json['diagnostics']['zero_trade_status']))
+                            <div class="small text-warning-emphasis">{{ $bt->metrics_json['diagnostics']['zero_trade_status'] }}</div>
+                        @endif
+                    </td>
                     <td class="text-end mono fw-semibold {{ (float) $bt->final_capital >= (float) $bt->initial_capital ? 'text-success' : 'text-danger' }}">
                         ₹{{ number_format((float) $bt->final_capital, 2) }}
                     </td>

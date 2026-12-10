@@ -112,12 +112,46 @@ class P0AuthorizationAndSecurityTest extends TestCase
             'user_id' => $this->userB->id,
             'strategy_id' => $this->strategy->id,
             'title' => 'User B Private Experiment',
-            'status' => 'VALIDATED',
+            'status' => 'PROPOSED',
             'hypothesis' => 'User B hypothesis',
-            'proposed_changes_json' => ['candidate_parameters' => ['atr_sl_multiplier' => 2.2]],
-            'passed_unseen_validation' => true,
+            'proposed_changes_json' => [
+                'baseline_parameters' => $this->strategy->parameters,
+                'candidate_parameters' => array_merge($this->strategy->parameters, ['atr_sl_multiplier' => 1.5, 'reward_ratio' => 1.5]),
+            ],
+            'passed_unseen_validation' => false,
             'requires_manual_approval' => true,
         ]);
+
+        // Seed deterministic 15m candles where candidate outperforms baseline on >=5 unseen trades.
+        $this->strategy->update([
+            'parameters' => array_merge($this->strategy->parameters, ['atr_sl_multiplier' => 0.6, 'rsi_min' => 45, 'rsi_max' => 75]),
+        ]);
+        $t0 = Carbon::parse('2026-11-01 09:15:00');
+        $price = 80.0;
+        for ($i = 0; $i < 260; $i++) {
+            $phase = $i % 9;
+            $delta = match ($phase) {
+                0 => 0.9, 1 => 0.8, 2 => 0.7, 3 => -0.9, 4 => 0.8, 5 => 0.9, 6 => -0.8, 7 => 0.6, default => -0.5,
+            };
+            $price = round($price + $delta, 2);
+            $open = round($price - ($delta * 0.4), 2);
+            \App\Models\MarketCandle::query()->create([
+                'instrument_id' => $this->demoStock->id,
+                'timeframe' => '15m',
+                'candle_time' => $t0->copy()->addMinutes($i * 15),
+                'open' => $open,
+                'high' => round(max($open, $price) + 0.6, 2),
+                'low' => round(min($open, $price) - 0.9, 2),
+                'close' => $price,
+                'volume' => 20000,
+                'source' => 'demo_simulated',
+                'is_demo' => true,
+            ]);
+        }
+
+        $experimentB = app(\App\Services\Learning\ExperimentValidationService::class)
+            ->validateOnUnseenData($experimentB, $this->demoStock, '15m');
+        $this->assertSame('VALIDATED', $experimentB->status);
 
         $alertB = LearningAlert::query()->create([
             'user_id' => $this->userB->id,
@@ -151,6 +185,12 @@ class P0AuthorizationAndSecurityTest extends TestCase
         $this->post('/learning/experiments/'.$experimentB->id.'/promote')->assertForbidden();
 
         // User B owns experimentB, can validate it, but still cannot promote global system strategy.
+        $this->actingAs($this->userB);
+        $this->post('/learning/experiments/'.$experimentB->id.'/validate', [
+            'instrument_id' => $this->demoStock->id,
+            'timeframe' => '15m',
+        ])->assertRedirect('/learning');
+        $this->post('/learning/experiments/'.$experimentB->id.'/promote')->assertForbidden();
         $this->actingAs($this->userB);
         $this->post('/learning/experiments/'.$experimentB->id.'/promote')->assertForbidden();
         $this->assertSame('VALIDATED', $experimentB->fresh()->status);
