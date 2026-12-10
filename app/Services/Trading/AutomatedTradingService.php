@@ -6,16 +6,25 @@ use App\Enums\OrderSide;
 use App\Enums\OrderStatus;
 use App\Enums\OrderType;
 use App\Enums\PositionStatus;
+use App\Enums\TradingStyle;
 use App\Exceptions\PaperOrderRejectedException;
+use App\Models\AutomationLog;
 use App\Models\Instrument;
+use App\Models\LearningAlert;
+use App\Models\MarketCandle;
+use App\Models\ModelVersion;
 use App\Models\PaperOrder;
 use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
 use App\Models\TradingStrategy;
 use App\Models\UserStrategySetting;
+use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Strategy\StrategySignalEvaluator;
+use Carbon\Carbon;
+use Illuminate\Support\Str;
 use InvalidArgumentException;
+use Throwable;
 
 class AutomatedTradingService
 {
@@ -25,25 +34,85 @@ class AutomatedTradingService
         private readonly RiskManagementService $riskService,
         private readonly ManualPaperTradingEngine $engine,
         private readonly VirtualPortfolioService $portfolioService,
+        private readonly ExchangeCalendarService $calendarService,
+        private readonly AutomationControlService $controlService,
     ) {}
 
     /**
-     * Evaluate a strategy signal on an instrument and execute an automated paper order if eligible.
+     * Evaluate a strategy signal on an instrument and execute an automated paper order if eligible,
+     * persisting a full mathematical decision intelligence log row.
      *
-     * @return array{status: string, action: string, order_id: ?int, message: string}
+     * @return array{status: string, action: string, order_id: ?int, message: string, rejection_code?: ?string}
      */
     public function evaluateAndExecute(
         PaperPortfolio $portfolio,
         TradingStrategy $strategy,
         Instrument $instrument,
         string $timeframe = '15m',
+        bool $enforceScheduleGates = false,
+        ?Carbon $asOf = null,
+        ?string $runUuid = null,
     ): array {
+        $startedAt = microtime(true);
+        $runUuid ??= (string) Str::uuid();
+        $portfolio->refresh();
+        $dataMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        $clock = $this->resolveSimulationClock($portfolio, $asOf);
+        $strategyVersion = $this->resolveStrategyVersionLabel($strategy);
+
         if (config('trading.real_trading_enabled', false) !== false || ! config('trading.paper_only', true) || ! $portfolio->is_paper_only) {
+            $reason = 'Real trading is disabled; only paper portfolios are supported.';
+            $this->logDecision(
+                runUuid: $runUuid,
+                portfolio: $portfolio,
+                strategy: $strategy,
+                instrument: $instrument,
+                orderId: null,
+                strategyVersion: $strategyVersion,
+                executionMode: $dataMode,
+                dataSource: null,
+                timeframe: $timeframe,
+                candleTime: null,
+                durationMs: $this->elapsedMs($startedAt),
+                decision: 'REJECTED',
+                rejectionCode: 'STRATEGY_NOT_ELIGIBLE',
+                reason: $reason,
+            );
+
             return [
                 'status' => 'BLOCKED',
                 'action' => 'HOLD',
                 'order_id' => null,
-                'message' => 'Real trading is disabled; only paper portfolios are supported.',
+                'message' => $reason,
+                'rejection_code' => 'STRATEGY_NOT_ELIGIBLE',
+            ];
+        }
+
+        if ($this->controlService->isGlobalEmergencyStopped() || $portfolio->emergency_stop_active) {
+            $reason = $portfolio->emergency_stop_reason ?: 'Emergency stop is active; new automated scans/entries are blocked.';
+            $this->logDecision(
+                runUuid: $runUuid,
+                portfolio: $portfolio,
+                strategy: $strategy,
+                instrument: $instrument,
+                orderId: null,
+                strategyVersion: $strategyVersion,
+                executionMode: $dataMode,
+                dataSource: null,
+                timeframe: $timeframe,
+                candleTime: null,
+                durationMs: $this->elapsedMs($startedAt),
+                decision: 'REJECTED',
+                rejectionCode: 'EMERGENCY_STOP',
+                reason: $reason,
+            );
+
+            return [
+                'status' => 'BLOCKED',
+                'action' => 'HOLD',
+                'order_id' => null,
+                'message' => $reason,
+                'rejection_code' => 'EMERGENCY_STOP',
             ];
         }
 
@@ -57,12 +126,119 @@ class AutomatedTradingService
             : (bool) $strategy->is_auto_enabled;
 
         if (! $isAutoEnabledForUser || $strategy->status !== 'ACTIVE' || $strategy->is_experimental) {
+            $reason = sprintf('Strategy %s is not active and auto-enabled for live paper execution.', $strategy->code);
+            $this->logDecision(
+                runUuid: $runUuid,
+                portfolio: $portfolio,
+                strategy: $strategy,
+                instrument: $instrument,
+                orderId: null,
+                strategyVersion: $strategyVersion,
+                executionMode: $dataMode,
+                dataSource: null,
+                timeframe: $timeframe,
+                candleTime: null,
+                durationMs: $this->elapsedMs($startedAt),
+                decision: 'SKIPPED',
+                rejectionCode: 'STRATEGY_NOT_ELIGIBLE',
+                reason: $reason,
+            );
+
             return [
                 'status' => 'SKIPPED',
                 'action' => 'HOLD',
                 'order_id' => null,
-                'message' => sprintf('Strategy %s is not active and auto-enabled for live paper execution.', $strategy->code),
+                'message' => $reason,
+                'rejection_code' => 'STRATEGY_NOT_ELIGIBLE',
             ];
+        }
+
+        // Per-strategy user scope filtering (allowed timeframes / allowed instruments / trading style).
+        if ($userSetting !== null) {
+            if (is_array($userSetting->allowed_timeframes) && $userSetting->allowed_timeframes !== [] && ! in_array($timeframe, $userSetting->allowed_timeframes, true)) {
+                $reason = sprintf('Timeframe %s excluded by user strategy settings for %s.', $timeframe, $strategy->code);
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: null,
+                    timeframe: $timeframe,
+                    candleTime: null,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'SKIPPED',
+                    rejectionCode: 'STRATEGY_NOT_ELIGIBLE',
+                    reason: $reason,
+                );
+
+                return [
+                    'status' => 'SKIPPED',
+                    'action' => 'HOLD',
+                    'order_id' => null,
+                    'message' => $reason,
+                    'rejection_code' => 'STRATEGY_NOT_ELIGIBLE',
+                ];
+            }
+
+            if (is_array($userSetting->allowed_instrument_ids) && $userSetting->allowed_instrument_ids !== []) {
+                $allowedIds = array_map('intval', $userSetting->allowed_instrument_ids);
+                if (! in_array((int) $instrument->id, $allowedIds, true)) {
+                    $reason = sprintf('Instrument %s excluded by user strategy watchlist scope.', $instrument->symbol);
+
+                    return [
+                        'status' => 'SKIPPED',
+                        'action' => 'HOLD',
+                        'order_id' => null,
+                        'message' => $reason,
+                        'rejection_code' => 'STRATEGY_NOT_ELIGIBLE',
+                    ];
+                }
+            }
+        }
+
+        $style = $this->resolveEffectiveTradingStyle($strategy, $userSetting);
+
+        if ($enforceScheduleGates) {
+            if (! $portfolio->automation_enabled) {
+                return [
+                    'status' => 'SKIPPED',
+                    'action' => 'HOLD',
+                    'order_id' => null,
+                    'message' => 'Portfolio autonomous runner is currently disabled.',
+                    'rejection_code' => 'PAUSED',
+                ];
+            }
+
+            $session = $this->calendarService->sessionDetails($clock);
+            if (! $session['is_open']) {
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: null,
+                    timeframe: $timeframe,
+                    candleTime: null,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'NO_TRADE',
+                    rejectionCode: 'MARKET_CLOSED',
+                    reason: $session['reason'],
+                );
+
+                return [
+                    'status' => 'SKIPPED',
+                    'action' => 'HOLD',
+                    'order_id' => null,
+                    'message' => $session['reason'],
+                    'rejection_code' => 'MARKET_CLOSED',
+                ];
+            }
         }
 
         $effectiveStrategy = $strategy;
@@ -72,29 +248,134 @@ class AutomatedTradingService
             $effectiveStrategy->parameters = $userSetting->custom_parameters;
         }
 
-        $minBars = $this->signalEvaluator->warmupBarsRequired($effectiveStrategy);
-        $candleCollection = $this->marketDataService->getCandles($instrument, $timeframe, max(120, $minBars + 20));
-        if ($candleCollection->count() < $minBars) {
+        try {
+            $minBars = $this->signalEvaluator->warmupBarsRequired($effectiveStrategy);
+        } catch (Throwable $e) {
+            $this->controlService->autoPausePortfolio($portfolio, 'Critical strategy parameter error: '.$e->getMessage(), 'STRATEGY_NOT_ELIGIBLE');
+            $this->logDecision(
+                runUuid: $runUuid,
+                portfolio: $portfolio,
+                strategy: $strategy,
+                instrument: $instrument,
+                orderId: null,
+                strategyVersion: $strategyVersion,
+                executionMode: $dataMode,
+                dataSource: null,
+                timeframe: $timeframe,
+                candleTime: null,
+                durationMs: $this->elapsedMs($startedAt),
+                decision: 'ERROR',
+                rejectionCode: 'STRATEGY_NOT_ELIGIBLE',
+                reason: $e->getMessage(),
+                errorMessage: $e->getMessage(),
+            );
+
+            return [
+                'status' => 'ERROR',
+                'action' => 'HOLD',
+                'order_id' => null,
+                'message' => $e->getMessage(),
+                'rejection_code' => 'STRATEGY_NOT_ELIGIBLE',
+            ];
+        }
+
+        $feed = $this->marketDataService->fetchEligibleFeedForPortfolio(
+            portfolio: $portfolio,
+            instrument: $instrument,
+            timeframe: $timeframe,
+            minBars: $minBars,
+            asOf: $clock,
+            validateStaleness: $enforceScheduleGates,
+        );
+
+        if (! $feed['ok']) {
+            $this->logDecision(
+                runUuid: $runUuid,
+                portfolio: $portfolio,
+                strategy: $strategy,
+                instrument: $instrument,
+                orderId: null,
+                strategyVersion: $strategyVersion,
+                executionMode: $dataMode,
+                dataSource: $feed['data_source'],
+                timeframe: $timeframe,
+                candleTime: $feed['latest_candle_time'],
+                durationMs: $this->elapsedMs($startedAt),
+                decision: 'NO_TRADE',
+                rejectionCode: $feed['rejection_code'],
+                reason: $feed['reason'],
+            );
+
             return [
                 'status' => 'SKIPPED',
                 'action' => 'HOLD',
                 'order_id' => null,
-                'message' => sprintf('Insufficient %s candles for %s (need %d, found %d).', $timeframe, $instrument->symbol, $minBars, $candleCollection->count()),
+                'message' => $feed['reason'],
+                'rejection_code' => $feed['rejection_code'],
             ];
         }
 
-        $candles = $candleCollection->map(fn ($c): array => [
-            'candle_time' => $c->candle_time->format('Y-m-d H:i:s'),
-            'open' => (float) $c->open,
-            'high' => (float) $c->high,
-            'low' => (float) $c->low,
-            'close' => (float) $c->close,
-            'volume' => (int) $c->volume,
-        ])->values()->all();
+        $candles = $feed['candles'];
+        $latestCandleTime = $feed['latest_candle_time'];
 
-        $signal = $this->signalEvaluator->evaluate($effectiveStrategy, $candles, null, $timeframe);
+        if ($enforceScheduleGates && $latestCandleTime !== null) {
+            $alreadyScanned = AutomationLog::query()
+                ->where('portfolio_id', $portfolio->id)
+                ->where('strategy_id', $strategy->id)
+                ->where('instrument_id', $instrument->id)
+                ->where('timeframe', $timeframe)
+                ->where('candle_time', $latestCandleTime->format('Y-m-d H:i:s'))
+                ->whereIn('decision', ['BUY', 'SELL', 'HOLD', 'REJECTED', 'NO_TRADE'])
+                ->exists();
+
+            if ($alreadyScanned) {
+                return [
+                    'status' => 'SKIPPED',
+                    'action' => 'HOLD',
+                    'order_id' => null,
+                    'message' => sprintf('Candle %s already evaluated for %s (%s).', $latestCandleTime->format('Y-m-d H:i'), $instrument->symbol, $strategy->code),
+                ];
+            }
+        }
+
+        try {
+            $signal = $this->signalEvaluator->evaluate($effectiveStrategy, $candles, null, $timeframe);
+        } catch (Throwable $e) {
+            $this->controlService->autoPausePortfolio($portfolio, 'Signal computation failure: '.$e->getMessage(), 'ERROR');
+            $this->logDecision(
+                runUuid: $runUuid,
+                portfolio: $portfolio,
+                strategy: $strategy,
+                instrument: $instrument,
+                orderId: null,
+                strategyVersion: $strategyVersion,
+                executionMode: $dataMode,
+                dataSource: $feed['data_source'],
+                timeframe: $timeframe,
+                candleTime: $latestCandleTime,
+                durationMs: $this->elapsedMs($startedAt),
+                decision: 'ERROR',
+                rejectionCode: 'ERROR',
+                reason: $e->getMessage(),
+                errorMessage: $e->getMessage(),
+            );
+
+            return [
+                'status' => 'ERROR',
+                'action' => 'HOLD',
+                'order_id' => null,
+                'message' => $e->getMessage(),
+            ];
+        }
+
         $candleKey = preg_replace('/[^0-9]/', '', (string) ($signal['candle_time'] ?? 'latest'));
-        $style = $strategy->trading_style;
+        $indicatorPayload = [
+            'strategy_code' => $strategy->code,
+            'strategy_version' => $strategyVersion,
+            'indicators' => $signal['indicators'] ?? [],
+            'conditions_satisfied' => $signal['conditions_satisfied'] ?? $signal['reasons'] ?? [],
+            'conditions_rejected' => $signal['conditions_rejected'] ?? [],
+        ];
 
         $openPosition = PaperPosition::query()
             ->where('portfolio_id', $portfolio->id)
@@ -103,34 +384,167 @@ class AutomatedTradingService
             ->where('status', PositionStatus::Open->value)
             ->first();
 
-        if ($signal['action'] === 'BUY' && $openPosition === null) {
-            $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id);
-            $stopLoss = (float) ($signal['stop_loss_price'] ?? 0.0);
+        // Always trigger fail-safe auto-pause if daily loss circuit breaker was hit.
+        if ($portfolio->dailyPnl() <= -$portfolio->maxDailyLossAmount()) {
+            $this->controlService->autoPausePortfolio(
+                $portfolio,
+                sprintf('Daily loss limit of %.2f%% (₹%.2f) reached.', (float) $portfolio->max_daily_loss_pct, $portfolio->maxDailyLossAmount()),
+                'RISK_LIMIT_EXCEEDED'
+            );
+            $portfolio->refresh();
+        }
 
-            if ($marketPrice <= 0.0 || $stopLoss <= 0.0 || $stopLoss >= $marketPrice) {
+        if ($signal['action'] === 'BUY' && $openPosition === null) {
+            if ($portfolio->automation_paused) {
+                $reason = $portfolio->automation_pause_reason ?: 'Automation paused; new BUY entries blocked.';
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'REJECTED',
+                    rejectionCode: 'PAUSED',
+                    reason: $reason,
+                    indicators: $indicatorPayload,
+                );
+
                 return [
                     'status' => 'SKIPPED',
                     'action' => 'HOLD',
                     'order_id' => null,
-                    'message' => 'Invalid stop-loss computed by signal evaluator.',
+                    'message' => $reason,
+                    'rejection_code' => 'PAUSED',
                 ];
             }
 
-            $qty = $this->riskService->calculateSafeOrderQuantity(
+            if ($enforceScheduleGates && $style === TradingStyle::Intraday && ! $this->calendarService->isNewIntradayEntryAllowed($clock)) {
+                $reason = sprintf('Intraday entry cutoff reached at %s IST; no new intraday entries permitted.', $clock?->format('H:i') ?? '15:00');
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'REJECTED',
+                    rejectionCode: 'MARKET_CLOSED',
+                    reason: $reason,
+                    indicators: $indicatorPayload,
+                );
+
+                return [
+                    'status' => 'SKIPPED',
+                    'action' => 'HOLD',
+                    'order_id' => null,
+                    'message' => $reason,
+                    'rejection_code' => 'MARKET_CLOSED',
+                ];
+            }
+
+            $marketPrice = $dataMode === 'HISTORICAL_REPLAY' && $feed['latest_price'] !== null
+                ? (float) $feed['latest_price']
+                : $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id);
+            $stopLoss = (float) ($signal['stop_loss_price'] ?? 0.0);
+            $targetPrice = $signal['target_price'] !== null ? (float) $signal['target_price'] : null;
+
+            if ($marketPrice <= 0.0 || $stopLoss <= 0.0 || $stopLoss >= $marketPrice) {
+                $reason = 'Invalid stop-loss computed by signal evaluator.';
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'REJECTED',
+                    rejectionCode: 'RISK_LIMIT_EXCEEDED',
+                    reason: $reason,
+                    indicators: $indicatorPayload,
+                );
+
+                return [
+                    'status' => 'SKIPPED',
+                    'action' => 'HOLD',
+                    'order_id' => null,
+                    'message' => $reason,
+                    'rejection_code' => 'RISK_LIMIT_EXCEEDED',
+                ];
+            }
+
+            $sizing = $this->riskService->evaluateSafeOrderQuantityDetails(
                 portfolio: $portfolio,
                 instrument: $instrument,
                 style: $style,
                 orderType: OrderType::Market,
                 referencePrice: $marketPrice,
                 stopLossPrice: $stopLoss,
+                limitPrice: null,
+                targetPrice: $targetPrice,
             );
 
+            $qty = (int) $sizing['quantity'];
+            $evalSnap = $sizing['evaluation']['snapshot'] ?? [];
+            $riskDistance = max(0.0, $marketPrice - $stopLoss);
+            $rewardDistance = $targetPrice !== null ? max(0.0, $targetPrice - $marketPrice) : 0.0;
+            $riskPayload = [
+                'proposed_entry_price' => $marketPrice,
+                'stop_loss_price' => $stopLoss,
+                'target_price' => $targetPrice,
+                'calculated_quantity' => $qty,
+                'estimated_risk' => $evalSnap['planned_trade_risk'] ?? round($riskDistance * max(1, $qty), 2),
+                'estimated_reward' => round($rewardDistance * max(1, $qty), 2),
+                'risk_reward_ratio' => $riskDistance > 0.0 ? round($rewardDistance / $riskDistance, 2) : null,
+                'estimated_charges' => $sizing['evaluation']['charges_preview']['total_charges'] ?? null,
+                'available_capital' => (float) $portfolio->available_cash,
+            ];
+
             if ($qty < 1) {
+                $rejectionCode = $sizing['failure_category'] ?: 'QUANTITY_ZERO';
+                $reason = $sizing['failure_reason']
+                    ?: sprintf('Signal BUY on %s skipped: affordable quantity within risk & charge limits is 0.', $instrument->symbol);
+
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'REJECTED',
+                    rejectionCode: $rejectionCode,
+                    reason: $reason,
+                    indicators: $indicatorPayload,
+                    risk: $riskPayload,
+                );
+
                 return [
                     'status' => 'SKIPPED',
                     'action' => 'BUY',
                     'order_id' => null,
-                    'message' => sprintf('Signal BUY on %s skipped: affordable quantity within risk & charge limits is 0.', $instrument->symbol),
+                    'message' => $reason,
+                    'rejection_code' => $rejectionCode,
                 ];
             }
 
@@ -150,6 +564,25 @@ class AutomatedTradingService
                     'notes' => 'Auto signal ('.$strategy->code.'): '.implode('; ', $signal['reasons']),
                 ]);
 
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: $order->id,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'BUY',
+                    rejectionCode: null,
+                    reason: implode('; ', $signal['reasons']),
+                    indicators: $indicatorPayload,
+                    risk: $riskPayload,
+                );
+
                 return [
                     'status' => 'EXECUTED',
                     'action' => 'BUY',
@@ -157,11 +590,31 @@ class AutomatedTradingService
                     'message' => sprintf('Automated BUY %d %s filled at ₹%.2f.', $qty, $instrument->symbol, (float) $order->executed_price),
                 ];
             } catch (PaperOrderRejectedException $e) {
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: $e->order->id,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'REJECTED',
+                    rejectionCode: 'EXECUTION_REJECTED',
+                    reason: $e->getMessage(),
+                    indicators: $indicatorPayload,
+                    risk: $riskPayload,
+                );
+
                 return [
                     'status' => 'REJECTED',
                     'action' => 'BUY',
                     'order_id' => $e->order->id,
                     'message' => $e->getMessage(),
+                    'rejection_code' => 'EXECUTION_REJECTED',
                 ];
             }
         }
@@ -169,8 +622,11 @@ class AutomatedTradingService
         if ($signal['action'] === 'SELL' && $openPosition !== null && ($openPosition->strategy_id === $strategy->id || $openPosition->strategy_id === null)) {
             $idempotencyKey = sprintf('auto:%d:%d:%d:%s:SELL', $portfolio->id, $strategy->id, $instrument->id, $candleKey);
 
+            // Release any pending SELL limit reservations before automatic strategy exit.
+            $this->cancelPendingSellOrders($portfolio, $openPosition, 'Released prior to automated STRATEGY_EXIT.');
+
             try {
-                $order = $this->engine->placeOrder($portfolio, [
+                $order = $this->engine->placeOrder($portfolio->fresh(), [
                     'instrument_id' => $instrument->id,
                     'strategy_id' => $strategy->id,
                     'side' => OrderSide::Sell->value,
@@ -178,9 +634,27 @@ class AutomatedTradingService
                     'trading_style' => $style->value,
                     'quantity' => $openPosition->quantity,
                     'idempotency_key' => $idempotencyKey,
-                    'exit_reason' => 'STRATEGY_SELL',
+                    'exit_reason' => 'STRATEGY_EXIT',
                     'notes' => 'Auto exit ('.$strategy->code.'): '.implode('; ', $signal['reasons']),
                 ]);
+
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: $order->id,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'SELL',
+                    rejectionCode: null,
+                    reason: implode('; ', $signal['reasons']),
+                    indicators: $indicatorPayload,
+                );
 
                 return [
                     'status' => 'EXECUTED',
@@ -189,35 +663,86 @@ class AutomatedTradingService
                     'message' => sprintf('Automated SELL %d %s filled at ₹%.2f.', $order->quantity, $instrument->symbol, (float) $order->executed_price),
                 ];
             } catch (PaperOrderRejectedException $e) {
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: $e->order->id,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'REJECTED',
+                    rejectionCode: 'EXECUTION_REJECTED',
+                    reason: $e->getMessage(),
+                    indicators: $indicatorPayload,
+                );
+
                 return [
                     'status' => 'REJECTED',
                     'action' => 'SELL',
                     'order_id' => $e->order->id,
                     'message' => $e->getMessage(),
+                    'rejection_code' => 'EXECUTION_REJECTED',
                 ];
             }
         }
+
+        $holdReason = implode('; ', $signal['reasons']);
+        $this->logDecision(
+            runUuid: $runUuid,
+            portfolio: $portfolio,
+            strategy: $strategy,
+            instrument: $instrument,
+            orderId: null,
+            strategyVersion: $strategyVersion,
+            executionMode: $dataMode,
+            dataSource: $feed['data_source'],
+            timeframe: $timeframe,
+            candleTime: $latestCandleTime,
+            durationMs: $this->elapsedMs($startedAt),
+            decision: 'HOLD',
+            rejectionCode: null,
+            reason: $holdReason,
+            indicators: $indicatorPayload,
+        );
 
         return [
             'status' => 'HOLD',
             'action' => $signal['action'],
             'order_id' => null,
-            'message' => implode('; ', $signal['reasons']),
+            'message' => $holdReason,
         ];
     }
 
     /**
      * Monitor open positions for Stop-Loss / Target triggers and fill crossed OPEN limit orders.
+     * Protective monitoring remains active even when new entries are paused or under emergency stop.
      *
-     * @return array{stop_loss_exits: int, target_exits: int, limit_fills: int}
+     * @return array{stop_loss_exits: int, target_exits: int, limit_fills: int, stale_skipped: int}
      */
-    public function monitorOpenPositionsAndLimitOrders(PaperPortfolio $portfolio): array
-    {
+    public function monitorOpenPositionsAndLimitOrders(
+        PaperPortfolio $portfolio,
+        ?Carbon $asOf = null,
+        ?string $runUuid = null,
+    ): array {
         $stopLossExits = 0;
         $targetExits = 0;
         $limitFills = 0;
+        $staleSkipped = 0;
+        $runUuid ??= (string) Str::uuid();
+        $portfolio->refresh();
+        $dataMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        $clock = $this->resolveSimulationClock($portfolio, $asOf);
 
-        // 1. Check OPEN LIMIT orders first.
+        // 1. Check OPEN LIMIT orders (block filling OPEN BUY entries if paused/emergency stop is active).
+        $blockNewEntries = $portfolio->emergency_stop_active
+            || $portfolio->automation_paused
+            || $this->controlService->isGlobalEmergencyStopped();
+
         $openOrders = PaperOrder::query()
             ->with('instrument')
             ->where('portfolio_id', $portfolio->id)
@@ -226,11 +751,23 @@ class AutomatedTradingService
             ->get();
 
         foreach ($openOrders as $order) {
-            $ltp = $order->instrument !== null
-                ? $this->portfolioService->resolveMarketPrice($order->instrument, $portfolio->user_id)
-                : 0.0;
+            if ($order->side === OrderSide::Buy && $blockNewEntries) {
+                continue;
+            }
+
+            if ($order->instrument === null) {
+                continue;
+            }
+
+            $ltp = $this->resolveEligibleSpotOrReplayPrice($portfolio, $order->instrument, $clock);
+            if ($ltp <= 0.0) {
+                $staleSkipped++;
+
+                continue;
+            }
+
             $limit = (float) $order->limit_price;
-            $crossed = ($order->side === OrderSide::Buy && $ltp > 0.0 && $ltp <= $limit)
+            $crossed = ($order->side === OrderSide::Buy && $ltp <= $limit)
                 || ($order->side === OrderSide::Sell && $ltp >= $limit);
 
             if (! $crossed) {
@@ -253,45 +790,58 @@ class AutomatedTradingService
             ->get();
 
         foreach ($openPositions as $position) {
-            $ltp = $position->instrument !== null
-                ? $this->portfolioService->resolveMarketPrice($position->instrument, $portfolio->user_id)
-                : 0.0;
-            if ($ltp <= 0.0 || $position->quantity <= 0) {
+            if ($position->instrument === null || $position->quantity <= 0) {
                 continue;
             }
 
-            $hitStopLoss = $ltp <= (float) $position->stop_loss_price;
-            $hitTarget = $position->target_price !== null && $ltp >= (float) $position->target_price;
+            $barCheck = $this->evaluatePositionExitOnLatestPriceOrReplayCandle($portfolio, $position, $clock);
+            if ($barCheck['stale']) {
+                $staleSkipped++;
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: null,
+                    instrument: $position->instrument,
+                    orderId: null,
+                    strategyVersion: null,
+                    executionMode: 'MONITOR',
+                    dataSource: $barCheck['data_source'],
+                    timeframe: null,
+                    candleTime: $barCheck['candle_time'],
+                    durationMs: 0,
+                    decision: 'NO_TRADE',
+                    rejectionCode: 'STALE_MARKET_DATA',
+                    reason: sprintf('Skipped monitor on %s: eligible price missing or stale.', $position->instrument->symbol),
+                );
 
-            if (! $hitStopLoss && ! $hitTarget) {
                 continue;
             }
 
-            $exitReason = $hitStopLoss ? 'STOP_LOSS' : 'TARGET';
+            if ($barCheck['exit_reason'] === null) {
+                continue;
+            }
+
+            $exitReason = $barCheck['exit_reason'];
+            $triggerPrice = (float) $barCheck['execution_price'];
             $idempotencyKey = sprintf('risk:%d:%s:%d:%d', $portfolio->id, $exitReason, $position->id, $position->quantity);
 
-            // Release any pending SELL limit reservations on this position so protective exits never conflict.
-            $conflictingSellOrders = PaperOrder::query()
-                ->where('portfolio_id', $portfolio->id)
-                ->where('instrument_id', $position->instrument_id)
-                ->where('trading_style', $position->trading_style->value)
-                ->where('side', OrderSide::Sell->value)
-                ->where('status', OrderStatus::Open->value)
-                ->get();
+            $this->cancelPendingSellOrders(
+                $portfolio,
+                $position,
+                sprintf('Released automatically prior to protective %s exit at ₹%.2f.', $exitReason, $triggerPrice)
+            );
 
-            foreach ($conflictingSellOrders as $pendingSell) {
-                try {
-                    $this->engine->cancelOrder(
-                        $pendingSell,
-                        sprintf('Released automatically prior to protective %s exit at ₹%.2f.', $exitReason, $ltp)
-                    );
-                } catch (InvalidArgumentException) {
-                    // Already filled or cancelled concurrently.
-                }
+            // Temporarily align demo quote/execution price to conservative gap-aware price when replaying candle breach.
+            $originalPrice = (float) ($position->instrument->last_price ?? 0.0);
+            $restoreLtp = false;
+            if ($dataMode === 'HISTORICAL_REPLAY' && $triggerPrice > 0.0 && abs($triggerPrice - $originalPrice) > 0.0001) {
+                $position->instrument->last_price = $triggerPrice;
+                $position->instrument->save();
+                $restoreLtp = true;
             }
 
             try {
-                $this->engine->placeOrder($portfolio, [
+                $order = $this->engine->placeOrder($portfolio->fresh(), [
                     'instrument_id' => $position->instrument_id,
                     'strategy_id' => $position->strategy_id,
                     'side' => OrderSide::Sell->value,
@@ -300,25 +850,536 @@ class AutomatedTradingService
                     'quantity' => $position->quantity,
                     'idempotency_key' => $idempotencyKey,
                     'exit_reason' => $exitReason,
-                    'notes' => sprintf('Automated %s exit triggered at LTP ₹%.2f.', $exitReason, $ltp),
+                    'notes' => sprintf('Auto protective %s trigger at ₹%.2f (%s policy).', $exitReason, $triggerPrice, $barCheck['policy']),
                 ]);
 
-                if ($hitStopLoss) {
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: null,
+                    instrument: $position->instrument,
+                    orderId: $order->id,
+                    strategyVersion: null,
+                    executionMode: 'MONITOR',
+                    dataSource: $barCheck['data_source'],
+                    timeframe: null,
+                    candleTime: $barCheck['candle_time'],
+                    durationMs: 0,
+                    decision: 'EXIT',
+                    rejectionCode: null,
+                    reason: sprintf('Protective %s exit executed at ₹%.2f.', $exitReason, (float) $order->executed_price),
+                );
+
+                if ($exitReason === 'STOP_LOSS') {
                     $stopLossExits++;
                 } else {
                     $targetExits++;
                 }
-            } catch (PaperOrderRejectedException) {
-                // Rejection already audited inside engine.
+            } catch (PaperOrderRejectedException $e) {
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: null,
+                    instrument: $position->instrument,
+                    orderId: $e->order->id,
+                    strategyVersion: null,
+                    executionMode: 'MONITOR',
+                    dataSource: $barCheck['data_source'],
+                    timeframe: null,
+                    candleTime: $barCheck['candle_time'],
+                    durationMs: 0,
+                    decision: 'REJECTED',
+                    rejectionCode: 'EXECUTION_REJECTED',
+                    reason: $e->getMessage(),
+                );
+            } finally {
+                if ($restoreLtp && $originalPrice > 0.0) {
+                    $position->instrument->last_price = $originalPrice;
+                    $position->instrument->save();
+                }
             }
         }
-
-        $this->portfolioService->refreshPortfolioValuation($portfolio);
 
         return [
             'stop_loss_exits' => $stopLossExits,
             'target_exits' => $targetExits,
             'limit_fills' => $limitFills,
+            'stale_skipped' => $staleSkipped,
         ];
+    }
+
+    /**
+     * Automatically square off open INTRADAY positions during the configured square-off window
+     * while preserving SWING positions and cancelling incompatible pending INTRADAY BUY entries.
+     *
+     * @return array{closed: int, unresolved: int, cancelled_entries: int}
+     */
+    public function squareOffIntradayPositions(
+        PaperPortfolio $portfolio,
+        ?Carbon $asOf = null,
+        ?string $runUuid = null,
+    ): array {
+        $clock = $this->resolveSimulationClock($portfolio, $asOf);
+        if (! $this->calendarService->isIntradaySquareOffWindow($clock)) {
+            return ['closed' => 0, 'unresolved' => 0, 'cancelled_entries' => 0];
+        }
+
+        $runUuid ??= (string) Str::uuid();
+        $closed = 0;
+        $unresolved = 0;
+        $cancelledEntries = 0;
+        $istDate = $this->calendarService->nowIst($clock)->format('Y-m-d');
+
+        // 1. Cancel any incompatible OPEN INTRADAY BUY limit entries during square-off window.
+        $openIntradayBuys = PaperOrder::query()
+            ->where('portfolio_id', $portfolio->id)
+            ->where('side', OrderSide::Buy->value)
+            ->where('trading_style', TradingStyle::Intraday->value)
+            ->where('status', OrderStatus::Open->value)
+            ->get();
+
+        foreach ($openIntradayBuys as $buyOrder) {
+            try {
+                $this->engine->cancelOrder($buyOrder, 'Cancelled during NSE INTRADAY square-off window.');
+                $cancelledEntries++;
+            } catch (InvalidArgumentException) {
+                // Already filled/cancelled.
+            }
+        }
+
+        // 2. Square off only INTRADAY positions; SWING positions remain untouched.
+        $intradayPositions = PaperPosition::query()
+            ->with('instrument')
+            ->where('portfolio_id', $portfolio->id)
+            ->where('status', PositionStatus::Open->value)
+            ->where('trading_style', TradingStyle::Intraday->value)
+            ->get();
+
+        foreach ($intradayPositions as $position) {
+            if ($position->instrument === null || $position->quantity <= 0) {
+                continue;
+            }
+
+            $ltp = $this->resolveEligibleSpotOrReplayPrice($portfolio, $position->instrument, $clock);
+            if ($ltp <= 0.0) {
+                $unresolved++;
+                $msg = sprintf(
+                    'Unresolved INTRADAY position #%d (%s qty %d): valid price unavailable during square-off window.',
+                    $position->id,
+                    $position->instrument->symbol,
+                    $position->quantity
+                );
+
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: null,
+                    instrument: $position->instrument,
+                    orderId: null,
+                    strategyVersion: null,
+                    executionMode: 'SQUARE_OFF',
+                    dataSource: null,
+                    timeframe: null,
+                    candleTime: $clock,
+                    durationMs: 0,
+                    decision: 'REJECTED',
+                    rejectionCode: 'STALE_MARKET_DATA',
+                    reason: $msg,
+                );
+
+                LearningAlert::query()->create([
+                    'user_id' => $portfolio->user_id,
+                    'strategy_id' => $position->strategy_id,
+                    'alert_type' => 'INTRADAY_SQUARE_OFF_UNRESOLVED',
+                    'severity' => 'HIGH',
+                    'title' => sprintf('Unresolved Intraday Position: %s', $position->instrument->symbol),
+                    'message' => $msg,
+                    'is_read' => false,
+                ]);
+
+                continue;
+            }
+
+            $this->cancelPendingSellOrders($portfolio, $position, 'Released automatically for INTRADAY_SQUARE_OFF.');
+
+            $idempotencyKey = sprintf('sqoff:%d:%s:%d:%d', $portfolio->id, $istDate, $position->id, $position->quantity);
+
+            try {
+                $order = $this->engine->placeOrder($portfolio->fresh(), [
+                    'instrument_id' => $position->instrument_id,
+                    'strategy_id' => $position->strategy_id,
+                    'side' => OrderSide::Sell->value,
+                    'order_type' => OrderType::Market->value,
+                    'trading_style' => TradingStyle::Intraday->value,
+                    'quantity' => $position->quantity,
+                    'idempotency_key' => $idempotencyKey,
+                    'exit_reason' => 'INTRADAY_SQUARE_OFF',
+                    'notes' => sprintf('Automatic NSE intraday square-off at %s IST.', $this->calendarService->nowIst($clock)->format('H:i')),
+                ]);
+
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: null,
+                    instrument: $position->instrument,
+                    orderId: $order->id,
+                    strategyVersion: null,
+                    executionMode: 'SQUARE_OFF',
+                    dataSource: $portfolio->data_mode === 'HISTORICAL_REPLAY' ? 'historical_replay_store' : 'demo_simulated',
+                    timeframe: null,
+                    candleTime: $clock,
+                    durationMs: 0,
+                    decision: 'EXIT',
+                    rejectionCode: null,
+                    reason: sprintf('Intraday square-off filled at ₹%.2f.', (float) $order->executed_price),
+                );
+
+                $closed++;
+            } catch (PaperOrderRejectedException $e) {
+                $unresolved++;
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: null,
+                    instrument: $position->instrument,
+                    orderId: $e->order->id,
+                    strategyVersion: null,
+                    executionMode: 'SQUARE_OFF',
+                    dataSource: null,
+                    timeframe: null,
+                    candleTime: $clock,
+                    durationMs: 0,
+                    decision: 'REJECTED',
+                    rejectionCode: 'EXECUTION_REJECTED',
+                    reason: $e->getMessage(),
+                );
+            }
+        }
+
+        return [
+            'closed' => $closed,
+            'unresolved' => $unresolved,
+            'cancelled_entries' => $cancelledEntries,
+        ];
+    }
+
+    /**
+     * Evaluate a portfolio across all eligible active strategies & watchlist instruments.
+     *
+     * @return array{evaluated: int, executed: int, rejected: int, hold: int, monitor: array<string, int>, square_off: array<string, int>}
+     */
+    public function scanPortfolio(
+        PaperPortfolio $portfolio,
+        string $timeframe = '15m',
+        bool $enforceScheduleGates = true,
+        ?Carbon $asOf = null,
+        ?string $runUuid = null,
+    ): array {
+        $runUuid ??= (string) Str::uuid();
+        $clock = $this->resolveSimulationClock($portfolio, $asOf);
+
+        $monitorStats = $this->monitorOpenPositionsAndLimitOrders($portfolio, $clock, $runUuid);
+        $squareOffStats = $this->squareOffIntradayPositions($portfolio, $clock, $runUuid);
+
+        $strategies = TradingStrategy::query()
+            ->where('status', 'ACTIVE')
+            ->where('is_experimental', false)
+            ->orderBy('id')
+            ->get();
+
+        $userSettings = UserStrategySetting::query()
+            ->where('user_id', $portfolio->user_id)
+            ->get()
+            ->keyBy('strategy_id');
+
+        $instruments = Instrument::query()->active()->watchlist()->orderBy('id')->get();
+        $evaluated = 0;
+        $executed = 0;
+        $rejected = 0;
+        $hold = 0;
+
+        foreach ($strategies as $strategy) {
+            $setting = $userSettings->get($strategy->id);
+            $enabled = $setting !== null ? (bool) $setting->is_auto_enabled : (bool) $strategy->is_auto_enabled;
+            if (! $enabled) {
+                continue;
+            }
+
+            foreach ($instruments as $instrument) {
+                $res = $this->evaluateAndExecute(
+                    portfolio: $portfolio->fresh(),
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    timeframe: $timeframe,
+                    enforceScheduleGates: $enforceScheduleGates,
+                    asOf: $clock,
+                    runUuid: $runUuid,
+                );
+                $evaluated++;
+
+                if ($res['status'] === 'EXECUTED') {
+                    $executed++;
+                } elseif (in_array($res['status'], ['REJECTED', 'SKIPPED', 'BLOCKED', 'ERROR'], true)) {
+                    $rejected++;
+                } else {
+                    $hold++;
+                }
+            }
+        }
+
+        return [
+            'evaluated' => $evaluated,
+            'executed' => $executed,
+            'rejected' => $rejected,
+            'hold' => $hold,
+            'monitor' => $monitorStats,
+            'square_off' => $squareOffStats,
+        ];
+    }
+
+    private function resolveSimulationClock(PaperPortfolio $portfolio, ?Carbon $asOf = null): ?Carbon
+    {
+        $tz = $this->calendarService->timezone();
+
+        if ($asOf !== null) {
+            return $asOf->copy()->timezone($tz);
+        }
+
+        if ($portfolio->data_mode === 'HISTORICAL_REPLAY' && $portfolio->replay_cursor_at !== null) {
+            return Carbon::createFromFormat('Y-m-d H:i:s', $portfolio->replay_cursor_at->format('Y-m-d H:i:s'), $tz);
+        }
+
+        return null;
+    }
+
+    private function resolveEffectiveTradingStyle(TradingStrategy $strategy, ?UserStrategySetting $setting): TradingStyle
+    {
+        if ($setting !== null && is_string($setting->preferred_trading_style)) {
+            $requested = TradingStyle::tryFrom($setting->preferred_trading_style);
+            if ($requested !== null) {
+                return $requested;
+            }
+        }
+
+        return $strategy->trading_style;
+    }
+
+    private function resolveStrategyVersionLabel(TradingStrategy $strategy): ?string
+    {
+        return ModelVersion::query()
+            ->where('strategy_id', $strategy->id)
+            ->where('is_promoted', true)
+            ->latest('id')
+            ->value('version');
+    }
+
+    private function resolveEligibleSpotOrReplayPrice(PaperPortfolio $portfolio, Instrument $instrument, ?Carbon $clock): float
+    {
+        if ($portfolio->data_mode === 'HISTORICAL_REPLAY' && $clock !== null) {
+            $query = MarketCandle::query()
+                ->where('instrument_id', $instrument->id)
+                ->where('candle_time', '<=', $clock->format('Y-m-d H:i:s'));
+
+            if (! $instrument->is_demo_data) {
+                $query->where('is_demo', false);
+            }
+
+            $bar = $query->orderByDesc('candle_time')->first();
+
+            return $bar !== null && (float) $bar->close > 0.0 ? (float) $bar->close : 0.0;
+        }
+
+        return $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id);
+    }
+
+    /**
+     * Evaluate Stop-Loss or Target triggers using conservative worst-case candle policy in replay mode
+     * (SL executes before Target if both are breached in the same historical bar, using gap-down open price if gapped).
+     *
+     * @return array{stale: bool, exit_reason: ?string, execution_price: ?float, policy: string, data_source: ?string, candle_time: ?Carbon}
+     */
+    private function evaluatePositionExitOnLatestPriceOrReplayCandle(
+        PaperPortfolio $portfolio,
+        PaperPosition $position,
+        ?Carbon $clock,
+    ): array {
+        $tz = $this->calendarService->timezone();
+        if ($portfolio->data_mode === 'HISTORICAL_REPLAY' && $clock !== null) {
+            $query = MarketCandle::query()
+                ->where('instrument_id', $position->instrument_id)
+                ->where('candle_time', '<=', $clock->format('Y-m-d H:i:s'));
+
+            if (! $position->instrument->is_demo_data) {
+                $query->where('is_demo', false);
+            }
+
+            $bar = $query->orderByDesc('candle_time')->first();
+            if ($bar === null || (float) $bar->close <= 0.0) {
+                return [
+                    'stale' => true,
+                    'exit_reason' => null,
+                    'execution_price' => null,
+                    'policy' => 'REPLAY_MISSING_BAR',
+                    'data_source' => null,
+                    'candle_time' => null,
+                ];
+            }
+
+            $sl = (float) $position->stop_loss_price;
+            $tp = $position->target_price !== null ? (float) $position->target_price : null;
+            $barOpen = (float) $bar->open;
+            $barLow = (float) $bar->low;
+            $barHigh = (float) $bar->high;
+
+            $hitSl = $sl > 0.0 && $barLow <= $sl;
+            $hitTp = $tp !== null && $barHigh >= $tp;
+
+            // Conservative policy: if both SL and TP hit in same candle, SL resolves first; gap below SL executes at bar open.
+            if ($hitSl) {
+                return [
+                    'stale' => false,
+                    'exit_reason' => 'STOP_LOSS',
+                    'execution_price' => $barOpen < $sl ? $barOpen : $sl,
+                    'policy' => 'CONSERVATIVE_SL_FIRST_GAP_AWARE',
+                    'data_source' => (string) $bar->source,
+                    'candle_time' => Carbon::parse($bar->candle_time->format('Y-m-d H:i:s'), $tz),
+                ];
+            }
+
+            if ($hitTp) {
+                return [
+                    'stale' => false,
+                    'exit_reason' => 'TARGET',
+                    'execution_price' => $tp,
+                    'policy' => 'TARGET_FILLED',
+                    'data_source' => (string) $bar->source,
+                    'candle_time' => Carbon::parse($bar->candle_time->format('Y-m-d H:i:s'), $tz),
+                ];
+            }
+
+            return [
+                'stale' => false,
+                'exit_reason' => null,
+                'execution_price' => (float) $bar->close,
+                'policy' => 'HOLD_WITHIN_BANDS',
+                'data_source' => (string) $bar->source,
+                'candle_time' => Carbon::parse($bar->candle_time->format('Y-m-d H:i:s'), $tz),
+            ];
+        }
+
+        $ltp = $this->portfolioService->resolveMarketPrice($position->instrument, $portfolio->user_id);
+        if ($ltp <= 0.0) {
+            return [
+                'stale' => true,
+                'exit_reason' => null,
+                'execution_price' => null,
+                'policy' => 'SPOT_PRICE_MISSING',
+                'data_source' => null,
+                'candle_time' => null,
+            ];
+        }
+
+        $sl = (float) $position->stop_loss_price;
+        $tp = $position->target_price !== null ? (float) $position->target_price : null;
+
+        if ($sl > 0.0 && $ltp <= $sl) {
+            return [
+                'stale' => false,
+                'exit_reason' => 'STOP_LOSS',
+                'execution_price' => $ltp,
+                'policy' => 'SPOT_LTP_TRIGGER',
+                'data_source' => $position->instrument->is_demo_data ? 'demo_simulated' : 'market_quote',
+                'candle_time' => $clock,
+            ];
+        }
+
+        if ($tp !== null && $ltp >= $tp) {
+            return [
+                'stale' => false,
+                'exit_reason' => 'TARGET',
+                'execution_price' => $ltp,
+                'policy' => 'SPOT_LTP_TRIGGER',
+                'data_source' => $position->instrument->is_demo_data ? 'demo_simulated' : 'market_quote',
+                'candle_time' => $clock,
+            ];
+        }
+
+        return [
+            'stale' => false,
+            'exit_reason' => null,
+            'execution_price' => $ltp,
+            'policy' => 'SPOT_HOLD',
+            'data_source' => $position->instrument->is_demo_data ? 'demo_simulated' : 'market_quote',
+            'candle_time' => $clock,
+        ];
+    }
+
+    private function cancelPendingSellOrders(PaperPortfolio $portfolio, PaperPosition $position, string $reason): void
+    {
+        $conflictingSellOrders = PaperOrder::query()
+            ->where('portfolio_id', $portfolio->id)
+            ->where('instrument_id', $position->instrument_id)
+            ->where('trading_style', $position->trading_style->value)
+            ->where('side', OrderSide::Sell->value)
+            ->where('status', OrderStatus::Open->value)
+            ->get();
+
+        foreach ($conflictingSellOrders as $pendingSell) {
+            try {
+                $this->engine->cancelOrder($pendingSell, $reason);
+            } catch (InvalidArgumentException) {
+                // Already filled or cancelled concurrently.
+            }
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $indicators
+     * @param  array<string, mixed>|null  $risk
+     */
+    private function logDecision(
+        string $runUuid,
+        PaperPortfolio $portfolio,
+        ?TradingStrategy $strategy,
+        ?Instrument $instrument,
+        ?int $orderId,
+        ?string $strategyVersion,
+        string $executionMode,
+        ?string $dataSource,
+        ?string $timeframe,
+        ?Carbon $candleTime,
+        int $durationMs,
+        string $decision,
+        ?string $rejectionCode,
+        ?string $reason = null,
+        ?string $errorMessage = null,
+        ?array $indicators = null,
+        ?array $risk = null,
+    ): void {
+        AutomationLog::query()->create([
+            'run_uuid' => $runUuid,
+            'portfolio_id' => $portfolio->id,
+            'user_id' => $portfolio->user_id,
+            'strategy_id' => $strategy?->id,
+            'instrument_id' => $instrument?->id,
+            'order_id' => $orderId,
+            'strategy_version' => $strategyVersion,
+            'execution_mode' => $executionMode,
+            'data_source' => $dataSource,
+            'timeframe' => $timeframe,
+            'candle_time' => $candleTime,
+            'duration_ms' => max(0, $durationMs),
+            'decision' => $decision,
+            'rejection_code' => $rejectionCode,
+            'reason' => $reason,
+            'error_message' => $errorMessage,
+            'indicators_json' => $indicators,
+            'risk_json' => $risk,
+        ]);
+    }
+
+    private function elapsedMs(float $startedAt): int
+    {
+        return (int) round((microtime(true) - $startedAt) * 1000.0);
     }
 }

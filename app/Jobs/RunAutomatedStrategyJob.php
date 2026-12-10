@@ -6,22 +6,63 @@ use App\Models\Instrument;
 use App\Models\PaperPortfolio;
 use App\Models\TradingStrategy;
 use App\Services\Trading\AutomatedTradingService;
+use App\Services\Trading\AutomationControlService;
+use Carbon\Carbon;
+use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Middleware\WithoutOverlapping;
+use Throwable;
 
-class RunAutomatedStrategyJob implements ShouldQueue
+class RunAutomatedStrategyJob implements ShouldBeUnique, ShouldQueue
 {
     use Queueable;
+
+    public int $tries = 3;
+
+    public int $uniqueFor = 60;
+
+    /**
+     * @var array<int, int>
+     */
+    public array $backoff = [10, 30, 60];
 
     public function __construct(
         public readonly int $portfolioId,
         public readonly int $strategyId,
         public readonly int $instrumentId,
         public readonly string $timeframe = '15m',
+        public readonly bool $enforceScheduleGates = true,
+        public readonly ?string $asOfIso = null,
+        public readonly ?string $runUuid = null,
     ) {}
 
-    public function handle(AutomatedTradingService $automatedTrading): void
+    public function uniqueId(): string
     {
+        return sprintf('%d:%d:%d:%s', $this->portfolioId, $this->strategyId, $this->instrumentId, $this->timeframe);
+    }
+
+    /**
+     * @return array<int, object>
+     */
+    public function middleware(): array
+    {
+        return [
+            (new WithoutOverlapping('strategy:'.$this->uniqueId()))->expireAfter(120),
+        ];
+    }
+
+    public function handle(AutomatedTradingService $automatedTrading, AutomationControlService $controlService): void
+    {
+        if (config('trading.real_trading_enabled', false) !== false || ! config('trading.paper_only', true)) {
+            return;
+        }
+
+        // Re-check emergency stop and pause flags at worker execution time so queued jobs cannot bypass stops.
+        if ($controlService->isGlobalEmergencyStopped()) {
+            return;
+        }
+
         $portfolio = PaperPortfolio::query()->find($this->portfolioId);
         $strategy = TradingStrategy::query()->find($this->strategyId);
         $instrument = Instrument::query()->find($this->instrumentId);
@@ -30,6 +71,35 @@ class RunAutomatedStrategyJob implements ShouldQueue
             return;
         }
 
-        $automatedTrading->evaluateAndExecute($portfolio, $strategy, $instrument, $this->timeframe);
+        if ($portfolio->emergency_stop_active || ! $portfolio->is_active || ! $portfolio->is_paper_only) {
+            return;
+        }
+
+        $asOf = $this->asOfIso !== null ? Carbon::parse($this->asOfIso) : null;
+
+        $automatedTrading->evaluateAndExecute(
+            portfolio: $portfolio,
+            strategy: $strategy,
+            instrument: $instrument,
+            timeframe: $this->timeframe,
+            enforceScheduleGates: $this->enforceScheduleGates,
+            asOf: $asOf,
+            runUuid: $this->runUuid,
+        );
+    }
+
+    public function failed(Throwable $exception): void
+    {
+        \App\Models\AutomationLog::query()->create([
+            'run_uuid' => $this->runUuid ?? 'queue-fail',
+            'portfolio_id' => $this->portfolioId,
+            'user_id' => PaperPortfolio::query()->whereKey($this->portfolioId)->value('user_id') ?? 1,
+            'strategy_id' => $this->strategyId,
+            'instrument_id' => $this->instrumentId,
+            'execution_mode' => 'QUEUE_WORKER',
+            'timeframe' => $this->timeframe,
+            'decision' => 'ERROR',
+            'error_message' => 'Queued strategy job failed: '.$exception->getMessage(),
+        ]);
     }
 }

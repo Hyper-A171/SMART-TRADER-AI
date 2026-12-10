@@ -49,6 +49,57 @@ return [
         'csv_import_per_minute' => (int) env('TRADING_RATE_LIMIT_CSV', 10),
         'backtest_per_minute' => (int) env('TRADING_RATE_LIMIT_BACKTEST', 15),
         'automation_per_minute' => (int) env('TRADING_RATE_LIMIT_AUTOMATION', 15),
+        'automation_status_per_minute' => (int) env('TRADING_RATE_LIMIT_STATUS', 60),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Phase P1 Autonomous Trading, NSE Exchange Calendar & Intraday Controls
+    |--------------------------------------------------------------------------
+    */
+    'nse_calendar' => [
+        'enforce_market_hours' => (bool) env('TRADING_ENFORCE_MARKET_HOURS', true),
+        'open_time' => env('TRADING_NSE_OPEN_TIME', '09:15'),
+        'close_time' => env('TRADING_NSE_CLOSE_TIME', '15:30'),
+        'intraday_no_new_entry_after' => env('TRADING_INTRADAY_NO_NEW_ENTRY_AFTER', '15:00'),
+        'intraday_square_off_at' => env('TRADING_INTRADAY_SQUARE_OFF_AT', '15:15'),
+        'holidays' => [
+            // Format: 'YYYY-MM-DD' => 'Holiday Name' (verify official NSE circular annually)
+            '2026-01-26' => 'Republic Day',
+            '2026-03-03' => 'Holi',
+            '2026-03-26' => 'Shri Ram Navami',
+            '2026-03-31' => 'Shri Mahavir Jayanti',
+            '2026-04-03' => 'Good Friday',
+            '2026-04-14' => 'Dr. Baba Saheb Ambedkar Jayanti',
+            '2026-05-01' => 'Maharashtra Day',
+            '2026-05-28' => 'Bakri Id',
+            '2026-06-26' => 'Muharram',
+            '2026-09-14' => 'Ganesh Chaturthi',
+            '2026-10-02' => 'Mahatma Gandhi Jayanti',
+            '2026-10-20' => 'Dussehra',
+            '2026-11-10' => 'Diwali Balipratipada',
+            '2026-11-24' => 'Guru Nanak Jayanti',
+            '2026-12-25' => 'Christmas',
+        ],
+        'exceptional_sessions' => [
+            // Example: '2026-11-08' => ['label' => 'Diwali Muhurat Trading', 'open' => '18:00', 'close' => '19:00', 'square_off' => '18:50', 'no_new_entry' => '18:45'],
+        ],
+    ],
+
+    'automation' => [
+        'enabled_in_environment' => (bool) env('TRADING_AUTOMATION_RUNNER_ENABLED', true),
+        'scan_interval_minutes' => (int) env('TRADING_SCAN_INTERVAL_MINUTES', 15),
+        'monitor_interval_minutes' => (int) env('TRADING_MONITOR_INTERVAL_MINUTES', 1),
+        'daily_scan_time_ist' => env('TRADING_DAILY_SCAN_TIME_IST', '15:25'),
+        'log_retention_days' => (int) env('TRADING_AUTOMATION_LOG_RETENTION_DAYS', 30),
+        'polling_interval_seconds' => (int) env('TRADING_DASHBOARD_POLL_SECONDS', 15),
+        'conservative_sl_before_target' => true,
+        'max_candle_staleness_minutes' => [
+            '5m' => (int) env('TRADING_STALE_5M_MINUTES', 45),
+            '15m' => (int) env('TRADING_STALE_15M_MINUTES', 90),
+            '1h' => (int) env('TRADING_STALE_1H_MINUTES', 240),
+            '1d' => (int) env('TRADING_STALE_1D_MINUTES', 5760),
+        ],
     ],
 
     /*

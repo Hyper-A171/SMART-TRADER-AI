@@ -4,6 +4,7 @@ namespace App\Services\MarketData;
 
 use App\Models\Instrument;
 use App\Models\MarketCandle;
+use App\Models\PaperPortfolio;
 use App\Models\TechnicalIndicator;
 use App\Services\Math\StatisticsMathService;
 use App\Services\Math\TechnicalIndicatorService;
@@ -15,6 +16,8 @@ use InvalidArgumentException;
 class MarketDataService
 {
     public const SUPPORTED_TIMEFRAMES = ['5m', '15m', '1h', '1d'];
+
+    public const SUPPORTED_DATA_MODES = ['DEMO', 'HISTORICAL_REPLAY', 'LIVE'];
 
     public function __construct(
         private readonly TechnicalIndicatorService $indicatorService,
@@ -217,22 +220,249 @@ class MarketDataService
     }
 
     /**
-     * Fetch ordered historical candles for an instrument and timeframe.
+     * Fetch ordered historical candles for an instrument and timeframe, optionally bounded by an as-of simulation timestamp.
      *
      * @return Collection<int, MarketCandle>
      */
-    public function getCandles(Instrument $instrument, string $timeframe = '1d', int $limit = 150): Collection
-    {
+    public function getCandles(
+        Instrument $instrument,
+        string $timeframe = '1d',
+        int $limit = 150,
+        ?Carbon $asOf = null,
+        ?bool $onlyDemo = null,
+    ): Collection {
         $this->assertValidTimeframe($timeframe);
 
-        return MarketCandle::query()
+        $query = MarketCandle::query()
             ->where('instrument_id', $instrument->id)
-            ->where('timeframe', $timeframe)
+            ->where('timeframe', $timeframe);
+
+        if ($asOf !== null) {
+            $query->where('candle_time', '<=', $asOf->format('Y-m-d H:i:s'));
+        }
+
+        if ($onlyDemo !== null) {
+            $query->where('is_demo', $onlyDemo);
+        }
+
+        return $query
             ->orderByDesc('candle_time')
             ->limit($limit)
             ->get()
             ->reverse()
             ->values();
+    }
+
+    /**
+     * Retrieve and validate eligible market candles for a portfolio's configured data mode
+     * without leaking future candles or substituting demo bars onto genuine instruments.
+     *
+     * @return array{
+     *     ok: bool,
+     *     rejection_code: ?string,
+     *     reason: string,
+     *     data_mode: string,
+     *     data_source: ?string,
+     *     is_demo: bool,
+     *     candles: array<int, array<string, mixed>>,
+     *     latest_candle_time: ?Carbon,
+     *     latest_price: ?float
+     * }
+     */
+    public function fetchEligibleFeedForPortfolio(
+        PaperPortfolio $portfolio,
+        Instrument $instrument,
+        string $timeframe,
+        int $minBars,
+        ?Carbon $asOf = null,
+        bool $validateStaleness = true,
+    ): array {
+        $this->assertValidTimeframe($timeframe);
+
+        $mode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        $tz = (string) config('trading.timezone', 'Asia/Kolkata');
+
+        if ($mode === 'LIVE') {
+            return [
+                'ok' => false,
+                'rejection_code' => 'STRATEGY_NOT_ELIGIBLE',
+                'reason' => 'Live NSE data mode is disabled in Phase P1 (planned for Phase P2). Switch portfolio to DEMO or HISTORICAL_REPLAY.',
+                'data_mode' => $mode,
+                'data_source' => null,
+                'is_demo' => false,
+                'candles' => [],
+                'latest_candle_time' => null,
+                'latest_price' => null,
+            ];
+        }
+
+        if (! in_array($mode, self::SUPPORTED_DATA_MODES, true)) {
+            $mode = 'DEMO';
+        }
+
+        $effectiveAsOf = match (true) {
+            $asOf !== null => $asOf->copy()->timezone($tz),
+            $mode === 'HISTORICAL_REPLAY' && $portfolio->replay_cursor_at !== null => Carbon::createFromFormat(
+                'Y-m-d H:i:s',
+                $portfolio->replay_cursor_at->format('Y-m-d H:i:s'),
+                $tz
+            ),
+            default => Carbon::now($tz),
+        };
+
+        $onlyDemo = null;
+        if (! $instrument->is_demo_data) {
+            // Never silently mix or substitute demo candles onto non-demo / genuine CSV instruments.
+            $onlyDemo = false;
+        }
+
+        $limit = max(120, $minBars + 20);
+        $candleCollection = $this->getCandles($instrument, $timeframe, $limit, $effectiveAsOf, $onlyDemo);
+
+        if ($candleCollection->isEmpty()) {
+            return [
+                'ok' => false,
+                'rejection_code' => 'INSUFFICIENT_CANDLES',
+                'reason' => sprintf(
+                    'No %s %s candles available for %s up to %s.',
+                    $mode,
+                    $timeframe,
+                    $instrument->symbol,
+                    $effectiveAsOf->format('Y-m-d H:i')
+                ),
+                'data_mode' => $mode,
+                'data_source' => null,
+                'is_demo' => (bool) $instrument->is_demo_data,
+                'candles' => [],
+                'latest_candle_time' => null,
+                'latest_price' => null,
+            ];
+        }
+
+        $formatted = [];
+        foreach ($candleCollection as $c) {
+            $open = (float) $c->open;
+            $high = (float) $c->high;
+            $low = (float) $c->low;
+            $close = (float) $c->close;
+            $volume = (int) $c->volume;
+
+            if ($open <= 0.0 || $high <= 0.0 || $low <= 0.0 || $close <= 0.0 || $high < $low || $high < max($open, $close) || $low > min($open, $close) || $volume < 0) {
+                return [
+                    'ok' => false,
+                    'rejection_code' => 'STALE_MARKET_DATA',
+                    'reason' => sprintf('Corrupted OHLC candle detected for %s (%s at %s).', $instrument->symbol, $timeframe, $c->candle_time->format('Y-m-d H:i')),
+                    'data_mode' => $mode,
+                    'data_source' => $c->source,
+                    'is_demo' => (bool) $c->is_demo,
+                    'candles' => [],
+                    'latest_candle_time' => $c->candle_time->copy()->timezone($tz),
+                    'latest_price' => null,
+                ];
+            }
+
+            $formatted[] = [
+                'candle_time' => $c->candle_time->format('Y-m-d H:i:s'),
+                'open' => $open,
+                'high' => $high,
+                'low' => $low,
+                'close' => $close,
+                'volume' => $volume,
+                'source' => (string) $c->source,
+                'is_demo' => (bool) $c->is_demo,
+            ];
+        }
+
+        $latest = $candleCollection->last();
+        $latestTime = Carbon::parse($latest->candle_time->format('Y-m-d H:i:s'), $tz);
+        $dataSource = (string) $latest->source;
+        $isDemoFeed = (bool) $latest->is_demo;
+
+        if ($validateStaleness) {
+            $maxStaleMinutes = (int) config("trading.automation.max_candle_staleness_minutes.{$timeframe}", 90);
+            $ageMinutes = (int) $latestTime->diffInMinutes($effectiveAsOf, false);
+            if ($ageMinutes > $maxStaleMinutes) {
+                return [
+                    'ok' => false,
+                    'rejection_code' => 'STALE_MARKET_DATA',
+                    'reason' => sprintf(
+                        'Latest %s candle for %s is stale (%s IST, %d min old > max %d min).',
+                        $timeframe,
+                        $instrument->symbol,
+                        $latestTime->format('Y-m-d H:i'),
+                        $ageMinutes,
+                        $maxStaleMinutes
+                    ),
+                    'data_mode' => $mode,
+                    'data_source' => $dataSource,
+                    'is_demo' => $isDemoFeed,
+                    'candles' => $formatted,
+                    'latest_candle_time' => $latestTime,
+                    'latest_price' => (float) $latest->close,
+                ];
+            }
+        }
+
+        if (count($formatted) < $minBars) {
+            return [
+                'ok' => false,
+                'rejection_code' => 'INSUFFICIENT_CANDLES',
+                'reason' => sprintf(
+                    'Insufficient %s candles for %s (need %d warm-up bars, found %d).',
+                    $timeframe,
+                    $instrument->symbol,
+                    $minBars,
+                    count($formatted)
+                ),
+                'data_mode' => $mode,
+                'data_source' => $dataSource,
+                'is_demo' => $isDemoFeed,
+                'candles' => $formatted,
+                'latest_candle_time' => $latestTime,
+                'latest_price' => (float) $latest->close,
+            ];
+        }
+
+        return [
+            'ok' => true,
+            'rejection_code' => null,
+            'reason' => sprintf('%d valid %s candle(s) loaded from %s.', count($formatted), $timeframe, $dataSource),
+            'data_mode' => $mode,
+            'data_source' => $dataSource,
+            'is_demo' => $isDemoFeed,
+            'candles' => $formatted,
+            'latest_candle_time' => $latestTime,
+            'latest_price' => (float) $latest->close,
+        ];
+    }
+
+    /**
+     * Deterministically advance a portfolio's replay clock to the next chronological bar without look-ahead.
+     */
+    public function advanceReplayClock(PaperPortfolio $portfolio, string $timeframe = '15m'): ?Carbon
+    {
+        $this->assertValidTimeframe($timeframe);
+        $tz = (string) config('trading.timezone', 'Asia/Kolkata');
+
+        $current = $portfolio->replay_cursor_at !== null
+            ? Carbon::createFromFormat('Y-m-d H:i:s', $portfolio->replay_cursor_at->format('Y-m-d H:i:s'), $tz)
+            : null;
+
+        $nextTime = MarketCandle::query()
+            ->where('timeframe', $timeframe)
+            ->when($current !== null, fn ($q) => $q->where('candle_time', '>', $current->format('Y-m-d H:i:s')))
+            ->orderBy('candle_time')
+            ->value('candle_time');
+
+        if ($nextTime === null) {
+            return null;
+        }
+
+        $nextCarbon = Carbon::parse((string) $nextTime, $tz);
+        $portfolio->replay_cursor_at = $nextCarbon;
+        $portfolio->save();
+
+        return $nextCarbon;
     }
 
     /**

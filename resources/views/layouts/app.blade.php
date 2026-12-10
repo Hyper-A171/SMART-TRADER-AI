@@ -58,6 +58,8 @@
                    href="{{ route('strategies.index') }}">Strategies &amp; Backtests</a>
                 <a class="nav-link {{ request()->routeIs('learning.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
                    href="{{ route('learning.index') }}">Self-Learning &amp; Alerts</a>
+                <a class="nav-link {{ request()->routeIs('automation.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                   href="{{ route('automation.logs') }}">Agent Logs</a>
             </div>
         @endauth
         <div class="d-flex align-items-center gap-3 ms-auto">

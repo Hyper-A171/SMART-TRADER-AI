@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\AuthController;
+use App\Http\Controllers\AutomationController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\LearningController;
 use App\Http\Controllers\MarketDataController;
@@ -58,12 +59,50 @@ Route::middleware('auth')->group(function (): void {
     Route::post('/strategies/{strategy}/toggle-auto', [StrategyBacktestController::class, 'toggleAuto'])
         ->middleware('throttle:automation')
         ->name('strategies.toggle-auto');
+    Route::post('/strategies/{strategy}/settings', [StrategyBacktestController::class, 'updateSettings'])
+        ->middleware('throttle:automation')
+        ->name('strategies.update-settings');
     Route::post('/strategies/run-automation', [StrategyBacktestController::class, 'runAutomation'])
         ->middleware('throttle:automation')
         ->name('strategies.run-automation');
     Route::post('/backtests/run', [StrategyBacktestController::class, 'runBacktest'])
         ->middleware('throttle:backtests')
         ->name('backtests.run');
+
+    Route::get('/automation/status', [AutomationController::class, 'status'])
+        ->middleware('throttle:automation-status')
+        ->name('automation.status');
+    Route::get('/automation/logs', [AutomationController::class, 'logs'])->name('automation.logs');
+    Route::post('/automation/start', [AutomationController::class, 'start'])
+        ->middleware('throttle:automation')
+        ->name('automation.start');
+    Route::post('/automation/pause', [AutomationController::class, 'pause'])
+        ->middleware('throttle:automation')
+        ->name('automation.pause');
+    Route::post('/automation/resume', [AutomationController::class, 'resume'])
+        ->middleware('throttle:automation')
+        ->name('automation.resume');
+    Route::post('/automation/emergency-stop', [AutomationController::class, 'emergencyStop'])
+        ->middleware('throttle:automation')
+        ->name('automation.emergency-stop');
+    Route::post('/automation/emergency-clear', [AutomationController::class, 'clearEmergencyStop'])
+        ->middleware('throttle:automation')
+        ->name('automation.emergency-clear');
+    Route::post('/automation/close-all', [AutomationController::class, 'closeAllPositions'])
+        ->middleware('throttle:automation')
+        ->name('automation.close-all');
+    Route::post('/automation/scan-now', [AutomationController::class, 'scanNow'])
+        ->middleware('throttle:automation')
+        ->name('automation.scan-now');
+    Route::post('/automation/simulation-mode', [AutomationController::class, 'updateSimulationMode'])
+        ->middleware('throttle:automation')
+        ->name('automation.simulation-mode');
+    Route::post('/automation/global-emergency-stop', [AutomationController::class, 'globalEmergencyStop'])
+        ->middleware('throttle:automation')
+        ->name('automation.global-emergency-stop');
+    Route::post('/automation/global-emergency-clear', [AutomationController::class, 'clearGlobalEmergencyStop'])
+        ->middleware('throttle:automation')
+        ->name('automation.global-emergency-clear');
 
     Route::get('/learning', [LearningController::class, 'index'])->name('learning.index');
     Route::post('/learning/investigate-pending', [LearningController::class, 'investigatePending'])

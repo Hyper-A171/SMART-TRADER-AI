@@ -2,12 +2,14 @@
 
 namespace App\Http\Controllers;
 
+use App\Enums\TradingStyle;
 use App\Models\BacktestResult;
 use App\Models\Instrument;
 use App\Models\TradingStrategy;
 use App\Models\UserStrategySetting;
 use App\Services\Backtesting\BacktestService;
 use App\Services\MarketData\MarketDataService;
+use App\Services\Strategy\StrategySignalEvaluator;
 use App\Services\Trading\AutomatedTradingService;
 use App\Services\Trading\VirtualPortfolioService;
 use Illuminate\Http\RedirectResponse;
@@ -40,6 +42,13 @@ class StrategyBacktestController extends Controller
                 $strategy->setAttribute(
                     'user_auto_enabled',
                     $setting !== null ? (bool) $setting->is_auto_enabled : (bool) $strategy->is_auto_enabled
+                );
+                $strategy->setAttribute('user_setting', $setting);
+                $strategy->setAttribute(
+                    'effective_parameters',
+                    ($setting !== null && is_array($setting->custom_parameters) && $setting->custom_parameters !== [])
+                        ? $setting->custom_parameters
+                        : ($strategy->parameters ?? [])
                 );
 
                 return $strategy;
@@ -104,6 +113,61 @@ class StrategyBacktestController extends Controller
         );
     }
 
+    public function updateSettings(
+        Request $request,
+        TradingStrategy $strategy,
+        StrategySignalEvaluator $signalEvaluator,
+    ): RedirectResponse {
+        Gate::authorize('togglePersonalAuto', $strategy);
+
+        $validated = $request->validate([
+            'is_auto_enabled' => ['nullable', 'boolean'],
+            'allowed_timeframes' => ['nullable', 'array'],
+            'allowed_timeframes.*' => ['string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
+            'allowed_instrument_ids' => ['nullable', 'array'],
+            'allowed_instrument_ids.*' => ['integer', 'exists:instruments,id'],
+            'preferred_trading_style' => ['nullable', 'string', Rule::in([TradingStyle::Intraday->value, TradingStyle::Swing->value])],
+            'scan_scope' => ['nullable', 'string', Rule::in(['WATCHLIST', 'SELECTED'])],
+            'custom_parameters' => ['nullable', 'array'],
+        ]);
+
+        $user = Auth::user();
+        $setting = UserStrategySetting::query()->firstOrNew([
+            'user_id' => $user->id,
+            'strategy_id' => $strategy->id,
+        ]);
+
+        if (array_key_exists('custom_parameters', $validated) && is_array($validated['custom_parameters'])) {
+            $filtered = array_filter($validated['custom_parameters'], fn ($v): bool => $v !== null && $v !== '');
+            if ($filtered !== []) {
+                try {
+                    $resolvedParams = $signalEvaluator->validateParametersForCode((string) $strategy->code, $filtered);
+                    $setting->custom_parameters = $resolvedParams;
+                } catch (InvalidArgumentException $e) {
+                    return back()->withErrors(['strategy_settings' => $e->getMessage()]);
+                }
+            }
+        }
+
+        if (array_key_exists('is_auto_enabled', $validated)) {
+            $setting->is_auto_enabled = (bool) $validated['is_auto_enabled'];
+        }
+
+        $setting->allowed_timeframes = $validated['allowed_timeframes'] ?? null;
+        $scope = $validated['scan_scope'] ?? 'WATCHLIST';
+        $setting->scan_scope = $scope;
+        $setting->allowed_instrument_ids = $scope === 'SELECTED'
+            ? array_values(array_map('intval', $validated['allowed_instrument_ids'] ?? []))
+            : null;
+        $setting->preferred_trading_style = $validated['preferred_trading_style'] ?? null;
+        $setting->save();
+
+        return redirect()->route('strategies.index')->with(
+            'status',
+            sprintf('Updated per-user automation settings for %s.', $strategy->code)
+        );
+    }
+
     public function runBacktest(Request $request, BacktestService $backtestService): RedirectResponse
     {
         $validated = $request->validate([
@@ -153,42 +217,20 @@ class StrategyBacktestController extends Controller
         $user = Auth::user();
         $timeframe = $validated['timeframe'] ?? '15m';
         $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
-        $monitorStats = $automatedTrading->monitorOpenPositionsAndLimitOrders($portfolio);
 
-        $userSettings = UserStrategySetting::query()
-            ->where('user_id', $user->id)
-            ->get()
-            ->keyBy('strategy_id');
-
-        $strategies = TradingStrategy::query()
-            ->where('status', 'ACTIVE')
-            ->where('is_experimental', false)
-            ->get()
-            ->filter(function (TradingStrategy $strategy) use ($userSettings): bool {
-                $setting = $userSettings->get($strategy->id);
-
-                return $setting !== null ? (bool) $setting->is_auto_enabled : (bool) $strategy->is_auto_enabled;
-            });
-
-        $instruments = Instrument::query()->active()->watchlist()->get();
-        $executed = 0;
-
-        foreach ($strategies as $strategy) {
-            foreach ($instruments as $instrument) {
-                $res = $automatedTrading->evaluateAndExecute($portfolio->fresh(), $strategy, $instrument, $timeframe);
-                if ($res['status'] === 'EXECUTED') {
-                    $executed++;
-                }
-            }
-        }
+        // Enforce emergency stop / pause / market session / data freshness consistently with autonomous scanner.
+        $stats = $automatedTrading->scanPortfolio($portfolio, $timeframe, enforceScheduleGates: true);
 
         return redirect()->route('strategies.index')->with('status', sprintf(
-            'Automation scan (%s) complete: %d auto-order(s) executed, %d SL exit(s), %d Target exit(s), %d Limit fill(s).',
+            'Automation scan (%s) complete: %d evaluated, %d auto-order(s) executed, %d rejected/skipped, %d SL exit(s), %d Target exit(s), %d Limit fill(s), %d Square-off(s).',
             $timeframe,
-            $executed,
-            $monitorStats['stop_loss_exits'],
-            $monitorStats['target_exits'],
-            $monitorStats['limit_fills']
+            $stats['evaluated'],
+            $stats['executed'],
+            $stats['rejected'],
+            $stats['monitor']['stop_loss_exits'],
+            $stats['monitor']['target_exits'],
+            $stats['monitor']['limit_fills'],
+            $stats['square_off']['closed']
         ));
     }
 }

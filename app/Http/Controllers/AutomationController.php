@@ -1,0 +1,253 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\AutomationLog;
+use App\Services\MarketData\MarketDataService;
+use App\Services\Trading\AutomatedTradingService;
+use App\Services\Trading\AutomationControlService;
+use App\Services\Trading\VirtualPortfolioService;
+use Carbon\Carbon;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\Rule;
+use Illuminate\View\View;
+use InvalidArgumentException;
+
+class AutomationController extends Controller
+{
+    public function status(
+        VirtualPortfolioService $portfolioService,
+        AutomationControlService $controlService,
+    ): JsonResponse {
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $portfolio = $portfolioService->refreshPortfolioValuation($portfolio);
+
+        return response()->json($controlService->getAgentStatusSnapshot($portfolio));
+    }
+
+    public function logs(
+        Request $request,
+        VirtualPortfolioService $portfolioService,
+    ): View {
+        $user = Auth::user();
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
+
+        $query = AutomationLog::query()->with(['instrument', 'strategy', 'order', 'user']);
+
+        $showAll = $user->isAdmin() && $request->query('scope') === 'all';
+        if (! $showAll) {
+            $query->where('portfolio_id', $portfolio->id);
+        }
+
+        if ($request->filled('decision')) {
+            $query->where('decision', strtoupper((string) $request->query('decision')));
+        }
+
+        if ($request->filled('rejection_code')) {
+            $query->where('rejection_code', strtoupper((string) $request->query('rejection_code')));
+        }
+
+        if ($request->filled('timeframe')) {
+            $query->where('timeframe', (string) $request->query('timeframe'));
+        }
+
+        $logs = $query->latest('id')->paginate(30)->withQueryString();
+
+        return view('automation.logs', [
+            'portfolio' => $portfolio,
+            'logs' => $logs,
+            'showAll' => $showAll,
+        ]);
+    }
+
+    public function start(
+        VirtualPortfolioService $portfolioService,
+        AutomationControlService $controlService,
+    ): RedirectResponse {
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+
+        try {
+            $controlService->startAutomation($portfolio);
+        } catch (InvalidArgumentException $e) {
+            return back()->withErrors(['automation' => $e->getMessage()]);
+        }
+
+        return back()->with('status', 'Autonomous paper-trading agent started for your portfolio.');
+    }
+
+    public function pause(
+        Request $request,
+        VirtualPortfolioService $portfolioService,
+        AutomationControlService $controlService,
+    ): RedirectResponse {
+        $validated = $request->validate([
+            'reason' => ['nullable', 'string', 'max:200'],
+        ]);
+
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $controlService->pauseNewEntries($portfolio, $validated['reason'] ?? 'New entries paused manually from Agent Control Center.');
+
+        return back()->with('status', 'New automated BUY entries paused (open positions and SL/Target monitoring remain active).');
+    }
+
+    public function resume(
+        VirtualPortfolioService $portfolioService,
+        AutomationControlService $controlService,
+    ): RedirectResponse {
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+
+        try {
+            $controlService->resumeAutomation($portfolio);
+        } catch (InvalidArgumentException $e) {
+            return back()->withErrors(['automation' => $e->getMessage()]);
+        }
+
+        return back()->with('status', 'Autonomous paper-trading entries resumed.');
+    }
+
+    public function emergencyStop(
+        Request $request,
+        VirtualPortfolioService $portfolioService,
+        AutomationControlService $controlService,
+    ): RedirectResponse {
+        $validated = $request->validate([
+            'reason' => ['nullable', 'string', 'max:200'],
+        ]);
+
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $controlService->activatePortfolioEmergencyStop(
+            $portfolio,
+            $validated['reason'] ?? 'Emergency stop triggered from Agent Control Center.'
+        );
+
+        return back()->with('status', 'Portfolio EMERGENCY STOP activated. Automated BUY entries cancelled; protective SL/Target monitoring remains active.');
+    }
+
+    public function clearEmergencyStop(
+        VirtualPortfolioService $portfolioService,
+        AutomationControlService $controlService,
+    ): RedirectResponse {
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+
+        try {
+            $controlService->clearPortfolioEmergencyStop($portfolio);
+        } catch (InvalidArgumentException $e) {
+            return back()->withErrors(['automation' => $e->getMessage()]);
+        }
+
+        return back()->with('status', 'Portfolio emergency stop cleared.');
+    }
+
+    public function closeAllPositions(
+        VirtualPortfolioService $portfolioService,
+        AutomationControlService $controlService,
+    ): RedirectResponse {
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $res = $controlService->closeAllOpenPositions($portfolio, 'MANUAL_EXIT');
+
+        return back()->with('status', sprintf(
+            'Close-all request processed: %d open paper position(s) closed, %d skipped.',
+            $res['closed_positions'],
+            $res['skipped_positions']
+        ));
+    }
+
+    public function scanNow(
+        Request $request,
+        VirtualPortfolioService $portfolioService,
+        AutomatedTradingService $automatedTrading,
+    ): RedirectResponse {
+        $validated = $request->validate([
+            'timeframe' => ['nullable', 'string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
+        ]);
+
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $timeframe = $validated['timeframe'] ?? '15m';
+
+        $stats = $automatedTrading->scanPortfolio(
+            portfolio: $portfolio,
+            timeframe: $timeframe,
+            enforceScheduleGates: true,
+        );
+
+        return back()->with('status', sprintf(
+            'Agent scan (%s): %d evaluated, %d executed, %d rejected/skipped, %d HOLD, %d SL exit(s), %d Target exit(s), %d Intraday square-off(s).',
+            $timeframe,
+            $stats['evaluated'],
+            $stats['executed'],
+            $stats['rejected'],
+            $stats['hold'],
+            $stats['monitor']['stop_loss_exits'],
+            $stats['monitor']['target_exits'],
+            $stats['square_off']['closed']
+        ));
+    }
+
+    public function updateSimulationMode(
+        Request $request,
+        VirtualPortfolioService $portfolioService,
+        MarketDataService $marketDataService,
+    ): RedirectResponse {
+        $validated = $request->validate([
+            'data_mode' => ['required', 'string', Rule::in(['DEMO', 'HISTORICAL_REPLAY'])],
+            'replay_cursor_at' => ['nullable', 'date'],
+            'advance_replay' => ['nullable', 'boolean'],
+            'timeframe' => ['nullable', 'string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
+        ]);
+
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $portfolio->data_mode = $validated['data_mode'];
+
+        if (! empty($validated['replay_cursor_at'])) {
+            $portfolio->replay_cursor_at = Carbon::parse((string) $validated['replay_cursor_at'], (string) config('trading.timezone', 'Asia/Kolkata'));
+        }
+
+        $portfolio->save();
+
+        if (! empty($validated['advance_replay']) && $portfolio->data_mode === 'HISTORICAL_REPLAY') {
+            $marketDataService->advanceReplayClock($portfolio, $validated['timeframe'] ?? '15m');
+        }
+
+        return back()->with('status', sprintf(
+            'Portfolio data mode set to %s%s.',
+            $portfolio->data_mode,
+            $portfolio->replay_cursor_at ? ' (Clock: '.$portfolio->replay_cursor_at->format('Y-m-d H:i').' IST)' : ''
+        ));
+    }
+
+    public function globalEmergencyStop(
+        Request $request,
+        AutomationControlService $controlService,
+    ): RedirectResponse {
+        $user = Auth::user();
+        if (! $user->isAdmin()) {
+            abort(403, 'Only administrators can trigger global emergency stop.');
+        }
+
+        $validated = $request->validate([
+            'reason' => ['nullable', 'string', 'max:200'],
+        ]);
+
+        $controlService->activateGlobalEmergencyStop(
+            $user,
+            $validated['reason'] ?? 'Global emergency stop activated by administrator.'
+        );
+
+        return back()->with('status', 'GLOBAL Emergency Stop activated across all portfolios.');
+    }
+
+    public function clearGlobalEmergencyStop(AutomationControlService $controlService): RedirectResponse
+    {
+        $user = Auth::user();
+        if (! $user->isAdmin()) {
+            abort(403, 'Only administrators can clear global emergency stop.');
+        }
+
+        $controlService->clearGlobalEmergencyStop($user);
+
+        return back()->with('status', 'Global Emergency Stop cleared by administrator.');
+    }
+}

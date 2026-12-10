@@ -3,8 +3,10 @@
 namespace App\Http\Controllers;
 
 use App\Enums\PositionStatus;
+use App\Models\AutomationLog;
 use App\Models\Instrument;
 use App\Services\MarketData\MarketDataService;
+use App\Services\Trading\AutomationControlService;
 use App\Services\Trading\VirtualPortfolioService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -16,6 +18,7 @@ class DashboardController extends Controller
         Request $request,
         VirtualPortfolioService $portfolioService,
         MarketDataService $marketDataService,
+        AutomationControlService $controlService,
     ): View {
         $user = Auth::user();
         $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
@@ -67,9 +70,19 @@ class DashboardController extends Controller
             ? $marketDataService->buildChartAndIndicatorPayload($chartInstrument, $chartTimeframe, 90)
             : null;
 
+        $agentSnapshot = $controlService->getAgentStatusSnapshot($portfolio);
+        $recentAutomationLogs = AutomationLog::query()
+            ->with(['instrument', 'strategy'])
+            ->where('portfolio_id', $portfolio->id)
+            ->latest('id')
+            ->limit(15)
+            ->get();
+
         return view('dashboard', [
             'portfolio' => $portfolio,
             'summary' => $summary,
+            'agentSnapshot' => $agentSnapshot,
+            'recentAutomationLogs' => $recentAutomationLogs,
             'instruments' => $instruments,
             'openPositions' => $openPositions,
             'recentOrders' => $recentOrders,

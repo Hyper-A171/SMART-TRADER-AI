@@ -61,17 +61,81 @@
                                 </div>
                             </td>
                             <td class="text-end">
-                                @php($userAuto = (bool) ($strategy->user_auto_enabled ?? $strategy->is_auto_enabled))
-                                <form method="POST" action="{{ route('strategies.toggle-auto', $strategy) }}">
-                                    @csrf
-                                    <button type="submit"
-                                            class="btn btn-sm {{ $userAuto ? 'btn-success' : 'btn-outline-secondary' }}"
-                                            @disabled($strategy->is_experimental || $strategy->status !== 'ACTIVE')>
-                                        {{ $userAuto ? 'Enabled' : 'Disabled' }}
-                                    </button>
-                                </form>
+                                @php
+                                    $userAuto = (bool) ($strategy->user_auto_enabled ?? $strategy->is_auto_enabled);
+                                    $userSetting = $strategy->user_setting ?? null;
+                                    $effectiveParams = $strategy->effective_parameters ?? ($strategy->parameters ?? []);
+                                    $selectedTimeframes = $userSetting?->allowed_timeframes ?? ['15m', '1d'];
+                                @endphp
+                                <div class="d-flex justify-content-end gap-1">
+                                    <form method="POST" action="{{ route('strategies.toggle-auto', $strategy) }}">
+                                        @csrf
+                                        <button type="submit"
+                                                class="btn btn-sm {{ $userAuto ? 'btn-success' : 'btn-outline-secondary' }}"
+                                                @disabled($strategy->is_experimental || $strategy->status !== 'ACTIVE')>
+                                            {{ $userAuto ? 'Enabled' : 'Disabled' }}
+                                        </button>
+                                    </form>
+                                    @if (! $strategy->is_experimental && $strategy->status === 'ACTIVE')
+                                        <button class="btn btn-sm btn-outline-primary" type="button"
+                                                data-bs-toggle="collapse" data-bs-target="#strategyConfig{{ $strategy->id }}">
+                                            Configure
+                                        </button>
+                                    @endif
+                                </div>
                             </td>
                         </tr>
+                        @if (! $strategy->is_experimental && $strategy->status === 'ACTIVE')
+                            <tr class="collapse bg-light" id="strategyConfig{{ $strategy->id }}">
+                                <td colspan="5" class="p-3">
+                                    <form method="POST" action="{{ route('strategies.update-settings', $strategy) }}" class="row g-2 align-items-end small">
+                                        @csrf
+                                        <div class="col-md-3">
+                                            <label class="form-label fw-semibold mb-1">Timeframes</label>
+                                            <div class="d-flex flex-wrap gap-2">
+                                                @foreach (['5m', '15m', '1h', '1d'] as $tfOpt)
+                                                    <div class="form-check">
+                                                        <input class="form-check-input" type="checkbox" name="allowed_timeframes[]"
+                                                               value="{{ $tfOpt }}" id="tf_{{ $strategy->id }}_{{ $tfOpt }}"
+                                                               @checked(in_array($tfOpt, $selectedTimeframes, true))>
+                                                        <label class="form-check-label" for="tf_{{ $strategy->id }}_{{ $tfOpt }}">{{ $tfOpt }}</label>
+                                                    </div>
+                                                @endforeach
+                                            </div>
+                                        </div>
+                                        <div class="col-md-2">
+                                            <label class="form-label fw-semibold mb-1">Style Mode</label>
+                                            <select name="preferred_trading_style" class="form-select form-select-sm">
+                                                <option value="">Default ({{ $strategy->trading_style->value }})</option>
+                                                <option value="INTRADAY" @selected($userSetting?->preferred_trading_style === 'INTRADAY')>INTRADAY</option>
+                                                <option value="SWING" @selected($userSetting?->preferred_trading_style === 'SWING')>SWING</option>
+                                            </select>
+                                        </div>
+                                        <div class="col-md-2">
+                                            <label class="form-label fw-semibold mb-1">Scan Scope</label>
+                                            <select name="scan_scope" class="form-select form-select-sm">
+                                                <option value="WATCHLIST" @selected(($userSetting?->scan_scope ?? 'WATCHLIST') === 'WATCHLIST')>All Watchlist</option>
+                                                <option value="SELECTED" @selected(($userSetting?->scan_scope ?? '') === 'SELECTED')>Selected Stocks</option>
+                                            </select>
+                                        </div>
+                                        <div class="col-md-3">
+                                            <label class="form-label fw-semibold mb-1">Validated Parameters</label>
+                                            <div class="d-flex flex-wrap gap-1">
+                                                @foreach ($effectiveParams as $pKey => $pVal)
+                                                    <div class="input-group input-group-sm" style="width: 110px;">
+                                                        <span class="input-group-text px-1">{{ $pKey }}</span>
+                                                        <input type="text" name="custom_parameters[{{ $pKey }}]" value="{{ $pVal }}" class="form-control px-1 mono">
+                                                    </div>
+                                                @endforeach
+                                            </div>
+                                        </div>
+                                        <div class="col-md-2 text-end">
+                                            <button type="submit" class="btn btn-primary btn-sm w-100">Save User Settings</button>
+                                        </div>
+                                    </form>
+                                </td>
+                            </tr>
+                        @endif
                     @endforeach
                     </tbody>
                 </table>

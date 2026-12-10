@@ -512,6 +512,59 @@ class RiskManagementService
     }
 
     /**
+     * Evaluate safe quantity alongside detailed risk, charges, and rejection diagnostics.
+     *
+     * @return array{
+     *     quantity: int,
+     *     failure_category: ?string,
+     *     failure_reason: ?string,
+     *     evaluation: ?array<string, mixed>
+     * }
+     */
+    public function evaluateSafeOrderQuantityDetails(
+        PaperPortfolio $portfolio,
+        Instrument $instrument,
+        TradingStyle $style,
+        OrderType $orderType,
+        float $referencePrice,
+        float $stopLossPrice,
+        ?float $limitPrice = null,
+        ?float $targetPrice = null,
+    ): array {
+        if (! $instrument->is_active || $instrument->exchange !== 'NSE') {
+            return [
+                'quantity' => 0,
+                'failure_category' => 'STRATEGY_NOT_ELIGIBLE',
+                'failure_reason' => 'Instrument is inactive or non-NSE.',
+                'evaluation' => null,
+            ];
+        }
+
+        $otherExposure = $this->computeOtherOpenExposure($portfolio);
+        $maxAggregatePct = (float) config('trading.max_aggregate_open_risk_pct', (float) $portfolio->max_daily_loss_pct);
+
+        return $this->calculateSafeQuantityFromState(
+            lotSize: max(1, (int) $instrument->lot_size),
+            style: $style,
+            orderType: $orderType,
+            referencePrice: $referencePrice,
+            stopLossPrice: $stopLossPrice,
+            limitPrice: $limitPrice,
+            targetPrice: $targetPrice,
+            availableCash: (float) $portfolio->available_cash,
+            equity: $portfolio->totalPortfolioValue(),
+            dailyStartEquity: (float) $portfolio->daily_start_equity,
+            dailyRealisedPnl: (float) $portfolio->daily_realised_pnl,
+            unrealisedPnl: (float) $portfolio->unrealised_pnl,
+            riskPerTradePct: (float) $portfolio->risk_per_trade_pct,
+            maxDailyLossPct: (float) $portfolio->max_daily_loss_pct,
+            maxAggregateRiskPct: $maxAggregatePct,
+            otherEntryToSlRisk: $otherExposure['entry_to_sl_risk'],
+            otherCurrentToSlDownside: $otherExposure['current_to_sl_downside'],
+        );
+    }
+
+    /**
      * Calculate maximum safe quantity for an automated or assisted BUY entry respecting:
      * 1% per-trade slippage-adjusted risk, aggregate open risk, remaining daily loss budget, and cash.
      */
@@ -524,34 +577,17 @@ class RiskManagementService
         float $stopLossPrice,
         ?float $limitPrice = null,
     ): int {
-        if (! $instrument->is_active || $instrument->exchange !== 'NSE') {
-            return 0;
-        }
-
-        $otherExposure = $this->computeOtherOpenExposure($portfolio);
-        $maxAggregatePct = (float) config('trading.max_aggregate_open_risk_pct', (float) $portfolio->max_daily_loss_pct);
-
-        $sizing = $this->calculateSafeQuantityFromState(
-            lotSize: max(1, (int) $instrument->lot_size),
+        $details = $this->evaluateSafeOrderQuantityDetails(
+            portfolio: $portfolio,
+            instrument: $instrument,
             style: $style,
             orderType: $orderType,
             referencePrice: $referencePrice,
             stopLossPrice: $stopLossPrice,
             limitPrice: $limitPrice,
-            targetPrice: null,
-            availableCash: (float) $portfolio->available_cash,
-            equity: $portfolio->totalPortfolioValue(),
-            dailyStartEquity: (float) $portfolio->daily_start_equity,
-            dailyRealisedPnl: (float) $portfolio->daily_realised_pnl,
-            unrealisedPnl: (float) $portfolio->unrealised_pnl,
-            riskPerTradePct: (float) $portfolio->risk_per_trade_pct,
-            maxDailyLossPct: (float) $portfolio->max_daily_loss_pct,
-            maxAggregateRiskPct: $maxAggregatePct,
-            otherEntryToSlRisk: $otherExposure['entry_to_sl_risk'],
-            otherCurrentToSlDownside: $otherExposure['current_to_sl_downside'],
         );
 
-        return $sizing['quantity'];
+        return $details['quantity'];
     }
 
     /**

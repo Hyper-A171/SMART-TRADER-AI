@@ -12,6 +12,10 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'strategy_id',
     'is_auto_enabled',
     'custom_parameters',
+    'allowed_timeframes',
+    'allowed_instrument_ids',
+    'preferred_trading_style',
+    'scan_scope',
 ])]
 class UserStrategySetting extends Model
 {
@@ -25,6 +29,8 @@ class UserStrategySetting extends Model
         return [
             'is_auto_enabled' => 'boolean',
             'custom_parameters' => 'array',
+            'allowed_timeframes' => 'array',
+            'allowed_instrument_ids' => 'array',
         ];
     }
 

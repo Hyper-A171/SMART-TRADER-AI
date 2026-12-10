@@ -88,6 +88,166 @@
     </div>
 </div>
 
+{{-- Autonomous Agent Control Center --}}
+@php
+    $statusBadgeMap = [
+        'RUNNING' => 'bg-success',
+        'SIMULATION_MODE' => 'bg-info text-dark',
+        'PAUSED' => 'bg-warning text-dark',
+        'MARKET_CLOSED' => 'bg-secondary',
+        'DATA_UNAVAILABLE' => 'bg-warning text-dark',
+        'RISK_LIMIT_REACHED' => 'bg-danger',
+        'WORKER_OFFLINE' => 'bg-danger',
+        'EMERGENCY_STOP' => 'bg-danger',
+    ];
+    $agentBadgeClass = $statusBadgeMap[$agentSnapshot['agent_status']] ?? 'bg-secondary';
+@endphp
+<div class="card border-0 shadow-sm rounded-3 mb-4" id="agentControlCenter">
+    <div class="card-header bg-white border-bottom py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <h5 class="mb-0 fw-bold">Agent Control Center</h5>
+            <span class="badge {{ $agentBadgeClass }}" id="agentStatusBadge">{{ $agentSnapshot['agent_status'] }}</span>
+            <span class="badge bg-light text-dark border" id="agentSessionBadge">
+                {{ $agentSnapshot['session']['status'] }} ({{ $agentSnapshot['session']['ist_time'] }})
+            </span>
+            <span class="badge bg-warning-subtle text-warning-emphasis border border-warning" id="agentDataModeBadge">
+                Mode: {{ $agentSnapshot['data_mode'] }} &bull; Source: {{ $agentSnapshot['data_source'] }}
+            </span>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            @if (! $agentSnapshot['automation_enabled'])
+                <form method="POST" action="{{ route('automation.start') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-success btn-sm fw-semibold">Start Automation</button>
+                </form>
+            @elseif ($agentSnapshot['automation_paused'])
+                <form method="POST" action="{{ route('automation.resume') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-success btn-sm fw-semibold">Resume Automation</button>
+                </form>
+            @else
+                <form method="POST" action="{{ route('automation.pause') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-warning btn-sm fw-semibold">Pause New Entries</button>
+                </form>
+            @endif
+
+            <form method="POST" action="{{ route('automation.scan-now') }}" class="d-flex align-items-center gap-1">
+                @csrf
+                <input type="hidden" name="timeframe" value="{{ $chartTimeframe }}">
+                <button type="submit" class="btn btn-outline-primary btn-sm">Run Scan Now</button>
+            </form>
+
+            @if (! $agentSnapshot['portfolio_emergency_stop'])
+                <form method="POST" action="{{ route('automation.emergency-stop') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-outline-danger btn-sm fw-semibold">Emergency Stop</button>
+                </form>
+            @else
+                <form method="POST" action="{{ route('automation.emergency-clear') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-outline-success btn-sm">Clear Emergency Stop</button>
+                </form>
+            @endif
+
+            <form method="POST" action="{{ route('automation.close-all') }}"
+                  onsubmit="return confirm('Liquidate all open paper positions at current market quotes?');">
+                @csrf
+                <button type="submit" class="btn btn-outline-dark btn-sm">Close All Positions</button>
+            </form>
+
+            <a href="{{ route('automation.logs') }}" class="btn btn-outline-secondary btn-sm">View Agent Logs</a>
+
+            @if (Auth::user()?->isAdmin())
+                @if (! $agentSnapshot['global_emergency_stop'])
+                    <form method="POST" action="{{ route('automation.global-emergency-stop') }}">
+                        @csrf
+                        <button type="submit" class="btn btn-danger btn-sm">Global Emergency Stop</button>
+                    </form>
+                @else
+                    <form method="POST" action="{{ route('automation.global-emergency-clear') }}">
+                        @csrf
+                        <button type="submit" class="btn btn-success btn-sm">Clear Global Stop</button>
+                    </form>
+                @endif
+            @endif
+        </div>
+    </div>
+
+    <div class="card-body py-3">
+        @if ($agentSnapshot['global_emergency_stop'] || $agentSnapshot['portfolio_emergency_stop'])
+            <div class="alert alert-danger py-2 small mb-3">
+                <strong>EMERGENCY STOP ACTIVE:</strong> {{ $agentSnapshot['emergency_reason'] ?: 'Automated entries halted cleanly; protective SL/Target monitoring remains active.' }}
+            </div>
+        @elseif ($agentSnapshot['automation_paused'] && $agentSnapshot['pause_reason'])
+            <div class="alert alert-warning py-2 small mb-3">
+                <strong>New Entries Paused:</strong> {{ $agentSnapshot['pause_reason'] }}
+            </div>
+        @endif
+
+        <div class="row g-3 small">
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Scheduler &amp; Worker Health</div>
+                <div class="fw-semibold mono">
+                    Scheduler: <span id="agentSchedulerStatus">{{ $agentSnapshot['scheduler_status'] }}</span> &bull;
+                    Worker: <span id="agentWorkerStatus">{{ $agentSnapshot['worker_status'] }}</span>
+                </div>
+                <div class="text-muted mono">
+                    Last Beat: <span id="agentLastHeartbeat">{{ $agentSnapshot['last_heartbeat_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_heartbeat_at'])->format('d M H:i:s') : 'Not recorded' }}</span><br>
+                    Last Scan: <span id="agentLastScan">{{ $agentSnapshot['last_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_scan_at'])->format('d M H:i:s') : '—' }}</span> &bull;
+                    Next: <span id="agentNextScan">{{ $agentSnapshot['next_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['next_scan_at'])->format('H:i') : '—' }}</span>
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Queue &amp; Today's Scan Counts</div>
+                <div class="fw-semibold mono" id="agentScanSummary">
+                    Eval: {{ $agentSnapshot['metrics']['evaluated_count'] }} |
+                    BUY: {{ $agentSnapshot['metrics']['buy_signals'] }} |
+                    SELL: {{ $agentSnapshot['metrics']['sell_signals'] }} |
+                    HOLD: {{ $agentSnapshot['metrics']['hold_decisions'] }} |
+                    Rej: {{ $agentSnapshot['metrics']['rejected_signals'] }}
+                </div>
+                <div class="text-muted mono" id="agentQueueSummary">
+                    Orders Exec: {{ $agentSnapshot['metrics']['executed_orders'] }} &bull;
+                    Queued Jobs: {{ $agentSnapshot['queue_pending_jobs'] }} &bull;
+                    Failed Jobs: {{ $agentSnapshot['queue_failed_jobs'] }}
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Aggregate Open Risk Utilization</div>
+                <div class="fw-semibold mono" id="agentRiskNumbers">
+                    ₹{{ number_format($agentSnapshot['metrics']['aggregate_open_risk'], 2) }} / ₹{{ number_format($agentSnapshot['metrics']['max_aggregate_risk'], 2) }}
+                    ({{ number_format($agentSnapshot['metrics']['risk_utilization_pct'], 1) }}%)
+                </div>
+                <div class="progress mt-1" style="height: 7px;">
+                    <div class="progress-bar {{ $agentSnapshot['metrics']['risk_utilization_pct'] >= 80 ? 'bg-danger' : 'bg-primary' }}"
+                         id="agentRiskBar"
+                         style="width: {{ $agentSnapshot['metrics']['risk_utilization_pct'] }}%"></div>
+                </div>
+                <div class="text-muted mt-1">{{ $agentSnapshot['session']['reason'] }}</div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Simulation Clock &amp; Latest Error</div>
+                <form method="POST" action="{{ route('automation.simulation-mode') }}" class="d-flex flex-wrap gap-1 mt-1">
+                    @csrf
+                    <select name="data_mode" class="form-select form-select-sm" style="width: auto;">
+                        <option value="DEMO" @selected($agentSnapshot['data_mode'] === 'DEMO')>DEMO</option>
+                        <option value="HISTORICAL_REPLAY" @selected($agentSnapshot['data_mode'] === 'HISTORICAL_REPLAY')>HISTORICAL_REPLAY</option>
+                    </select>
+                    <input type="hidden" name="timeframe" value="{{ $chartTimeframe }}">
+                    <button type="submit" class="btn btn-sm btn-outline-secondary">Apply</button>
+                    @if ($agentSnapshot['data_mode'] === 'HISTORICAL_REPLAY')
+                        <button type="submit" name="advance_replay" value="1" class="btn btn-sm btn-outline-info">Step Bar</button>
+                    @endif
+                </form>
+                <div class="text-danger small mono mt-1" id="agentLatestError">
+                    {{ $agentSnapshot['latest_error'] ? Str::limit($agentSnapshot['latest_error'], 75) : 'No errors logged' }}
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <div class="row g-4">
     {{-- Manual Paper Order Ticket --}}
     <div class="col-lg-4">
@@ -314,6 +474,166 @@
     </div>
 </div>
 
+{{-- Autonomous Agent Control Center --}}
+@php
+    $statusBadgeMap = [
+        'RUNNING' => 'bg-success',
+        'SIMULATION_MODE' => 'bg-info text-dark',
+        'PAUSED' => 'bg-warning text-dark',
+        'MARKET_CLOSED' => 'bg-secondary',
+        'DATA_UNAVAILABLE' => 'bg-warning text-dark',
+        'RISK_LIMIT_REACHED' => 'bg-danger',
+        'WORKER_OFFLINE' => 'bg-danger',
+        'EMERGENCY_STOP' => 'bg-danger',
+    ];
+    $agentBadgeClass = $statusBadgeMap[$agentSnapshot['agent_status']] ?? 'bg-secondary';
+@endphp
+<div class="card border-0 shadow-sm rounded-3 mb-4" id="agentControlCenter">
+    <div class="card-header bg-white border-bottom py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <h5 class="mb-0 fw-bold">Agent Control Center</h5>
+            <span class="badge {{ $agentBadgeClass }}" id="agentStatusBadge">{{ $agentSnapshot['agent_status'] }}</span>
+            <span class="badge bg-light text-dark border" id="agentSessionBadge">
+                {{ $agentSnapshot['session']['status'] }} ({{ $agentSnapshot['session']['ist_time'] }})
+            </span>
+            <span class="badge bg-warning-subtle text-warning-emphasis border border-warning" id="agentDataModeBadge">
+                Mode: {{ $agentSnapshot['data_mode'] }} &bull; Source: {{ $agentSnapshot['data_source'] }}
+            </span>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            @if (! $agentSnapshot['automation_enabled'])
+                <form method="POST" action="{{ route('automation.start') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-success btn-sm fw-semibold">Start Automation</button>
+                </form>
+            @elseif ($agentSnapshot['automation_paused'])
+                <form method="POST" action="{{ route('automation.resume') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-success btn-sm fw-semibold">Resume Automation</button>
+                </form>
+            @else
+                <form method="POST" action="{{ route('automation.pause') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-warning btn-sm fw-semibold">Pause New Entries</button>
+                </form>
+            @endif
+
+            <form method="POST" action="{{ route('automation.scan-now') }}" class="d-flex align-items-center gap-1">
+                @csrf
+                <input type="hidden" name="timeframe" value="{{ $chartTimeframe }}">
+                <button type="submit" class="btn btn-outline-primary btn-sm">Run Scan Now</button>
+            </form>
+
+            @if (! $agentSnapshot['portfolio_emergency_stop'])
+                <form method="POST" action="{{ route('automation.emergency-stop') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-outline-danger btn-sm fw-semibold">Emergency Stop</button>
+                </form>
+            @else
+                <form method="POST" action="{{ route('automation.emergency-clear') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-outline-success btn-sm">Clear Emergency Stop</button>
+                </form>
+            @endif
+
+            <form method="POST" action="{{ route('automation.close-all') }}"
+                  onsubmit="return confirm('Liquidate all open paper positions at current market quotes?');">
+                @csrf
+                <button type="submit" class="btn btn-outline-dark btn-sm">Close All Positions</button>
+            </form>
+
+            <a href="{{ route('automation.logs') }}" class="btn btn-outline-secondary btn-sm">View Agent Logs</a>
+
+            @if (Auth::user()?->isAdmin())
+                @if (! $agentSnapshot['global_emergency_stop'])
+                    <form method="POST" action="{{ route('automation.global-emergency-stop') }}">
+                        @csrf
+                        <button type="submit" class="btn btn-danger btn-sm">Global Emergency Stop</button>
+                    </form>
+                @else
+                    <form method="POST" action="{{ route('automation.global-emergency-clear') }}">
+                        @csrf
+                        <button type="submit" class="btn btn-success btn-sm">Clear Global Stop</button>
+                    </form>
+                @endif
+            @endif
+        </div>
+    </div>
+
+    <div class="card-body py-3">
+        @if ($agentSnapshot['global_emergency_stop'] || $agentSnapshot['portfolio_emergency_stop'])
+            <div class="alert alert-danger py-2 small mb-3">
+                <strong>EMERGENCY STOP ACTIVE:</strong> {{ $agentSnapshot['emergency_reason'] ?: 'Automated entries halted cleanly; protective SL/Target monitoring remains active.' }}
+            </div>
+        @elseif ($agentSnapshot['automation_paused'] && $agentSnapshot['pause_reason'])
+            <div class="alert alert-warning py-2 small mb-3">
+                <strong>New Entries Paused:</strong> {{ $agentSnapshot['pause_reason'] }}
+            </div>
+        @endif
+
+        <div class="row g-3 small">
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Scheduler &amp; Worker Health</div>
+                <div class="fw-semibold mono">
+                    Scheduler: <span id="agentSchedulerStatus">{{ $agentSnapshot['scheduler_status'] }}</span> &bull;
+                    Worker: <span id="agentWorkerStatus">{{ $agentSnapshot['worker_status'] }}</span>
+                </div>
+                <div class="text-muted mono">
+                    Last Beat: <span id="agentLastHeartbeat">{{ $agentSnapshot['last_heartbeat_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_heartbeat_at'])->format('d M H:i:s') : 'Not recorded' }}</span><br>
+                    Last Scan: <span id="agentLastScan">{{ $agentSnapshot['last_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_scan_at'])->format('d M H:i:s') : '—' }}</span> &bull;
+                    Next: <span id="agentNextScan">{{ $agentSnapshot['next_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['next_scan_at'])->format('H:i') : '—' }}</span>
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Queue &amp; Today's Scan Counts</div>
+                <div class="fw-semibold mono" id="agentScanSummary">
+                    Eval: {{ $agentSnapshot['metrics']['evaluated_count'] }} |
+                    BUY: {{ $agentSnapshot['metrics']['buy_signals'] }} |
+                    SELL: {{ $agentSnapshot['metrics']['sell_signals'] }} |
+                    HOLD: {{ $agentSnapshot['metrics']['hold_decisions'] }} |
+                    Rej: {{ $agentSnapshot['metrics']['rejected_signals'] }}
+                </div>
+                <div class="text-muted mono" id="agentQueueSummary">
+                    Orders Exec: {{ $agentSnapshot['metrics']['executed_orders'] }} &bull;
+                    Queued Jobs: {{ $agentSnapshot['queue_pending_jobs'] }} &bull;
+                    Failed Jobs: {{ $agentSnapshot['queue_failed_jobs'] }}
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Aggregate Open Risk Utilization</div>
+                <div class="fw-semibold mono" id="agentRiskNumbers">
+                    ₹{{ number_format($agentSnapshot['metrics']['aggregate_open_risk'], 2) }} / ₹{{ number_format($agentSnapshot['metrics']['max_aggregate_risk'], 2) }}
+                    ({{ number_format($agentSnapshot['metrics']['risk_utilization_pct'], 1) }}%)
+                </div>
+                <div class="progress mt-1" style="height: 7px;">
+                    <div class="progress-bar {{ $agentSnapshot['metrics']['risk_utilization_pct'] >= 80 ? 'bg-danger' : 'bg-primary' }}"
+                         id="agentRiskBar"
+                         style="width: {{ $agentSnapshot['metrics']['risk_utilization_pct'] }}%"></div>
+                </div>
+                <div class="text-muted mt-1">{{ $agentSnapshot['session']['reason'] }}</div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Simulation Clock &amp; Latest Error</div>
+                <form method="POST" action="{{ route('automation.simulation-mode') }}" class="d-flex flex-wrap gap-1 mt-1">
+                    @csrf
+                    <select name="data_mode" class="form-select form-select-sm" style="width: auto;">
+                        <option value="DEMO" @selected($agentSnapshot['data_mode'] === 'DEMO')>DEMO</option>
+                        <option value="HISTORICAL_REPLAY" @selected($agentSnapshot['data_mode'] === 'HISTORICAL_REPLAY')>HISTORICAL_REPLAY</option>
+                    </select>
+                    <input type="hidden" name="timeframe" value="{{ $chartTimeframe }}">
+                    <button type="submit" class="btn btn-sm btn-outline-secondary">Apply</button>
+                    @if ($agentSnapshot['data_mode'] === 'HISTORICAL_REPLAY')
+                        <button type="submit" name="advance_replay" value="1" class="btn btn-sm btn-outline-info">Step Bar</button>
+                    @endif
+                </form>
+                <div class="text-danger small mono mt-1" id="agentLatestError">
+                    {{ $agentSnapshot['latest_error'] ? Str::limit($agentSnapshot['latest_error'], 75) : 'No errors logged' }}
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
 {{-- Chart.js Candlestick & Technical Indicators --}}
 <div class="card border-0 shadow-sm rounded-3 mt-4" id="chartSection">
     <div class="card-header bg-white border-bottom py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
@@ -412,6 +732,166 @@
             <div class="col-6 col-md-3 col-xl-2">MACD: <strong class="text-dark" id="telMacd">—</strong></div>
             <div class="col-6 col-md-3 col-xl-2">ATR / ADX: <strong class="text-dark" id="telAtrAdx">—</strong></div>
             <div class="col-6 col-md-3 col-xl-2">RVOL / Slope: <strong class="text-dark" id="telRvolSlope">—</strong></div>
+        </div>
+    </div>
+</div>
+
+{{-- Autonomous Agent Control Center --}}
+@php
+    $statusBadgeMap = [
+        'RUNNING' => 'bg-success',
+        'SIMULATION_MODE' => 'bg-info text-dark',
+        'PAUSED' => 'bg-warning text-dark',
+        'MARKET_CLOSED' => 'bg-secondary',
+        'DATA_UNAVAILABLE' => 'bg-warning text-dark',
+        'RISK_LIMIT_REACHED' => 'bg-danger',
+        'WORKER_OFFLINE' => 'bg-danger',
+        'EMERGENCY_STOP' => 'bg-danger',
+    ];
+    $agentBadgeClass = $statusBadgeMap[$agentSnapshot['agent_status']] ?? 'bg-secondary';
+@endphp
+<div class="card border-0 shadow-sm rounded-3 mb-4" id="agentControlCenter">
+    <div class="card-header bg-white border-bottom py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <h5 class="mb-0 fw-bold">Agent Control Center</h5>
+            <span class="badge {{ $agentBadgeClass }}" id="agentStatusBadge">{{ $agentSnapshot['agent_status'] }}</span>
+            <span class="badge bg-light text-dark border" id="agentSessionBadge">
+                {{ $agentSnapshot['session']['status'] }} ({{ $agentSnapshot['session']['ist_time'] }})
+            </span>
+            <span class="badge bg-warning-subtle text-warning-emphasis border border-warning" id="agentDataModeBadge">
+                Mode: {{ $agentSnapshot['data_mode'] }} &bull; Source: {{ $agentSnapshot['data_source'] }}
+            </span>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            @if (! $agentSnapshot['automation_enabled'])
+                <form method="POST" action="{{ route('automation.start') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-success btn-sm fw-semibold">Start Automation</button>
+                </form>
+            @elseif ($agentSnapshot['automation_paused'])
+                <form method="POST" action="{{ route('automation.resume') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-success btn-sm fw-semibold">Resume Automation</button>
+                </form>
+            @else
+                <form method="POST" action="{{ route('automation.pause') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-warning btn-sm fw-semibold">Pause New Entries</button>
+                </form>
+            @endif
+
+            <form method="POST" action="{{ route('automation.scan-now') }}" class="d-flex align-items-center gap-1">
+                @csrf
+                <input type="hidden" name="timeframe" value="{{ $chartTimeframe }}">
+                <button type="submit" class="btn btn-outline-primary btn-sm">Run Scan Now</button>
+            </form>
+
+            @if (! $agentSnapshot['portfolio_emergency_stop'])
+                <form method="POST" action="{{ route('automation.emergency-stop') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-outline-danger btn-sm fw-semibold">Emergency Stop</button>
+                </form>
+            @else
+                <form method="POST" action="{{ route('automation.emergency-clear') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-outline-success btn-sm">Clear Emergency Stop</button>
+                </form>
+            @endif
+
+            <form method="POST" action="{{ route('automation.close-all') }}"
+                  onsubmit="return confirm('Liquidate all open paper positions at current market quotes?');">
+                @csrf
+                <button type="submit" class="btn btn-outline-dark btn-sm">Close All Positions</button>
+            </form>
+
+            <a href="{{ route('automation.logs') }}" class="btn btn-outline-secondary btn-sm">View Agent Logs</a>
+
+            @if (Auth::user()?->isAdmin())
+                @if (! $agentSnapshot['global_emergency_stop'])
+                    <form method="POST" action="{{ route('automation.global-emergency-stop') }}">
+                        @csrf
+                        <button type="submit" class="btn btn-danger btn-sm">Global Emergency Stop</button>
+                    </form>
+                @else
+                    <form method="POST" action="{{ route('automation.global-emergency-clear') }}">
+                        @csrf
+                        <button type="submit" class="btn btn-success btn-sm">Clear Global Stop</button>
+                    </form>
+                @endif
+            @endif
+        </div>
+    </div>
+
+    <div class="card-body py-3">
+        @if ($agentSnapshot['global_emergency_stop'] || $agentSnapshot['portfolio_emergency_stop'])
+            <div class="alert alert-danger py-2 small mb-3">
+                <strong>EMERGENCY STOP ACTIVE:</strong> {{ $agentSnapshot['emergency_reason'] ?: 'Automated entries halted cleanly; protective SL/Target monitoring remains active.' }}
+            </div>
+        @elseif ($agentSnapshot['automation_paused'] && $agentSnapshot['pause_reason'])
+            <div class="alert alert-warning py-2 small mb-3">
+                <strong>New Entries Paused:</strong> {{ $agentSnapshot['pause_reason'] }}
+            </div>
+        @endif
+
+        <div class="row g-3 small">
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Scheduler &amp; Worker Health</div>
+                <div class="fw-semibold mono">
+                    Scheduler: <span id="agentSchedulerStatus">{{ $agentSnapshot['scheduler_status'] }}</span> &bull;
+                    Worker: <span id="agentWorkerStatus">{{ $agentSnapshot['worker_status'] }}</span>
+                </div>
+                <div class="text-muted mono">
+                    Last Beat: <span id="agentLastHeartbeat">{{ $agentSnapshot['last_heartbeat_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_heartbeat_at'])->format('d M H:i:s') : 'Not recorded' }}</span><br>
+                    Last Scan: <span id="agentLastScan">{{ $agentSnapshot['last_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_scan_at'])->format('d M H:i:s') : '—' }}</span> &bull;
+                    Next: <span id="agentNextScan">{{ $agentSnapshot['next_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['next_scan_at'])->format('H:i') : '—' }}</span>
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Queue &amp; Today's Scan Counts</div>
+                <div class="fw-semibold mono" id="agentScanSummary">
+                    Eval: {{ $agentSnapshot['metrics']['evaluated_count'] }} |
+                    BUY: {{ $agentSnapshot['metrics']['buy_signals'] }} |
+                    SELL: {{ $agentSnapshot['metrics']['sell_signals'] }} |
+                    HOLD: {{ $agentSnapshot['metrics']['hold_decisions'] }} |
+                    Rej: {{ $agentSnapshot['metrics']['rejected_signals'] }}
+                </div>
+                <div class="text-muted mono" id="agentQueueSummary">
+                    Orders Exec: {{ $agentSnapshot['metrics']['executed_orders'] }} &bull;
+                    Queued Jobs: {{ $agentSnapshot['queue_pending_jobs'] }} &bull;
+                    Failed Jobs: {{ $agentSnapshot['queue_failed_jobs'] }}
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Aggregate Open Risk Utilization</div>
+                <div class="fw-semibold mono" id="agentRiskNumbers">
+                    ₹{{ number_format($agentSnapshot['metrics']['aggregate_open_risk'], 2) }} / ₹{{ number_format($agentSnapshot['metrics']['max_aggregate_risk'], 2) }}
+                    ({{ number_format($agentSnapshot['metrics']['risk_utilization_pct'], 1) }}%)
+                </div>
+                <div class="progress mt-1" style="height: 7px;">
+                    <div class="progress-bar {{ $agentSnapshot['metrics']['risk_utilization_pct'] >= 80 ? 'bg-danger' : 'bg-primary' }}"
+                         id="agentRiskBar"
+                         style="width: {{ $agentSnapshot['metrics']['risk_utilization_pct'] }}%"></div>
+                </div>
+                <div class="text-muted mt-1">{{ $agentSnapshot['session']['reason'] }}</div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Simulation Clock &amp; Latest Error</div>
+                <form method="POST" action="{{ route('automation.simulation-mode') }}" class="d-flex flex-wrap gap-1 mt-1">
+                    @csrf
+                    <select name="data_mode" class="form-select form-select-sm" style="width: auto;">
+                        <option value="DEMO" @selected($agentSnapshot['data_mode'] === 'DEMO')>DEMO</option>
+                        <option value="HISTORICAL_REPLAY" @selected($agentSnapshot['data_mode'] === 'HISTORICAL_REPLAY')>HISTORICAL_REPLAY</option>
+                    </select>
+                    <input type="hidden" name="timeframe" value="{{ $chartTimeframe }}">
+                    <button type="submit" class="btn btn-sm btn-outline-secondary">Apply</button>
+                    @if ($agentSnapshot['data_mode'] === 'HISTORICAL_REPLAY')
+                        <button type="submit" name="advance_replay" value="1" class="btn btn-sm btn-outline-info">Step Bar</button>
+                    @endif
+                </form>
+                <div class="text-danger small mono mt-1" id="agentLatestError">
+                    {{ $agentSnapshot['latest_error'] ? Str::limit($agentSnapshot['latest_error'], 75) : 'No errors logged' }}
+                </div>
+            </div>
         </div>
     </div>
 </div>
@@ -592,6 +1072,166 @@
                         @endforelse
                         </tbody>
                     </table>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{{-- Autonomous Agent Control Center --}}
+@php
+    $statusBadgeMap = [
+        'RUNNING' => 'bg-success',
+        'SIMULATION_MODE' => 'bg-info text-dark',
+        'PAUSED' => 'bg-warning text-dark',
+        'MARKET_CLOSED' => 'bg-secondary',
+        'DATA_UNAVAILABLE' => 'bg-warning text-dark',
+        'RISK_LIMIT_REACHED' => 'bg-danger',
+        'WORKER_OFFLINE' => 'bg-danger',
+        'EMERGENCY_STOP' => 'bg-danger',
+    ];
+    $agentBadgeClass = $statusBadgeMap[$agentSnapshot['agent_status']] ?? 'bg-secondary';
+@endphp
+<div class="card border-0 shadow-sm rounded-3 mb-4" id="agentControlCenter">
+    <div class="card-header bg-white border-bottom py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <h5 class="mb-0 fw-bold">Agent Control Center</h5>
+            <span class="badge {{ $agentBadgeClass }}" id="agentStatusBadge">{{ $agentSnapshot['agent_status'] }}</span>
+            <span class="badge bg-light text-dark border" id="agentSessionBadge">
+                {{ $agentSnapshot['session']['status'] }} ({{ $agentSnapshot['session']['ist_time'] }})
+            </span>
+            <span class="badge bg-warning-subtle text-warning-emphasis border border-warning" id="agentDataModeBadge">
+                Mode: {{ $agentSnapshot['data_mode'] }} &bull; Source: {{ $agentSnapshot['data_source'] }}
+            </span>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            @if (! $agentSnapshot['automation_enabled'])
+                <form method="POST" action="{{ route('automation.start') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-success btn-sm fw-semibold">Start Automation</button>
+                </form>
+            @elseif ($agentSnapshot['automation_paused'])
+                <form method="POST" action="{{ route('automation.resume') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-success btn-sm fw-semibold">Resume Automation</button>
+                </form>
+            @else
+                <form method="POST" action="{{ route('automation.pause') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-warning btn-sm fw-semibold">Pause New Entries</button>
+                </form>
+            @endif
+
+            <form method="POST" action="{{ route('automation.scan-now') }}" class="d-flex align-items-center gap-1">
+                @csrf
+                <input type="hidden" name="timeframe" value="{{ $chartTimeframe }}">
+                <button type="submit" class="btn btn-outline-primary btn-sm">Run Scan Now</button>
+            </form>
+
+            @if (! $agentSnapshot['portfolio_emergency_stop'])
+                <form method="POST" action="{{ route('automation.emergency-stop') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-outline-danger btn-sm fw-semibold">Emergency Stop</button>
+                </form>
+            @else
+                <form method="POST" action="{{ route('automation.emergency-clear') }}">
+                    @csrf
+                    <button type="submit" class="btn btn-outline-success btn-sm">Clear Emergency Stop</button>
+                </form>
+            @endif
+
+            <form method="POST" action="{{ route('automation.close-all') }}"
+                  onsubmit="return confirm('Liquidate all open paper positions at current market quotes?');">
+                @csrf
+                <button type="submit" class="btn btn-outline-dark btn-sm">Close All Positions</button>
+            </form>
+
+            <a href="{{ route('automation.logs') }}" class="btn btn-outline-secondary btn-sm">View Agent Logs</a>
+
+            @if (Auth::user()?->isAdmin())
+                @if (! $agentSnapshot['global_emergency_stop'])
+                    <form method="POST" action="{{ route('automation.global-emergency-stop') }}">
+                        @csrf
+                        <button type="submit" class="btn btn-danger btn-sm">Global Emergency Stop</button>
+                    </form>
+                @else
+                    <form method="POST" action="{{ route('automation.global-emergency-clear') }}">
+                        @csrf
+                        <button type="submit" class="btn btn-success btn-sm">Clear Global Stop</button>
+                    </form>
+                @endif
+            @endif
+        </div>
+    </div>
+
+    <div class="card-body py-3">
+        @if ($agentSnapshot['global_emergency_stop'] || $agentSnapshot['portfolio_emergency_stop'])
+            <div class="alert alert-danger py-2 small mb-3">
+                <strong>EMERGENCY STOP ACTIVE:</strong> {{ $agentSnapshot['emergency_reason'] ?: 'Automated entries halted cleanly; protective SL/Target monitoring remains active.' }}
+            </div>
+        @elseif ($agentSnapshot['automation_paused'] && $agentSnapshot['pause_reason'])
+            <div class="alert alert-warning py-2 small mb-3">
+                <strong>New Entries Paused:</strong> {{ $agentSnapshot['pause_reason'] }}
+            </div>
+        @endif
+
+        <div class="row g-3 small">
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Scheduler &amp; Worker Health</div>
+                <div class="fw-semibold mono">
+                    Scheduler: <span id="agentSchedulerStatus">{{ $agentSnapshot['scheduler_status'] }}</span> &bull;
+                    Worker: <span id="agentWorkerStatus">{{ $agentSnapshot['worker_status'] }}</span>
+                </div>
+                <div class="text-muted mono">
+                    Last Beat: <span id="agentLastHeartbeat">{{ $agentSnapshot['last_heartbeat_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_heartbeat_at'])->format('d M H:i:s') : 'Not recorded' }}</span><br>
+                    Last Scan: <span id="agentLastScan">{{ $agentSnapshot['last_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_scan_at'])->format('d M H:i:s') : '—' }}</span> &bull;
+                    Next: <span id="agentNextScan">{{ $agentSnapshot['next_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['next_scan_at'])->format('H:i') : '—' }}</span>
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Queue &amp; Today's Scan Counts</div>
+                <div class="fw-semibold mono" id="agentScanSummary">
+                    Eval: {{ $agentSnapshot['metrics']['evaluated_count'] }} |
+                    BUY: {{ $agentSnapshot['metrics']['buy_signals'] }} |
+                    SELL: {{ $agentSnapshot['metrics']['sell_signals'] }} |
+                    HOLD: {{ $agentSnapshot['metrics']['hold_decisions'] }} |
+                    Rej: {{ $agentSnapshot['metrics']['rejected_signals'] }}
+                </div>
+                <div class="text-muted mono" id="agentQueueSummary">
+                    Orders Exec: {{ $agentSnapshot['metrics']['executed_orders'] }} &bull;
+                    Queued Jobs: {{ $agentSnapshot['queue_pending_jobs'] }} &bull;
+                    Failed Jobs: {{ $agentSnapshot['queue_failed_jobs'] }}
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Aggregate Open Risk Utilization</div>
+                <div class="fw-semibold mono" id="agentRiskNumbers">
+                    ₹{{ number_format($agentSnapshot['metrics']['aggregate_open_risk'], 2) }} / ₹{{ number_format($agentSnapshot['metrics']['max_aggregate_risk'], 2) }}
+                    ({{ number_format($agentSnapshot['metrics']['risk_utilization_pct'], 1) }}%)
+                </div>
+                <div class="progress mt-1" style="height: 7px;">
+                    <div class="progress-bar {{ $agentSnapshot['metrics']['risk_utilization_pct'] >= 80 ? 'bg-danger' : 'bg-primary' }}"
+                         id="agentRiskBar"
+                         style="width: {{ $agentSnapshot['metrics']['risk_utilization_pct'] }}%"></div>
+                </div>
+                <div class="text-muted mt-1">{{ $agentSnapshot['session']['reason'] }}</div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="text-muted">Simulation Clock &amp; Latest Error</div>
+                <form method="POST" action="{{ route('automation.simulation-mode') }}" class="d-flex flex-wrap gap-1 mt-1">
+                    @csrf
+                    <select name="data_mode" class="form-select form-select-sm" style="width: auto;">
+                        <option value="DEMO" @selected($agentSnapshot['data_mode'] === 'DEMO')>DEMO</option>
+                        <option value="HISTORICAL_REPLAY" @selected($agentSnapshot['data_mode'] === 'HISTORICAL_REPLAY')>HISTORICAL_REPLAY</option>
+                    </select>
+                    <input type="hidden" name="timeframe" value="{{ $chartTimeframe }}">
+                    <button type="submit" class="btn btn-sm btn-outline-secondary">Apply</button>
+                    @if ($agentSnapshot['data_mode'] === 'HISTORICAL_REPLAY')
+                        <button type="submit" name="advance_replay" value="1" class="btn btn-sm btn-outline-info">Step Bar</button>
+                    @endif
+                </form>
+                <div class="text-danger small mono mt-1" id="agentLatestError">
+                    {{ $agentSnapshot['latest_error'] ? Str::limit($agentSnapshot['latest_error'], 75) : 'No errors logged' }}
                 </div>
             </div>
         </div>
@@ -905,6 +1545,41 @@
                 renderCharts(currentPayload);
             }
         }
+
+        const pollSeconds = {{ max(5, (int) config('trading.automation.polling_interval_seconds', 15)) }};
+        async function refreshAgentTelemetry() {
+            if (document.hidden) return;
+            try {
+                const resp = await fetch('{{ route('automation.status') }}', { headers: { 'Accept': 'application/json' } });
+                if (!resp.ok) return;
+                const d = await resp.json();
+                const statusEl = document.getElementById('agentStatusBadge');
+                const schedEl = document.getElementById('agentSchedulerStatus');
+                const workerEl = document.getElementById('agentWorkerStatus');
+                const scanEl = document.getElementById('agentScanSummary');
+                const riskEl = document.getElementById('agentRiskNumbers');
+                const riskBar = document.getElementById('agentRiskBar');
+                const errEl = document.getElementById('agentLatestError');
+                if (statusEl) statusEl.textContent = d.agent_status;
+                if (schedEl) schedEl.textContent = d.scheduler_status;
+                if (workerEl) workerEl.textContent = d.worker_status;
+                if (scanEl && d.metrics) {
+                    scanEl.textContent = `Eval: ${d.metrics.evaluated_count} | BUY: ${d.metrics.buy_signals} | SELL: ${d.metrics.sell_signals} | HOLD: ${d.metrics.hold_decisions} | Rej: ${d.metrics.rejected_signals}`;
+                }
+                if (riskEl && d.metrics) {
+                    riskEl.textContent = `₹${Number(d.metrics.aggregate_open_risk).toFixed(2)} / ₹${Number(d.metrics.max_aggregate_risk).toFixed(2)} (${Number(d.metrics.risk_utilization_pct).toFixed(1)}%)`;
+                }
+                if (riskBar && d.metrics) {
+                    riskBar.style.width = `${d.metrics.risk_utilization_pct}%`;
+                }
+                if (errEl) {
+                    errEl.textContent = d.latest_error ? d.latest_error.slice(0, 75) : 'No errors logged';
+                }
+            } catch (_) {
+                // Keep UI quiet on transient network hiccups.
+            }
+        }
+        setInterval(refreshAgentTelemetry, pollSeconds * 1000);
     })();
 </script>
 @endpush

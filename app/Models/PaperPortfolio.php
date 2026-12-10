@@ -27,7 +27,15 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
     'risk_per_trade_pct',
     'max_daily_loss_pct',
     'is_paper_only',
+    'data_mode',
+    'replay_cursor_at',
     'is_active',
+    'automation_enabled',
+    'automation_paused',
+    'automation_pause_reason',
+    'emergency_stop_active',
+    'emergency_stop_reason',
+    'emergency_stopped_at',
 ])]
 class PaperPortfolio extends Model
 {
@@ -53,7 +61,13 @@ class PaperPortfolio extends Model
             'risk_per_trade_pct' => 'decimal:4',
             'max_daily_loss_pct' => 'decimal:4',
             'is_paper_only' => 'boolean',
+            'data_mode' => 'string',
+            'replay_cursor_at' => 'datetime',
             'is_active' => 'boolean',
+            'automation_enabled' => 'boolean',
+            'automation_paused' => 'boolean',
+            'emergency_stop_active' => 'boolean',
+            'emergency_stopped_at' => 'datetime',
         ];
     }
 
@@ -86,6 +100,20 @@ class PaperPortfolio extends Model
     public function decisionLogs(): HasMany
     {
         return $this->hasMany(TradeDecisionLog::class, 'portfolio_id');
+    }
+
+    public function automationLogs(): HasMany
+    {
+        return $this->hasMany(AutomationLog::class, 'portfolio_id');
+    }
+
+    public function isAutomationRunnable(): bool
+    {
+        return $this->is_active
+            && $this->is_paper_only
+            && $this->automation_enabled
+            && ! $this->automation_paused
+            && ! $this->emergency_stop_active;
     }
 
     /**

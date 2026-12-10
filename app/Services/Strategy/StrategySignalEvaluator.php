@@ -189,6 +189,9 @@ class StrategySignalEvaluator
         $bbSeries = $count >= $bbPeriod
             ? $this->indicatorService->bollingerBands($closes, $bbPeriod, $bbStdDev)
             : ['upper' => array_fill(0, $count, null), 'middle' => array_fill(0, $count, null), 'lower' => array_fill(0, $count, null), 'bandwidth' => array_fill(0, $count, null)];
+        $macdSeries = $count >= 34
+            ? $this->indicatorService->macd($closes, 12, 26, 9)
+            : ['macd' => array_fill(0, $count, null), 'signal' => array_fill(0, $count, null), 'histogram' => array_fill(0, $count, null)];
 
         return [
             'params' => $params,
@@ -201,6 +204,7 @@ class StrategySignalEvaluator
             'ema_21' => $emaSlowSeries,
             'rsi' => $rsiSeries,
             'rsi_14' => $rsiSeries,
+            'macd' => $macdSeries,
             'vwap' => $count >= 1 ? $this->indicatorService->vwapForTimeframe($candles, $timeframe, $dailyRollingPeriod) : [],
             'atr_14' => $count >= 14 ? $this->indicatorService->atr($candles, 14) : array_fill(0, $count, null),
             'adx' => $adxSeries,
@@ -286,6 +290,9 @@ class StrategySignalEvaluator
             'bb_upper' => $indicators['bollinger']['upper'][$idx] ?? null,
             'bb_middle' => $indicators['bollinger']['middle'][$idx] ?? null,
             'bb_lower' => $indicators['bollinger']['lower'][$idx] ?? null,
+            'macd' => $indicators['macd']['macd'][$idx] ?? null,
+            'macd_signal' => $indicators['macd']['signal'][$idx] ?? null,
+            'macd_histogram' => $indicators['macd']['histogram'][$idx] ?? null,
             'rvol_20' => $indicators['rvol_20'][$idx] ?? null,
         ];
 
@@ -322,6 +329,30 @@ class StrategySignalEvaluator
         $rewardRatio = (float) $params['reward_ratio'];
         $referenceFilter = $snap['vwap'] ?? $snap['sma_20'] ?? $close;
 
+        $satisfied = [];
+        $rejected = [];
+
+        $emaCond = sprintf('EMA(%d) %.2f > EMA(%d) %.2f', $emaFastPeriod, $snap['ema_fast'], $emaSlowPeriod, $snap['ema_slow']);
+        if ($snap['ema_fast'] > $snap['ema_slow']) {
+            $satisfied[] = $emaCond;
+        } else {
+            $rejected[] = $emaCond.' (failed)';
+        }
+
+        $rsiCond = sprintf('RSI(%d) %.2f within [%.0f, %.0f]', $rsiPeriod, $snap['rsi'], $rsiMin, $rsiMax);
+        if ($snap['rsi'] >= $rsiMin && $snap['rsi'] <= $rsiMax) {
+            $satisfied[] = $rsiCond;
+        } else {
+            $rejected[] = $rsiCond.' (failed)';
+        }
+
+        $vwapCond = sprintf('Close %.2f >= VWAP/trend filter %.2f', $close, $referenceFilter);
+        if ($close >= $referenceFilter) {
+            $satisfied[] = $vwapCond;
+        } else {
+            $rejected[] = $vwapCond.' (failed)';
+        }
+
         if ($snap['ema_fast'] > $snap['ema_slow'] && $snap['rsi'] >= $rsiMin && $snap['rsi'] <= $rsiMax && $close >= $referenceFilter) {
             $atr = max($close * 0.008, (float) ($snap['atr_14'] ?? ($close * 0.012)));
             $risk = round($atr * $atrMult, 2);
@@ -334,34 +365,34 @@ class StrategySignalEvaluator
                 'stop_loss_price' => $sl,
                 'target_price' => $target,
                 'confidence' => 0.72,
-                'reasons' => [
-                    sprintf('EMA(%d) %.2f > EMA(%d) %.2f', $emaFastPeriod, $snap['ema_fast'], $emaSlowPeriod, $snap['ema_slow']),
-                    sprintf('RSI(%d) %.2f within [%.0f, %.0f]', $rsiPeriod, $snap['rsi'], $rsiMin, $rsiMax),
-                    sprintf('Close %.2f >= VWAP/trend filter %.2f', $close, $referenceFilter),
-                ],
+                'reasons' => $satisfied,
+                'conditions_satisfied' => $satisfied,
+                'conditions_rejected' => $rejected,
                 'indicators' => $snap,
                 'candle_time' => $candleTime,
             ];
         }
 
         if ($snap['ema_fast'] < $snap['ema_slow'] || $snap['rsi'] > 75.0) {
+            $sellReason = $snap['ema_fast'] < $snap['ema_slow']
+                ? sprintf('Bearish EMA cross (EMA%d %.2f < EMA%d %.2f)', $emaFastPeriod, $snap['ema_fast'], $emaSlowPeriod, $snap['ema_slow'])
+                : sprintf('RSI(%d) overbought exit (%.2f > 75)', $rsiPeriod, $snap['rsi']);
+
             return [
                 'action' => 'SELL',
                 'entry_price' => $close,
                 'stop_loss_price' => null,
                 'target_price' => null,
                 'confidence' => 0.68,
-                'reasons' => [
-                    $snap['ema_fast'] < $snap['ema_slow']
-                        ? sprintf('Bearish EMA cross (EMA%d %.2f < EMA%d %.2f)', $emaFastPeriod, $snap['ema_fast'], $emaSlowPeriod, $snap['ema_slow'])
-                        : sprintf('RSI(%d) overbought exit (%.2f > 75)', $rsiPeriod, $snap['rsi']),
-                ],
+                'reasons' => [$sellReason],
+                'conditions_satisfied' => [$sellReason],
+                'conditions_rejected' => $rejected,
                 'indicators' => $snap,
                 'candle_time' => $candleTime,
             ];
         }
 
-        return $this->hold($close, $candleTime, $snap, ['No EMA/RSI momentum trigger.']);
+        return $this->hold($close, $candleTime, $snap, ['No EMA/RSI momentum trigger.'], $satisfied, $rejected);
     }
 
     /**
@@ -388,6 +419,30 @@ class StrategySignalEvaluator
         $atrMult = (float) $params['atr_sl_multiplier'];
         $adxOk = $snap['adx'] === null || $snap['adx'] <= $adxMax;
 
+        $satisfied = [];
+        $rejected = [];
+
+        $bbCond = sprintf('Close %.2f near/below BB(%d,%.1f) Lower %.2f', $close, $bbPeriod, $bbStd, $snap['bb_lower']);
+        if ($close <= ($snap['bb_lower'] * 1.005)) {
+            $satisfied[] = $bbCond;
+        } else {
+            $rejected[] = $bbCond.' (failed)';
+        }
+
+        $rsiCond = sprintf('Oversold RSI(%d) %.2f <= %.0f', $rsiPeriod, $snap['rsi'], $rsiMax);
+        if ($snap['rsi'] <= $rsiMax) {
+            $satisfied[] = $rsiCond;
+        } else {
+            $rejected[] = $rsiCond.' (failed)';
+        }
+
+        $adxCond = sprintf('Non-trending ADX %.2f <= %.0f', (float) ($snap['adx'] ?? 0.0), $adxMax);
+        if ($adxOk) {
+            $satisfied[] = $adxCond;
+        } else {
+            $rejected[] = $adxCond.' (failed)';
+        }
+
         if ($close <= ($snap['bb_lower'] * 1.005) && $snap['rsi'] <= $rsiMax && $adxOk) {
             $atr = max($close * 0.008, (float) ($snap['atr_14'] ?? ($close * 0.012)));
             $sl = round(max(0.05, $close - ($atr * $atrMult)), 2);
@@ -399,33 +454,34 @@ class StrategySignalEvaluator
                 'stop_loss_price' => $sl,
                 'target_price' => $target,
                 'confidence' => 0.70,
-                'reasons' => [
-                    sprintf('Close %.2f near/below BB(%d,%.1f) Lower %.2f', $close, $bbPeriod, $bbStd, $snap['bb_lower']),
-                    sprintf('Oversold RSI(%d) %.2f <= %.0f', $rsiPeriod, $snap['rsi'], $rsiMax),
-                ],
+                'reasons' => $satisfied,
+                'conditions_satisfied' => $satisfied,
+                'conditions_rejected' => $rejected,
                 'indicators' => $snap,
                 'candle_time' => $candleTime,
             ];
         }
 
         if ($close >= $snap['bb_middle'] || $snap['rsi'] >= 65.0) {
+            $sellReason = $close >= $snap['bb_middle']
+                ? sprintf('Mean reversion target reached (Close %.2f >= BB Mid %.2f)', $close, $snap['bb_middle'])
+                : sprintf('RSI(%d) recovered to %.2f (>= 65)', $rsiPeriod, $snap['rsi']);
+
             return [
                 'action' => 'SELL',
                 'entry_price' => $close,
                 'stop_loss_price' => null,
                 'target_price' => null,
                 'confidence' => 0.65,
-                'reasons' => [
-                    $close >= $snap['bb_middle']
-                        ? sprintf('Mean reversion target reached (Close %.2f >= BB Mid %.2f)', $close, $snap['bb_middle'])
-                        : sprintf('RSI(%d) recovered to %.2f (>= 65)', $rsiPeriod, $snap['rsi']),
-                ],
+                'reasons' => [$sellReason],
+                'conditions_satisfied' => [$sellReason],
+                'conditions_rejected' => $rejected,
                 'indicators' => $snap,
                 'candle_time' => $candleTime,
             ];
         }
 
-        return $this->hold($close, $candleTime, $snap, ['Waiting for oversold Bollinger setup.']);
+        return $this->hold($close, $candleTime, $snap, ['Waiting for oversold Bollinger setup.'], $satisfied, $rejected);
     }
 
     /**
@@ -451,6 +507,30 @@ class StrategySignalEvaluator
         $atrMult = (float) $params['atr_sl_multiplier'];
         $rewardRatio = (float) $params['reward_ratio'];
 
+        $satisfied = [];
+        $rejected = [];
+
+        $smaCond = sprintf('Close %.2f > SMA(%d) %.2f', $close, $smaPeriod, $snap['sma']);
+        if ($close > $snap['sma']) {
+            $satisfied[] = $smaCond;
+        } else {
+            $rejected[] = $smaCond.' (failed)';
+        }
+
+        $adxCond = sprintf('ADX(%d) %.2f >= %.0f with +DI > -DI', $adxPeriod, $snap['adx'], $adxMin);
+        if ($snap['adx'] >= $adxMin && $snap['plus_di'] > $snap['minus_di']) {
+            $satisfied[] = $adxCond;
+        } else {
+            $rejected[] = $adxCond.' (failed)';
+        }
+
+        $rvolCond = sprintf('Relative Volume %.2fx >= %.2fx', $snap['rvol_20'], $rvolMin);
+        if ($snap['rvol_20'] >= $rvolMin) {
+            $satisfied[] = $rvolCond;
+        } else {
+            $rejected[] = $rvolCond.' (failed)';
+        }
+
         if ($close > $snap['sma'] && $snap['adx'] >= $adxMin && $snap['plus_di'] > $snap['minus_di'] && $snap['rvol_20'] >= $rvolMin) {
             $atr = max($close * 0.008, (float) ($snap['atr_14'] ?? ($close * 0.015)));
             $risk = round($atr * $atrMult, 2);
@@ -463,35 +543,39 @@ class StrategySignalEvaluator
                 'stop_loss_price' => $sl,
                 'target_price' => $target,
                 'confidence' => 0.74,
-                'reasons' => [
-                    sprintf('Close %.2f > SMA(%d) %.2f', $close, $smaPeriod, $snap['sma']),
-                    sprintf('ADX(%d) %.2f >= %.0f with +DI > -DI', $adxPeriod, $snap['adx'], $adxMin),
-                    sprintf('Relative Volume %.2fx >= %.2fx', $snap['rvol_20'], $rvolMin),
-                ],
+                'reasons' => $satisfied,
+                'conditions_satisfied' => $satisfied,
+                'conditions_rejected' => $rejected,
                 'indicators' => $snap,
                 'candle_time' => $candleTime,
             ];
         }
 
         if ($close < $snap['sma'] || $snap['minus_di'] > $snap['plus_di']) {
+            $sellReason = sprintf('Trend breakout invalidated (Close < SMA(%d) or -DI > +DI).', $smaPeriod);
+
             return [
                 'action' => 'SELL',
                 'entry_price' => $close,
                 'stop_loss_price' => null,
                 'target_price' => null,
                 'confidence' => 0.66,
-                'reasons' => [sprintf('Trend breakout invalidated (Close < SMA(%d) or -DI > +DI).', $smaPeriod)],
+                'reasons' => [$sellReason],
+                'conditions_satisfied' => [$sellReason],
+                'conditions_rejected' => $rejected,
                 'indicators' => $snap,
                 'candle_time' => $candleTime,
             ];
         }
 
-        return $this->hold($close, $candleTime, $snap, ['No SMA/ADX breakout trigger.']);
+        return $this->hold($close, $candleTime, $snap, ['No SMA/ADX breakout trigger.'], $satisfied, $rejected);
     }
 
     /**
      * @param  array<string, ?float>  $snap
      * @param  array<int, string>  $reasons
+     * @param  array<int, string>  $satisfied
+     * @param  array<int, string>  $rejected
      * @return array{
      *     action: string,
      *     entry_price: float,
@@ -499,12 +583,20 @@ class StrategySignalEvaluator
      *     target_price: ?float,
      *     confidence: float,
      *     reasons: array<int, string>,
+     *     conditions_satisfied: array<int, string>,
+     *     conditions_rejected: array<int, string>,
      *     indicators: array<string, ?float>,
      *     candle_time: ?string
      * }
      */
-    private function hold(float $close, ?string $candleTime, array $snap, array $reasons): array
-    {
+    private function hold(
+        float $close,
+        ?string $candleTime,
+        array $snap,
+        array $reasons,
+        array $satisfied = [],
+        array $rejected = [],
+    ): array {
         return [
             'action' => 'HOLD',
             'entry_price' => $close,
@@ -512,6 +604,8 @@ class StrategySignalEvaluator
             'target_price' => null,
             'confidence' => 0.0,
             'reasons' => $reasons,
+            'conditions_satisfied' => $satisfied,
+            'conditions_rejected' => $rejected,
             'indicators' => $snap,
             'candle_time' => $candleTime,
         ];

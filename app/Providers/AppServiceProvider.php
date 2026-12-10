@@ -99,6 +99,14 @@ class AppServiceProvider extends ServiceProvider
                 ->response(fn () => response('Automation/learning action rate limit exceeded.', 429));
         });
 
+        RateLimiter::for('automation-status', function (Request $request): Limit {
+            $max = (int) config('trading.rate_limits.automation_status_per_minute', 60);
+
+            return Limit::perMinute($max)
+                ->by((string) ($request->user()?->id ?: $request->ip()))
+                ->response(fn () => response()->json(['error' => 'Status polling rate limit exceeded.'], 429));
+        });
+
         RateLimiter::for('webhooks', function (Request $request): Limit {
             return Limit::perMinute(60)->by((string) $request->ip());
         });
