@@ -553,6 +553,7 @@
             <select id="oscillatorSelect" class="form-select form-select-sm" style="width: auto;">
                 <option value="rsi">RSI (14)</option>
                 <option value="macd">MACD (12,26,9)</option>
+                <option value="obv">OBV (On-Balance Volume)</option>
                 <option value="volume">Volume &amp; RVOL</option>
             </select>
             @if (Auth::user()?->isAdmin())
@@ -615,8 +616,12 @@
                             <input class="form-check-input overlay-toggle" type="checkbox" id="toggleBollinger" checked>
                             <label class="form-check-label" for="toggleBollinger">Bollinger (20,2)</label>
                         </div>
+                        <div class="form-check form-check-inline">
+                            <input class="form-check-input overlay-toggle" type="checkbox" id="toggleSupertrend" checked>
+                            <label class="form-check-label" for="toggleSupertrend">Supertrend (10,3)</label>
+                        </div>
                     </div>
-                    <div class="text-muted">Engine: <strong id="chartEngineStatus">TradingView Lightweight Charts™</strong> <span class="text-secondary">(Apache-2.0)</span></div>
+                    <div class="text-muted">Engine: <strong id="chartEngineStatus">TradingView Lightweight Charts™</strong> <span class="text-secondary">(Apache-2.0 — No Paid API, No Broker Execution)</span></div>
                 </div>
                 <div id="tvLightweightContainer" style="height: 360px; width: 100%; position: relative;"></div>
                 <div id="chartJsFallbackWrap" style="height: 340px; position: relative; display: none;">
@@ -640,6 +645,36 @@
             <div class="col-6 col-md-3 col-xl-2">MACD: <strong class="text-dark" id="telMacd">—</strong></div>
             <div class="col-6 col-md-3 col-xl-2">ATR / ADX: <strong class="text-dark" id="telAtrAdx">—</strong></div>
             <div class="col-6 col-md-3 col-xl-2">RVOL / Slope: <strong class="text-dark" id="telRvolSlope">—</strong></div>
+        </div>
+
+        {{-- Phase P3 Quantitative & Market Behaviour Intelligence Strip --}}
+        @php
+            $p3Ok = (bool) ($intelligence['ok'] ?? false);
+            $p3Beh = $intelligence['behaviour'] ?? [];
+            $p3Stats = $intelligence['statistics'] ?? [];
+            $p3Ind = $intelligence['indicators'] ?? [];
+            $p3Breadth = $intelligence['breadth'] ?? [];
+            $p3Perf = $intelligence['portfolio_performance'] ?? [];
+            $p3Meta = $intelligence['meta'] ?? [];
+        @endphp
+        <div class="mt-3 p-3 rounded-3 bg-light border small" id="p3IntelligencePanel">
+            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                <div class="fw-bold text-dark">
+                    P3 Quantitative &amp; Market Behaviour Proxies
+                    <span class="badge bg-secondary-subtle text-dark border ms-1" id="p3RegimeBadge">{{ $p3Ok ? ($p3Beh['regime'] ?? '—') : 'INSUFFICIENT_DATA' }}</span>
+                </div>
+                <div class="text-muted mono" id="p3NoticeText">
+                    {{ $p3Meta['p25_notice'] ?? 'P2.5 incomplete until owner adds Upstox Analytics Token; running safely on mock/historical paper data.' }}
+                </div>
+            </div>
+            <div class="row g-2 mono text-muted">
+                <div class="col-6 col-md-3 col-xl-2">Fear/Greed Proxy: <strong class="text-dark" id="p3FearGreed">{{ $p3Ok ? number_format((float) ($p3Beh['fear_greed_score'] ?? $p3Beh['fear_greed_index'] ?? 50), 1).' ('.($p3Beh['fear_greed_label'] ?? 'NEUTRAL').')' : '—' }}</strong></div>
+                <div class="col-6 col-md-3 col-xl-2">Supertrend (10,3): <strong class="text-dark" id="p3Supertrend">{{ $p3Ok ? ($p3Ind['supertrend_label'] ?? '—') : '—' }}</strong></div>
+                <div class="col-6 col-md-3 col-xl-2">Z-Score / Median: <strong class="text-dark" id="p3ZMedian">{{ $p3Ok ? number_format((float) ($p3Stats['z_score_close_20'] ?? 0), 2).' / ₹'.number_format((float) ($p3Stats['median_20'] ?? 0), 2) : '—' }}</strong></div>
+                <div class="col-6 col-md-3 col-xl-2">Watchlist Breadth: <strong class="text-dark" id="p3Breadth">{{ ($p3Breadth['advancing'] ?? 0).'/'.($p3Breadth['watchlist_evaluated'] ?? 0).' Adv' }}</strong></div>
+                <div class="col-6 col-md-3 col-xl-2">Panic / FOMO Flags: <strong class="text-dark" id="p3Flags">{{ $p3Ok ? ((($p3Beh['panic_selling_detected'] ?? false) ? 'PANIC ' : '').(($p3Beh['fomo_buying_detected'] ?? false) ? 'FOMO' : ((! ($p3Beh['panic_selling_detected'] ?? false)) ? 'None' : ''))) : '—' }}</strong></div>
+                <div class="col-6 col-md-3 col-xl-2">Sortino (Portfolio): <strong class="text-dark" id="p3Sortino">{{ isset($p3Perf['period_sortino']) && $p3Perf['period_sortino'] !== null ? number_format((float) $p3Perf['period_sortino'], 2) : 'N/A (<2 trades)' }}</strong></div>
+            </div>
         </div>
     </div>
 </div>
@@ -1116,6 +1151,10 @@
                     const bl = lwcChart.addLineSeries({ color: 'rgba(13, 202, 240, 0.8)', lineWidth: 1, title: 'BB Lower' });
                     bl.setData(mapLwcSeries(candles, ind.bollinger.lower));
                 }
+                if (document.getElementById('toggleSupertrend')?.checked && ind.supertrend && ind.supertrend.line) {
+                    const st = lwcChart.addLineSeries({ color: '#198754', lineWidth: 2, lineStyle: 0, title: 'Supertrend (10,3)' });
+                    st.setData(mapLwcSeries(candles, ind.supertrend.line));
+                }
 
                 // Overlay open position Entry / Stop-Loss / Target horizontal levels
                 const pos = openPositionsData.find(p => Number(p.instrument_id) === Number(payload.instrument.id));
@@ -1257,6 +1296,15 @@
                         backgroundColor: candles.map((_, i) => (ind.macd.histogram[i] || 0) >= 0 ? 'rgba(25,135,84,0.5)' : 'rgba(220,53,69,0.5)')
                     }
                 ];
+            } else if (mode === 'obv' && ind.obv) {
+                oscDatasets = [{
+                    label: 'On-Balance Volume (OBV)',
+                    type: 'line',
+                    data: mapSeries(candles, ind.obv),
+                    borderColor: '#0dcaf0',
+                    borderWidth: 1.6,
+                    pointRadius: 0
+                }];
             } else {
                 oscDatasets = [{
                     label: 'Volume',
@@ -1288,6 +1336,37 @@
             if (resp.ok) {
                 const payload = await resp.json();
                 renderCharts(payload);
+            }
+
+            try {
+                const intelUrl = `{{ route('intelligence.snapshot') }}?instrument_id=${chartInstEl.value}&timeframe=${chartTfEl.value}`;
+                const iResp = await fetch(intelUrl, { headers: { 'Accept': 'application/json' } });
+                if (iResp.ok) {
+                    const intel = await iResp.json();
+                    const reg = document.getElementById('p3RegimeBadge');
+                    const fg = document.getElementById('p3FearGreed');
+                    const st = document.getElementById('p3Supertrend');
+                    const zm = document.getElementById('p3ZMedian');
+                    const br = document.getElementById('p3Breadth');
+                    const fl = document.getElementById('p3Flags');
+                    const sr = document.getElementById('p3Sortino');
+                    if (intel.ok) {
+                        if (reg) reg.textContent = intel.behaviour.regime;
+                        if (fg) fg.textContent = `${Number(intel.behaviour.fear_greed_index).toFixed(1)} (${intel.behaviour.fear_greed_label})`;
+                        if (st) st.textContent = intel.indicators.supertrend_label;
+                        if (zm) zm.textContent = `${Number(intel.statistics.z_score_close_20).toFixed(2)} / ₹${Number(intel.statistics.median_20).toFixed(2)}`;
+                        if (br) br.textContent = `${intel.breadth.advancing}/${intel.breadth.watchlist_evaluated} Adv`;
+                        if (fl) {
+                            const list = [];
+                            if (intel.behaviour.panic_selling_detected) list.push('PANIC');
+                            if (intel.behaviour.fomo_buying_detected) list.push('FOMO');
+                            fl.textContent = list.length ? list.join(' + ') : 'None';
+                        }
+                        if (sr) sr.textContent = intel.portfolio_performance.period_sortino !== null ? Number(intel.portfolio_performance.period_sortino).toFixed(2) : 'N/A (<2 trades)';
+                    }
+                }
+            } catch (_) {
+                // Keep intelligence strip quiet on transient errors.
             }
         }
 

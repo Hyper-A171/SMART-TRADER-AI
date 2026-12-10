@@ -174,3 +174,14 @@ Once all 10 prerequisite readiness gates on `/settings/integrations` show `PASS`
 - **`DATA_ENTITLEMENT_REQUIRED` on Non-Owner Account:** Expected under `MARKET_DATA_ACCESS_MODE=OWNER_ONLY`. Other users should use `DEMO` or `HISTORICAL_REPLAY` portfolios rather than sharing one personal Upstox token.
 - **`STALE_MARKET_DATA`:** Market is closed (`09:15–15:30 IST` Mon–Fri excluding NSE holidays) or `MARKET_DATA_AUTO_SYNC_ENABLED=false`. Click **Refresh Quotes** during open hours or check Hostinger cron heartbeats.
 - **External TradingView Tab Shows Blank / Error:** External TradingView widgets are browser-embedded (`s3.tradingview.com`) and optional; your main **TradingView Lightweight Charts™** tab runs solely on backend candles and continues working normally.
+
+---
+
+## 8. Phase P3 Quantitative Intelligence & Mock/Historical Paper Trading (Works Before Upstox Token)
+
+> **IMPORTANT STATUS NOTICE:** Phase **P2.5 is incomplete** until you add your Upstox Analytics Token in `/settings/integrations`, verify live NSE connectivity, and complete host MySQL/Pint/cron checks. **No production change may go live until then** (`TRADING_AUTOMATION_RUNNER_ENABLED=false`, `TRADING_PAPER_ONLY=true`, `TRADING_REAL_ENABLED=false`).
+
+Even without a live Upstox token, **Phase P3 Quantitative & Market Behaviour Intelligence** and **TradingView Lightweight Charts™ (Open-Source Apache-2.0, zero paid API, zero broker integration)** operate cleanly on isolated `DEMO` and `HISTORICAL_REPLAY` candles:
+- **Chart Overlays & Oscillators (`/dashboard`):** Toggle `SMA (20)`, `EMA (9)`, `VWAP`, `Bollinger (20,2)`, and `Supertrend (10,3)` directly on Lightweight Charts, or inspect `RSI (14)`, `MACD`, `OBV (On-Balance Volume)`, and `Volume & RVOL`.
+- **P3 Market Intelligence & Behaviour Telemetry Panel:** Displays `Market Regime`, `Fear/Greed Proxy (0–100)`, `Z-Score / Median`, `Watchlist Breadth`, `Panic Selling / FOMO Buying` volume-price proxies, and portfolio `Sortino Ratio` via `GET /intelligence/snapshot` and `POST /intelligence/compute`.
+- **Rolling Walk-Forward Validation:** `ExperimentValidationService::validateWalkForward()` evaluates candidate rules across chronological out-of-sample windows (`learning_experiments.walk_forward_json`) without auto-promoting unapproved rules.

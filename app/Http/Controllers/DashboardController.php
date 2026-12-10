@@ -6,6 +6,7 @@ use App\Enums\PositionStatus;
 use App\Models\AutomationLog;
 use App\Models\Instrument;
 use App\Models\MarketQuote;
+use App\Services\Intelligence\MarketIntelligenceService;
 use App\Services\MarketData\MarketDataAccessService;
 use App\Services\MarketData\MarketDataHealthService;
 use App\Services\MarketData\MarketDataService;
@@ -24,6 +25,7 @@ class DashboardController extends Controller
         AutomationControlService $controlService,
         MarketDataHealthService $healthService,
         MarketDataAccessService $accessService,
+        MarketIntelligenceService $intelligenceService,
     ): View {
         $user = Auth::user();
         $isAuthorizedOwner = $accessService->isAuthorizedOwner($user);
@@ -92,6 +94,10 @@ class DashboardController extends Controller
             ? MarketQuote::query()->where('instrument_id', $chartInstrument->id)->where('is_demo', false)->latest('received_at')->first()
             : null;
 
+        $intelligence = $chartInstrument !== null
+            ? $intelligenceService->analyzeInstrument($chartInstrument, $chartTimeframe, $user, $portfolio, 90)
+            : null;
+
         return view('dashboard', [
             'portfolio' => $portfolio,
             'summary' => $summary,
@@ -99,6 +105,7 @@ class DashboardController extends Controller
             'marketDataHealth' => $marketDataHealth,
             'isAuthorizedOwner' => $isAuthorizedOwner,
             'latestChartQuote' => $latestChartQuote,
+            'intelligence' => $intelligence,
             'recentAutomationLogs' => $recentAutomationLogs,
             'instruments' => $instruments,
             'openPositions' => $openPositions,

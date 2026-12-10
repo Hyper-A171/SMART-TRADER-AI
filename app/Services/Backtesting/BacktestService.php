@@ -37,6 +37,8 @@ class BacktestService
         bool $outOfSampleOnly = false,
         float $outOfSampleFraction = 0.30,
         ?int $userId = null,
+        ?int $evalStartOverride = null,
+        ?int $evalEndOverride = null,
     ): BacktestResult {
         $capitalStart = $initialCapital ?? (float) config('trading.initial_capital', 1000.00);
         if ($capitalStart <= 0.0) {
@@ -138,6 +140,12 @@ class BacktestService
             $splitIdx = (int) floor($totalBars * (1.0 - $outOfSampleFraction));
             $evalStartIdx = max($warmupBars, 28, min($totalBars - 5, $splitIdx));
         }
+        if ($evalStartOverride !== null) {
+            $evalStartIdx = max($warmupBars, min($totalBars - 2, $evalStartOverride));
+        }
+        $loopEnd = $evalEndOverride !== null
+            ? max($evalStartIdx + 1, min($totalBars, $evalEndOverride))
+            : $totalBars;
 
         $style = $strategy->trading_style ?? TradingStyle::Intraday;
         $riskPct = (float) ($strategy->risk_rules['risk_per_trade_pct'] ?? config('trading.risk_per_trade_pct', 1.0));
@@ -170,11 +178,11 @@ class BacktestService
             'data_source' => $dataSource,
             'timeframe' => $timeframe,
             'period_start' => $candles[$evalStartIdx]['candle_time'],
-            'period_end' => $candles[$totalBars - 1]['candle_time'],
+            'period_end' => $candles[$loopEnd - 1]['candle_time'],
             'is_out_of_sample' => $outOfSampleOnly,
         ];
 
-        for ($i = $evalStartIdx; $i < $totalBars; $i++) {
+        for ($i = $evalStartIdx; $i < $loopEnd; $i++) {
             $bar = $candles[$i];
             $barDay = substr($bar['candle_time'], 0, 10);
             $diagnostics['candles_evaluated']++;
@@ -205,14 +213,14 @@ class BacktestService
                     if ($signal['action'] === 'SELL') {
                         $diagnostics['sell_signals']++;
                     }
-                    if ($signal['action'] === 'SELL' || $i === $totalBars - 1) {
+                    if ($signal['action'] === 'SELL' || $i === $loopEnd - 1) {
                         $exitPrice = $this->chargesService->simulateExecutionPrice(
                             OrderSide::Sell,
                             OrderType::Market,
                             $bar['close'],
                             $openPos['qty']
                         )['executed_price'];
-                        $exitReason = $i === $totalBars - 1 ? 'END_OF_BACKTEST' : 'STRATEGY_SELL';
+                        $exitReason = $i === $loopEnd - 1 ? 'END_OF_BACKTEST' : 'STRATEGY_SELL';
                     }
                 }
 
@@ -245,7 +253,7 @@ class BacktestService
 
                     $openPos = null;
                 }
-            } elseif ($i < $totalBars - 1) {
+            } elseif ($i < $loopEnd - 1) {
                 $signal = $this->signalEvaluator->evaluateAtIndex($strategy, $candles, $indicators, $i);
 
                 if ($signal['action'] === 'BUY') {
@@ -332,11 +340,17 @@ class BacktestService
             : ['expectancy_amount' => 0.0];
 
         $sharpeValue = 0.0;
+        $sortinoValue = 0.0;
         if (count($periodReturns) >= 2) {
             try {
                 $sharpeValue = $this->performanceMath->sharpeRatio($periodReturns)['annualized_sharpe'];
             } catch (InvalidArgumentException) {
                 $sharpeValue = 0.0;
+            }
+            try {
+                $sortinoValue = $this->performanceMath->sortinoRatio($periodReturns)['annualized_sortino'];
+            } catch (InvalidArgumentException) {
+                $sortinoValue = 0.0;
             }
         }
 
@@ -348,7 +362,7 @@ class BacktestService
             'instrument_id' => $instrument->id,
             'timeframe' => $timeframe,
             'period_start' => $candles[$evalStartIdx]['candle_time'],
-            'period_end' => $candles[$totalBars - 1]['candle_time'],
+            'period_end' => $candles[$loopEnd - 1]['candle_time'],
             'initial_capital' => $capitalStart,
             'final_capital' => $finalCapital,
             'total_trades' => count($trades),
@@ -362,6 +376,7 @@ class BacktestService
                 'gross_profit' => $pfData['gross_profit'],
                 'gross_loss' => $pfData['gross_loss'],
                 'max_drawdown_amount' => $mddData['max_drawdown_amount'],
+                'annualized_sortino' => $sortinoValue,
                 'is_demo_candles' => $isDemoCandles,
                 'trades_sample' => array_slice($trades, -20),
                 'resolved_parameters' => $resolvedParams,

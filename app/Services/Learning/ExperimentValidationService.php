@@ -455,6 +455,108 @@ class ExperimentValidationService
     }
 
     /**
+     * Chronological rolling Walk-Forward validation across multiple unseen time folds & NSE instruments
+     * without look-ahead leakage and without auto-promoting unapproved rules.
+     *
+     * @param  array<int, Instrument>  $instruments
+     * @return array{folds_evaluated: int, passing_folds: int, total_candidate_trades: int, net_pnl_delta: float, passed_walk_forward: bool, folds: array<int, array<string, mixed>>}
+     */
+    public function validateWalkForward(
+        LearningExperiment $experiment,
+        array $instruments,
+        string $timeframe = '1d',
+        int $windows = 3,
+    ): array {
+        $strategy = $experiment->strategy()->firstOrFail();
+        $changes = $experiment->proposed_changes_json ?? [];
+        $rawCandidateParams = $changes['candidate_parameters'] ?? null;
+
+        if (! is_array($rawCandidateParams)) {
+            throw new InvalidArgumentException('Experiment lacks candidate_parameters for walk-forward validation.');
+        }
+
+        $baselineParams = $this->signalEvaluator->validateParametersForCode((string) $strategy->code, $strategy->parameters ?? []);
+        $candidateParams = $this->signalEvaluator->validateParametersForCode((string) $strategy->code, $rawCandidateParams);
+
+        $candidateStrategy = $strategy->replicate();
+        $candidateStrategy->id = $strategy->id;
+        $candidateStrategy->parameters = $candidateParams;
+
+        $baselineStrategy = $strategy->replicate();
+        $baselineStrategy->id = $strategy->id;
+        $baselineStrategy->parameters = $baselineParams;
+
+        $warmup = max(28, $this->signalEvaluator->warmupBarsRequired($candidateStrategy));
+        $folds = [];
+        $passingFolds = 0;
+        $totalCandTrades = 0;
+        $netPnlDelta = 0.0;
+
+        foreach ($instruments as $inst) {
+            $totalBars = \App\Models\MarketCandle::query()
+                ->where('instrument_id', $inst->id)
+                ->where('timeframe', $timeframe)
+                ->count();
+
+            $usableBars = $totalBars - $warmup;
+            if ($usableBars < ($windows * 10)) {
+                continue;
+            }
+
+            $foldLen = intdiv($usableBars, $windows);
+            for ($w = 0; $w < $windows; $w++) {
+                $startIdx = $warmup + ($w * $foldLen);
+                $endIdx = ($w === $windows - 1) ? $totalBars : ($startIdx + $foldLen);
+
+                $baseRes = $this->backtestService->run($baselineStrategy, $inst, $timeframe, null, false, 0.30, $experiment->user_id, $startIdx, $endIdx);
+                $candRes = $this->backtestService->run($candidateStrategy, $inst, $timeframe, null, false, 0.30, $experiment->user_id, $startIdx, $endIdx);
+
+                $basePnl = (float) $baseRes->final_capital - (float) $baseRes->initial_capital;
+                $candPnl = (float) $candRes->final_capital - (float) $candRes->initial_capital;
+                $delta = round($candPnl - $basePnl, 4);
+                $foldPassed = ((int) $candRes->total_trades >= 1) && ($candPnl >= $basePnl) && ((float) $candRes->max_drawdown_pct <= (float) $baseRes->max_drawdown_pct + 0.50);
+
+                if ($foldPassed) {
+                    $passingFolds++;
+                }
+                $totalCandTrades += (int) $candRes->total_trades;
+                $netPnlDelta += $delta;
+
+                $folds[] = [
+                    'symbol' => $inst->symbol,
+                    'fold' => $w + 1,
+                    'period_start' => $candRes->period_start?->format('Y-m-d H:i:s'),
+                    'period_end' => $candRes->period_end?->format('Y-m-d H:i:s'),
+                    'baseline_trades' => (int) $baseRes->total_trades,
+                    'candidate_trades' => (int) $candRes->total_trades,
+                    'baseline_net_pnl' => round($basePnl, 4),
+                    'candidate_net_pnl' => round($candPnl, 4),
+                    'delta_pnl' => $delta,
+                    'candidate_sortino' => (float) ($candRes->metrics_json['annualized_sortino'] ?? 0.0),
+                    'passed' => $foldPassed,
+                ];
+            }
+        }
+
+        $foldsCount = count($folds);
+        $minTrades = max(1, (int) config('trading.learning.min_validation_trades', 5));
+        $passedWf = $foldsCount >= 2 && $totalCandTrades >= $minTrades && $netPnlDelta > 0.0 && $passingFolds >= (int) ceil($foldsCount / 2);
+
+        $wfSummary = [
+            'folds_evaluated' => $foldsCount,
+            'passing_folds' => $passingFolds,
+            'total_candidate_trades' => $totalCandTrades,
+            'net_pnl_delta' => round($netPnlDelta, 4),
+            'passed_walk_forward' => $passedWf,
+            'folds' => $folds,
+        ];
+
+        $experiment->update(['walk_forward_json' => $wfSummary]);
+
+        return $wfSummary;
+    }
+
+    /**
      * @param  array<string, int|float>  $params
      */
     private function hashParameters(array $params): string

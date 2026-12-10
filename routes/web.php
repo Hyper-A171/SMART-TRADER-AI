@@ -6,6 +6,7 @@ use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\LearningController;
 use App\Http\Controllers\MarketDataConnectionController;
 use App\Http\Controllers\MarketDataController;
+use App\Http\Controllers\MarketIntelligenceController;
 use App\Http\Controllers\PaperOrderController;
 use App\Http\Controllers\StrategyBacktestController;
 use App\Http\Controllers\TradingViewIntegrationController;
@@ -50,6 +51,10 @@ Route::middleware('auth')->group(function (): void {
         ->name('portfolio.reset-demo');
 
     Route::get('/market-data/candles', [MarketDataController::class, 'candles'])->name('market-data.candles');
+    Route::get('/intelligence/snapshot', [MarketIntelligenceController::class, 'snapshot'])->name('intelligence.snapshot');
+    Route::post('/intelligence/compute', [MarketIntelligenceController::class, 'compute'])
+        ->middleware('throttle:automation')
+        ->name('intelligence.compute');
     Route::post('/market-data/import-csv', [MarketDataController::class, 'importCsv'])
         ->middleware('throttle:csv-import')
         ->name('market-data.import-csv');

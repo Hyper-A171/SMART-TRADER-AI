@@ -177,6 +177,121 @@ class StatisticsMathService
     }
 
     /**
+     * Statistical median (50th percentile).
+     *
+     * @param  array<int, float|int>  $values
+     */
+    public function median(array $values): float
+    {
+        $series = $this->normalizeNumericSeries($values, 1, 'median');
+        sort($series, SORT_NUMERIC);
+        $count = count($series);
+        $mid = intdiv($count, 2);
+
+        if ($count % 2 === 1) {
+            return round($series[$mid], 8);
+        }
+
+        return round(($series[$mid - 1] + $series[$mid]) / 2.0, 8);
+    }
+
+    /**
+     * Population or sample covariance between two series.
+     *
+     * Formula: cov(X, Y) = sum((x_i - mean_x) * (y_i - mean_y)) / divisor
+     *
+     * @param  array<int, float|int>  $seriesX
+     * @param  array<int, float|int>  $seriesY
+     */
+    public function covariance(array $seriesX, array $seriesY, bool $sample = false): float
+    {
+        $minCount = $sample ? 2 : 1;
+        $x = $this->normalizeNumericSeries($seriesX, $minCount, 'covariance X');
+        $y = $this->normalizeNumericSeries($seriesY, $minCount, 'covariance Y');
+
+        $count = count($x);
+        if ($count !== count($y)) {
+            throw new InvalidArgumentException('Covariance requires both series to have identical lengths.');
+        }
+
+        $meanX = array_sum($x) / $count;
+        $meanY = array_sum($y) / $count;
+        $sumProduct = 0.0;
+
+        for ($i = 0; $i < $count; $i++) {
+            $sumProduct += ($x[$i] - $meanX) * ($y[$i] - $meanY);
+        }
+
+        $divisor = $sample ? ($count - 1) : $count;
+
+        return round($sumProduct / $divisor, 8);
+    }
+
+    /**
+     * Standard Z-score: z = (target - mean) / stdDev.
+     * Defaults target to the final observation when omitted.
+     *
+     * @param  array<int, float|int>  $values
+     */
+    public function zScore(array $values, ?float $target = null, bool $sample = false): float
+    {
+        $minCount = $sample ? 2 : 2;
+        $series = $this->normalizeNumericSeries($values, $minCount, 'Z-score');
+        $mean = array_sum($series) / count($series);
+        $stdDev = $this->standardDeviation($series, $sample);
+
+        if ($stdDev <= 0.0) {
+            throw new InvalidArgumentException('Z-score is undefined when series standard deviation is zero.');
+        }
+
+        $value = $target ?? $series[count($series) - 1];
+
+        return round(($value - $mean) / $stdDev, 8);
+    }
+
+    /**
+     * Simple percentage returns: r_t = ((close_t - close_{t-1}) / close_{t-1}) * 100.
+     *
+     * @param  array<int, float|int>  $closes
+     * @return array<int, float>
+     */
+    public function percentageReturns(array $closes): array
+    {
+        $series = $this->normalizeNumericSeries($closes, 2, 'percentage returns');
+        $returns = [];
+
+        for ($i = 1, $count = count($series); $i < $count; $i++) {
+            if ($series[$i - 1] <= 0.0) {
+                throw new InvalidArgumentException('Prices must be strictly positive for percentage returns.');
+            }
+            $returns[] = round((($series[$i] - $series[$i - 1]) / $series[$i - 1]) * 100.0, 8);
+        }
+
+        return $returns;
+    }
+
+    /**
+     * Logarithmic returns: r_t = ln(close_t / close_{t-1}).
+     *
+     * @param  array<int, float|int>  $closes
+     * @return array<int, float>
+     */
+    public function logReturns(array $closes): array
+    {
+        $series = $this->normalizeNumericSeries($closes, 2, 'log returns');
+        $returns = [];
+
+        for ($i = 1, $count = count($series); $i < $count; $i++) {
+            if ($series[$i - 1] <= 0.0 || $series[$i] <= 0.0) {
+                throw new InvalidArgumentException('Prices must be strictly positive for log returns.');
+            }
+            $returns[] = round(log($series[$i] / $series[$i - 1]), 8);
+        }
+
+        return $returns;
+    }
+
+    /**
      * Validate and re-index a numeric input array.
      *
      * @param  array<int|string, mixed>  $values

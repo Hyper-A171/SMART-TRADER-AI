@@ -555,6 +555,10 @@ class MarketDataService
             ? $this->indicatorService->bollingerBands($closes, 20, 2.0)
             : ['upper' => array_fill(0, $count, null), 'middle' => array_fill(0, $count, null), 'lower' => array_fill(0, $count, null), 'bandwidth' => array_fill(0, $count, null)];
         $rvol20 = $count >= 21 ? $this->indicatorService->relativeVolume($volumes, 20) : array_fill(0, $count, null);
+        $supertrend = $count >= 10
+            ? $this->indicatorService->supertrend($candleList, 10, 3.0)
+            : ['trend' => array_fill(0, $count, null), 'line' => array_fill(0, $count, null), 'upper_band' => array_fill(0, $count, null), 'lower_band' => array_fill(0, $count, null)];
+        $obv = $count >= 1 ? $this->indicatorService->obv($candleList) : [];
 
         $regression = $count >= 10
             ? $this->statsService->linearRegressionTrend(array_slice($closes, -20))
@@ -587,6 +591,9 @@ class MarketDataService
             'bb_middle' => $bollinger['middle'][$lastIdx] ?? null,
             'bb_lower' => $bollinger['lower'][$lastIdx] ?? null,
             'rvol_20' => $rvol20[$lastIdx] ?? null,
+            'supertrend_direction' => $supertrend['trend'][$lastIdx] ?? null,
+            'supertrend_line' => $supertrend['line'][$lastIdx] ?? null,
+            'obv' => $obv[$lastIdx] ?? null,
             'std_dev_20' => $stdDev20,
             'variance_20' => $variance20,
             'regression_slope' => $regression['slope'] ?? null,
@@ -644,6 +651,8 @@ class MarketDataService
                 'adx_14' => $adx14,
                 'bollinger' => $bollinger,
                 'rvol_20' => $rvol20,
+                'supertrend' => $supertrend,
+                'obv' => $obv,
             ],
             'latest' => $latest,
             'trade_markers' => $tradeMarkers,

@@ -493,6 +493,115 @@ class TechnicalIndicatorService
         return $result;
     }
 
+    /**
+     * On-Balance Volume (OBV).
+     *
+     * Formula:
+     * - OBV_0 = Volume_0
+     * - If Close_t > Close_{t-1}: OBV_t = OBV_{t-1} + Volume_t
+     * - If Close_t < Close_{t-1}: OBV_t = OBV_{t-1} - Volume_t
+     * - Else: OBV_t = OBV_{t-1}
+     *
+     * @param  array<int, array<string, mixed>>  $candles
+     * @return array<int, float>
+     */
+    public function obv(array $candles): array
+    {
+        $bars = $this->normalizeOhlcvCandles($candles, 1, 'OBV', requireVolume: true);
+        $count = count($bars);
+        $obv = [$bars[0]['volume']];
+
+        for ($i = 1; $i < $count; $i++) {
+            $prevObv = $obv[$i - 1];
+            if ($bars[$i]['close'] > $bars[$i - 1]['close']) {
+                $obv[] = round($prevObv + $bars[$i]['volume'], 4);
+            } elseif ($bars[$i]['close'] < $bars[$i - 1]['close']) {
+                $obv[] = round($prevObv - $bars[$i]['volume'], 4);
+            } else {
+                $obv[] = round($prevObv, 4);
+            }
+        }
+
+        return $obv;
+    }
+
+    /**
+     * Supertrend indicator using ATR.
+     *
+     * Formula:
+     * - BasicUpper = (High + Low)/2 + multiplier * ATR
+     * - BasicLower = (High + Low)/2 - multiplier * ATR
+     * - Trend flips bullish (+1) when Close > prev FinalUpper; bearish (-1) when Close < prev FinalLower.
+     *
+     * @param  array<int, array<string, mixed>>  $candles
+     * @return array{trend: array<int, ?int>, line: array<int, ?float>, upper_band: array<int, ?float>, lower_band: array<int, ?float>}
+     */
+    public function supertrend(array $candles, int $period = 10, float $multiplier = 3.0): array
+    {
+        if ($period < 2 || $multiplier <= 0.0) {
+            throw new InvalidArgumentException('Supertrend requires period >= 2 and multiplier > 0.');
+        }
+
+        $bars = $this->normalizeOhlcvCandles($candles, $period, "Supertrend({$period},{$multiplier})", requireVolume: false);
+        $atr = $this->atr($candles, $period);
+        $count = count($bars);
+
+        $trend = array_fill(0, $count, null);
+        $line = array_fill(0, $count, null);
+        $finalUpper = array_fill(0, $count, null);
+        $finalLower = array_fill(0, $count, null);
+
+        for ($i = $period - 1; $i < $count; $i++) {
+            $atrVal = $atr[$i];
+            if ($atrVal === null) {
+                continue;
+            }
+
+            $hl2 = ($bars[$i]['high'] + $bars[$i]['low']) / 2.0;
+            $basicUpper = $hl2 + ($multiplier * $atrVal);
+            $basicLower = $hl2 - ($multiplier * $atrVal);
+
+            if ($i === $period - 1 || $finalUpper[$i - 1] === null || $finalLower[$i - 1] === null) {
+                $finalUpper[$i] = round($basicUpper, 6);
+                $finalLower[$i] = round($basicLower, 6);
+                $dir = $bars[$i]['close'] >= $hl2 ? 1 : -1;
+                $trend[$i] = $dir;
+                $line[$i] = $dir === 1 ? $finalLower[$i] : $finalUpper[$i];
+
+                continue;
+            }
+
+            $prevUpper = $finalUpper[$i - 1];
+            $prevLower = $finalLower[$i - 1];
+            $prevClose = $bars[$i - 1]['close'];
+            $prevTrend = $trend[$i - 1] ?? 1;
+
+            $currUpper = ($basicUpper < $prevUpper || $prevClose > $prevUpper) ? $basicUpper : $prevUpper;
+            $currLower = ($basicLower > $prevLower || $prevClose < $prevLower) ? $basicLower : $prevLower;
+
+            $finalUpper[$i] = round($currUpper, 6);
+            $finalLower[$i] = round($currLower, 6);
+
+            if ($prevTrend === -1 && $bars[$i]['close'] > $currUpper) {
+                $dir = 1;
+            } elseif ($prevTrend === 1 && $bars[$i]['close'] < $currLower) {
+                $dir = -1;
+            } else {
+                $dir = $prevTrend;
+            }
+
+            $trend[$i] = $dir;
+            $line[$i] = $dir === 1 ? $finalLower[$i] : $finalUpper[$i];
+        }
+
+        return [
+            'trend' => $trend,
+            'line' => $line,
+            'upper_band' => $finalUpper,
+            'lower_band' => $finalLower,
+        ];
+    }
+
     private function computeRsiFromAverages(float $avgGain, float $avgLoss): float
     {
         if ($avgLoss <= 0.0) {

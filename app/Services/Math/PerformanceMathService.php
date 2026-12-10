@@ -370,4 +370,63 @@ class PerformanceMathService
             'annualized_sharpe' => round($annualizedSharpe, 4),
         ];
     }
+
+    /**
+     * Sortino Ratio (downside-deviation risk-adjusted return).
+     *
+     * Formula:
+     * - Downside deviation: sqrt(mean(min(0, r_i - target)^2))
+     * - Sortino = (mean_return - target) / downside_deviation
+     *
+     * @param  array<int, float|int>  $periodReturns
+     * @return array{
+     *     mean_return: float,
+     *     target_return: float,
+     *     downside_deviation: float,
+     *     period_sortino: float,
+     *     annualized_sortino: float
+     * }
+     */
+    public function sortinoRatio(
+        array $periodReturns,
+        float $targetReturn = 0.0,
+        int $periodsPerYear = 252,
+    ): array {
+        if ($periodsPerYear < 1) {
+            throw new InvalidArgumentException('Periods per year must be at least 1.');
+        }
+
+        $returns = $this->stats->normalizeNumericSeries($periodReturns, 2, 'Sortino ratio');
+        $count = count($returns);
+        $meanReturn = $this->stats->mean($returns);
+
+        $sumSquaredDownside = 0.0;
+        foreach ($returns as $ret) {
+            $downside = min(0.0, $ret - $targetReturn);
+            $sumSquaredDownside += $downside * $downside;
+        }
+
+        $downsideDeviation = sqrt($sumSquaredDownside / $count);
+        $excess = $meanReturn - $targetReturn;
+
+        if ($downsideDeviation <= 0.0) {
+            return [
+                'mean_return' => round($meanReturn, 8),
+                'target_return' => round($targetReturn, 8),
+                'downside_deviation' => 0.0,
+                'period_sortino' => $excess > 0.0 ? 999.0 : 0.0,
+                'annualized_sortino' => $excess > 0.0 ? 999.0 : 0.0,
+            ];
+        }
+
+        $periodSortino = $excess / $downsideDeviation;
+
+        return [
+            'mean_return' => round($meanReturn, 8),
+            'target_return' => round($targetReturn, 8),
+            'downside_deviation' => round($downsideDeviation, 8),
+            'period_sortino' => round($periodSortino, 4),
+            'annualized_sortino' => round($periodSortino * sqrt($periodsPerYear), 4),
+        ];
+    }
 }

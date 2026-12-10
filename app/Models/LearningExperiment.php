@@ -17,6 +17,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'hypothesis',
     'proposed_changes_json',
     'validation_results_json',
+    'walk_forward_json',
     'passed_unseen_validation',
     'requires_manual_approval',
     'validated_at',
@@ -33,6 +34,7 @@ class LearningExperiment extends Model
         return [
             'proposed_changes_json' => 'array',
             'validation_results_json' => 'array',
+            'walk_forward_json' => 'array',
             'passed_unseen_validation' => 'boolean',
             'requires_manual_approval' => 'boolean',
             'validated_at' => 'datetime',
