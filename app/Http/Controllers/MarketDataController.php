@@ -3,6 +3,8 @@
 namespace App\Http\Controllers;
 
 use App\Models\Instrument;
+use App\Models\MarketCandle;
+use App\Services\MarketData\MarketDataAccessService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Trading\VirtualPortfolioService;
 use Illuminate\Http\JsonResponse;
@@ -19,6 +21,7 @@ class MarketDataController extends Controller
         Request $request,
         MarketDataService $marketDataService,
         VirtualPortfolioService $portfolioService,
+        MarketDataAccessService $accessService,
     ): JsonResponse {
         $validated = $request->validate([
             'instrument_id' => ['required', 'integer', 'exists:instruments,id'],
@@ -30,16 +33,26 @@ class MarketDataController extends Controller
         $timeframe = $validated['timeframe'] ?? '1d';
         $limit = (int) ($validated['limit'] ?? 90);
         $user = Auth::user();
-        $onlyDemo = null;
-        if ($user !== null) {
-            $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
-            if ($portfolio->data_mode === 'LIVE_MARKET_PAPER') {
-                $onlyDemo = false;
+        $isOwner = $accessService->isAuthorizedOwner($user);
+        $portfolio = $user !== null ? $portfolioService->getOrCreateDefaultPortfolio($user) : null;
+
+        if (! $isOwner) {
+            if ($portfolio?->data_mode === 'LIVE_MARKET_PAPER' || $request->boolean('only_live')) {
+                return response()->json(['error' => $accessService->denialReason()], 403);
             }
+
+            if (! $instrument->is_demo_data && MarketCandle::query()->where('instrument_id', $instrument->id)->where('is_demo', false)->exists()) {
+                return response()->json(['error' => $accessService->denialReason()], 403);
+            }
+
+            // Force strict DEMO-only view for non-owner accounts so personal Upstox data never leaks.
+            $onlyDemo = true;
+        } else {
+            $onlyDemo = $portfolio?->data_mode === 'LIVE_MARKET_PAPER' ? false : null;
         }
 
         return response()->json(
-            $marketDataService->buildChartAndIndicatorPayload($instrument, $timeframe, $limit, $onlyDemo)
+            $marketDataService->buildChartAndIndicatorPayload($instrument, $timeframe, $limit, $onlyDemo, $portfolio)
         );
     }
 

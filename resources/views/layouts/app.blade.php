@@ -63,6 +63,8 @@
                 <a class="nav-link {{ request()->routeIs('tradingview.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
                    href="{{ route('tradingview.index') }}">TradingView</a>
                 @if (Auth::user()?->isAdmin())
+                    <a class="nav-link {{ request()->routeIs('settings.integrations*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                       href="{{ route('settings.integrations') }}">Integrations</a>
                     <a class="nav-link {{ request()->routeIs('market-data.connections*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
                        href="{{ route('market-data.connections') }}">Market Data</a>
                 @endif

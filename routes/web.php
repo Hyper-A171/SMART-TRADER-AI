@@ -109,7 +109,10 @@ Route::middleware('auth')->group(function (): void {
         ->middleware('throttle:automation')
         ->name('automation.global-emergency-clear');
 
-    // Market Data Connection Center (Admin-only for provider mutations)
+    // Integration Setup Center & Market Data Connection Center (Admin-only)
+    Route::get('/settings/integrations', [MarketDataConnectionController::class, 'integrations'])->name('settings.integrations');
+    Route::post('/settings/integrations/test-scanner', [MarketDataConnectionController::class, 'testScanner'])->name('settings.integrations.test-scanner');
+    Route::post('/settings/integrations/diagnostics', [MarketDataConnectionController::class, 'runDiagnostics'])->name('settings.integrations.diagnostics');
     Route::get('/market-data/connections', [MarketDataConnectionController::class, 'index'])->name('market-data.connections');
     Route::post('/market-data/connections/save', [MarketDataConnectionController::class, 'saveSettings'])->name('market-data.connections.save');
     Route::get('/market-data/oauth/redirect', [MarketDataConnectionController::class, 'redirectOAuth'])->name('market-data.oauth.redirect');

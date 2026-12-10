@@ -194,10 +194,14 @@
         @if ($agentSnapshot['data_mode'] === 'DEMO')
             <div class="alert alert-warning py-2 small mb-3 d-flex justify-content-between align-items-center flex-wrap gap-2">
                 <span><strong>DEMO DATA ACTIVE:</strong> Synthetic simulation candles/prices are isolated to this DEMO portfolio and do not reflect live NSE quotes.</span>
-                <form method="POST" action="{{ route('automation.live-paper-portfolio') }}" class="m-0">
-                    @csrf
-                    <button type="submit" class="btn btn-sm btn-outline-dark fw-semibold">Open Isolated LIVE_MARKET_PAPER Portfolio</button>
-                </form>
+                @if ($isAuthorizedOwner ?? true)
+                    <form method="POST" action="{{ route('automation.live-paper-portfolio') }}" class="m-0">
+                        @csrf
+                        <button type="submit" class="btn btn-sm btn-outline-dark fw-semibold">Open Isolated LIVE_MARKET_PAPER Portfolio</button>
+                    </form>
+                @else
+                    <span class="badge bg-secondary-subtle text-secondary-emphasis border">Private Market Data Reserved for Token Owner</span>
+                @endif
             </div>
         @elseif ($agentSnapshot['data_mode'] === 'LIVE_MARKET_PAPER' && ! ($marketDataHealth['is_usable'] ?? false))
             <div class="alert alert-danger py-2 small mb-3">
@@ -263,7 +267,9 @@
                     <select name="data_mode" class="form-select form-select-sm" style="width: auto;">
                         <option value="DEMO" @selected($agentSnapshot['data_mode'] === 'DEMO')>DEMO</option>
                         <option value="HISTORICAL_REPLAY" @selected($agentSnapshot['data_mode'] === 'HISTORICAL_REPLAY')>HISTORICAL_REPLAY</option>
-                        <option value="LIVE_MARKET_PAPER" @selected($agentSnapshot['data_mode'] === 'LIVE_MARKET_PAPER')>LIVE_MARKET_PAPER</option>
+                        @if ($isAuthorizedOwner ?? true)
+                            <option value="LIVE_MARKET_PAPER" @selected($agentSnapshot['data_mode'] === 'LIVE_MARKET_PAPER')>LIVE_MARKET_PAPER</option>
+                        @endif
                     </select>
                     <input type="hidden" name="timeframe" value="{{ $chartTimeframe }}">
                     <button type="submit" class="btn btn-sm btn-outline-secondary">Apply</button>
@@ -610,7 +616,7 @@
                             <label class="form-check-label" for="toggleBollinger">Bollinger (20,2)</label>
                         </div>
                     </div>
-                    <div class="text-muted">Engine: <strong id="chartEngineStatus">TradingView Lightweight Charts™</strong></div>
+                    <div class="text-muted">Engine: <strong id="chartEngineStatus">TradingView Lightweight Charts™</strong> <span class="text-secondary">(Apache-2.0)</span></div>
                 </div>
                 <div id="tvLightweightContainer" style="height: 360px; width: 100%; position: relative;"></div>
                 <div id="chartJsFallbackWrap" style="height: 340px; position: relative; display: none;">
@@ -1004,6 +1010,9 @@
                 allow_symbol_change: false,
                 support_host: 'https://www.tradingview.com'
             });
+            script.onerror = function () {
+                tvExternalBox.innerHTML = '<div class="alert alert-warning small m-2">External TradingView comparison widget could not be loaded (network offline or blocked by browser extension). Your core Smart Trader AI Lightweight Chart continues working using local backend candles.</div>';
+            };
             container.appendChild(script);
             tvExternalBox.appendChild(container);
         }
@@ -1073,6 +1082,10 @@
                     close: Number(c.c),
                 }));
                 candleSeries.setData(lwcCandles);
+
+                if (Array.isArray(payload.trade_markers) && payload.trade_markers.length) {
+                    candleSeries.setMarkers(payload.trade_markers);
+                }
 
                 const volSeries = lwcChart.addHistogramSeries({
                     priceFormat: { type: 'volume' },

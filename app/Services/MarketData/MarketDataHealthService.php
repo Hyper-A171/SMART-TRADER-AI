@@ -12,6 +12,7 @@ class MarketDataHealthService
 {
     public function __construct(
         private readonly MarketDataProviderManager $providerManager,
+        private readonly MarketDataAccessService $accessService,
     ) {}
 
     public function getPrimaryConnection(): ?MarketDataProviderConnection
@@ -41,9 +42,17 @@ class MarketDataHealthService
         $caps = $provider->capabilities();
 
         $tokenExpired = $conn?->isTokenExpired() ?? false;
+        $warningDays = (int) config('trading.market_data.token_expiry_warning_days', 14);
+        $expiringSoon = $conn?->isTokenExpiringSoon($warningDays) ?? false;
+        $daysUntilExpiry = $conn?->token_expires_at !== null
+            ? (int) floor(Carbon::now()->diffInDays($conn->token_expires_at, false))
+            : null;
+        $inCooldown = $conn?->isInCooldown() ?? false;
+
         $status = match (true) {
             $conn === null || ! $conn->is_enabled => 'NOT_CONNECTED',
             $tokenExpired => 'TOKEN_EXPIRED',
+            $inCooldown => 'RATE_LIMITED',
             default => $conn->connection_status,
         };
 
@@ -57,12 +66,18 @@ class MarketDataHealthService
 
         return [
             'provider_code' => $code,
-            'display_name' => $conn?->display_name ?? 'Upstox API v2 (NSE Read-Only)',
+            'display_name' => $conn?->display_name ?? 'Upstox Analytics Token / Market Data (NSE Read-Only)',
             'connection_status' => $status,
-            'is_usable' => $conn?->isConnectedAndUsable() ?? false,
-            'auth_mode' => $conn?->auth_mode ?? 'oauth2',
+            'is_usable' => ($conn?->isConnectedAndUsable() ?? false) && ! $inCooldown,
+            'auth_mode' => $conn?->auth_mode ?? (string) config('trading.market_data.default_auth_mode', 'analytics_token'),
+            'access_mode' => $this->accessService->accessMode(),
+            'owner_user_id' => $conn?->owner_user_id ?? $conn?->updated_by,
             'token_expires_at' => $conn?->token_expires_at?->toIso8601String(),
             'token_expired' => $tokenExpired,
+            'is_expiring_soon' => $expiringSoon,
+            'days_until_expiry' => $daysUntilExpiry,
+            'cooldown_until' => $conn?->cooldown_until?->toIso8601String(),
+            'in_cooldown' => $inCooldown,
             'entitlement_status' => $conn?->entitlement_status ?? 'UNKNOWN',
             'feed_mode' => $latestQuote?->freshness_status ?? ($status === 'CONNECTED' ? 'REST_POLLING' : 'DISCONNECTED'),
             'last_synced_at' => $conn?->last_synced_at?->toIso8601String(),

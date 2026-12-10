@@ -10,6 +10,24 @@ Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
+Schedule::command('trading:sync-market-data --mode=quotes')
+    ->everyMinute()
+    ->timezone($timezone)
+    ->withoutOverlapping(2)
+    ->name('nse-market-data-sync-quotes');
+
+Schedule::command('trading:sync-market-data --mode=candles --timeframe=15m')
+    ->everyFifteenMinutes()
+    ->timezone($timezone)
+    ->withoutOverlapping(5)
+    ->name('nse-market-data-sync-15m');
+
+Schedule::command('trading:sync-market-data --mode=candles --timeframe=1d')
+    ->dailyAt('15:35')
+    ->timezone($timezone)
+    ->withoutOverlapping(5)
+    ->name('nse-market-data-sync-1d');
+
 Schedule::command('trading:monitor-positions')
     ->everyMinute()
     ->timezone($timezone)

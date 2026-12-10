@@ -11,6 +11,7 @@ use App\Models\PaperPosition;
 use App\Models\PaperTrade;
 use App\Models\User;
 use App\Models\UserDemoQuote;
+use App\Services\MarketData\MarketDataAccessService;
 use App\Services\Math\PerformanceMathService;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -231,6 +232,11 @@ class VirtualPortfolioService
         ?PaperPortfolio $portfolio = null,
     ): float {
         if ($portfolio !== null && strtoupper((string) $portfolio->data_mode) === 'LIVE_MARKET_PAPER') {
+            $portfolio->loadMissing('user');
+            if (! app(MarketDataAccessService::class)->isAuthorizedOwner($portfolio->user)) {
+                return 0.0;
+            }
+
             if (! $instrument->provider_instrument_id) {
                 return 0.0;
             }

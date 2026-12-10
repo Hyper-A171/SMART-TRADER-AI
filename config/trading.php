@@ -112,6 +112,13 @@ return [
     */
     'market_data' => [
         'primary_provider' => env('MARKET_DATA_PRIMARY_PROVIDER', 'upstox'),
+        'default_auth_mode' => env('MARKET_DATA_DEFAULT_AUTH_MODE', 'analytics_token'),
+        'access_mode' => env('MARKET_DATA_ACCESS_MODE', 'OWNER_ONLY'),
+        'auto_sync_enabled' => (bool) env('MARKET_DATA_AUTO_SYNC_ENABLED', false),
+        'quote_poll_interval_seconds' => (int) env('MARKET_DATA_QUOTE_POLL_SECONDS', 60),
+        'retry_attempts' => (int) env('MARKET_DATA_RETRY_ATTEMPTS', 2),
+        'retry_backoff_ms' => (int) env('MARKET_DATA_RETRY_BACKOFF_MS', 400),
+        'token_expiry_warning_days' => (int) env('MARKET_DATA_TOKEN_WARNING_DAYS', 14),
         'max_quote_age_seconds' => (int) env('MARKET_DATA_MAX_QUOTE_AGE_SECONDS', 120),
         'delayed_quote_threshold_seconds' => (int) env('MARKET_DATA_DELAYED_QUOTE_SECONDS', 30),
         'history_lookback_days' => [
@@ -124,6 +131,8 @@ return [
         'upstox' => [
             'base_url' => env('UPSTOX_API_BASE_URL', 'https://api.upstox.com'),
             'instruments_url' => env('UPSTOX_INSTRUMENTS_URL', 'https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz'),
+            'use_v3_endpoints' => (bool) env('UPSTOX_USE_V3_ENDPOINTS', true),
+            'analytics_token_validity_days' => 365,
             'client_id' => env('UPSTOX_CLIENT_ID'),
             'client_secret' => env('UPSTOX_CLIENT_SECRET'),
             'redirect_uri' => env('UPSTOX_REDIRECT_URI'),

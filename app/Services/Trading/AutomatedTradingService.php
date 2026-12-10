@@ -20,6 +20,7 @@ use App\Models\QueuedStrategySignal;
 use App\Models\TradingStrategy;
 use App\Models\UserStrategySetting;
 use App\Services\MarketData\ExchangeCalendarService;
+use App\Services\MarketData\MarketDataAccessService;
 use App\Services\MarketData\MarketDataHealthService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Strategy\StrategySignalEvaluator;
@@ -39,6 +40,7 @@ class AutomatedTradingService
         private readonly ExchangeCalendarService $calendarService,
         private readonly AutomationControlService $controlService,
         private readonly MarketDataHealthService $healthService,
+        private readonly MarketDataAccessService $accessService,
     ) {}
 
     /**
@@ -207,6 +209,36 @@ class AutomatedTradingService
         $queueNextSessionOnPostClose = false;
 
         if ($dataMode === 'LIVE_MARKET_PAPER') {
+            $portfolio->loadMissing('user');
+            if (! $this->accessService->isAuthorizedOwner($portfolio->user)) {
+                $reason = $this->accessService->denialReason();
+                $this->controlService->autoPausePortfolio($portfolio, $reason, 'DATA_ENTITLEMENT_REQUIRED');
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: null,
+                    timeframe: $timeframe,
+                    candleTime: null,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'NO_TRADE',
+                    rejectionCode: 'DATA_ENTITLEMENT_REQUIRED',
+                    reason: $reason,
+                );
+
+                return [
+                    'status' => 'BLOCKED',
+                    'action' => 'HOLD',
+                    'order_id' => null,
+                    'message' => $reason,
+                    'rejection_code' => 'DATA_ENTITLEMENT_REQUIRED',
+                ];
+            }
+
             $health = $this->healthService->getHealthSnapshot();
             if (! ($health['is_usable'] ?? false)) {
                 $reason = sprintf('Market data provider unavailable (%s); new LIVE_MARKET_PAPER entries auto-paused.', (string) ($health['connection_status'] ?? 'NOT_CONNECTED'));

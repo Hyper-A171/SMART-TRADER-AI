@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\AutomationLog;
+use App\Services\MarketData\MarketDataAccessService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Trading\AutomatedTradingService;
 use App\Services\Trading\AutomationControlService;
@@ -190,6 +191,7 @@ class AutomationController extends Controller
         Request $request,
         VirtualPortfolioService $portfolioService,
         MarketDataService $marketDataService,
+        MarketDataAccessService $accessService,
     ): RedirectResponse {
         $validated = $request->validate([
             'data_mode' => ['required', 'string', Rule::in(['DEMO', 'HISTORICAL_REPLAY', 'LIVE_MARKET_PAPER'])],
@@ -197,6 +199,10 @@ class AutomationController extends Controller
             'advance_replay' => ['nullable', 'boolean'],
             'timeframe' => ['nullable', 'string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
         ]);
+
+        if ($validated['data_mode'] === 'LIVE_MARKET_PAPER' && ! $accessService->isAuthorizedOwner(Auth::user())) {
+            abort(403, $accessService->denialReason());
+        }
 
         $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
 
@@ -222,9 +228,15 @@ class AutomationController extends Controller
         ));
     }
 
-    public function createLiveMarketPaperPortfolio(VirtualPortfolioService $portfolioService): RedirectResponse
-    {
+    public function createLiveMarketPaperPortfolio(
+        VirtualPortfolioService $portfolioService,
+        MarketDataAccessService $accessService,
+    ): RedirectResponse {
         $user = Auth::user();
+        if (! $accessService->isAuthorizedOwner($user)) {
+            abort(403, $accessService->denialReason());
+        }
+
         $livePortfolio = $portfolioService->getOrCreateLiveMarketPaperPortfolio($user);
 
         // Make this portfolio active cleanly while keeping existing DEMO portfolio records intact in database.

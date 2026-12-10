@@ -396,12 +396,12 @@ class PhaseP2RealDataAndTradingViewTest extends TestCase
                 'access_token' => 'mock-upstox-access-token',
                 'extended_token' => 'mock-refresh-token',
             ], 200),
-            'https://api.upstox.com/v2/user/profile' => Http::response([
+            'https://api.upstox.com/v2/market/status/NSE' => Http::response([
                 'status' => 'success',
-                'data' => ['user_name' => 'Test Trader'],
+                'data' => ['exchange' => 'NSE', 'status' => 'NORMAL_OPEN'],
             ], 200),
             'https://assets.upstox.com/*' => Http::response(gzencode($masterJson), 200),
-            'https://api.upstox.com/v2/historical-candle/*' => Http::response([
+            'https://api.upstox.com/v3/historical-candle/*' => Http::response([
                 'status' => 'success',
                 'data' => [
                     'candles' => [
@@ -495,7 +495,7 @@ class PhaseP2RealDataAndTradingViewTest extends TestCase
     public function test_upstox_401_and_429_map_to_token_expired_and_rate_limit(): void
     {
         Http::fake([
-            'https://api.upstox.com/v2/user/profile' => Http::response(['status' => 'error'], 401),
+            'https://api.upstox.com/v2/market/status/NSE' => Http::response(['status' => 'error'], 401),
             'https://api.upstox.com/v2/market-quote/quotes*' => Http::response(['status' => 'error'], 429),
         ]);
 
@@ -576,7 +576,7 @@ class PhaseP2RealDataAndTradingViewTest extends TestCase
     public function test_live_market_paper_scan_blocks_without_substituting_demo_candles(): void
     {
         $ps = app(VirtualPortfolioService::class);
-        $livePortfolio = $ps->getOrCreateLiveMarketPaperPortfolio($this->user);
+        $livePortfolio = $ps->getOrCreateLiveMarketPaperPortfolio($this->admin);
         $livePortfolio->update(['automation_enabled' => true, 'automation_paused' => false]);
 
         $auto = app(AutomatedTradingService::class);
@@ -759,12 +759,16 @@ class PhaseP2RealDataAndTradingViewTest extends TestCase
 
         $this->actingAs($this->admin)->get('/tradingview')->assertStatus(200);
 
-        // User can open an isolated LIVE_MARKET_PAPER portfolio via dashboard button route
+        // Admin owner can open an isolated LIVE_MARKET_PAPER portfolio via dashboard button route (non-owner gets 403 under OWNER_ONLY)
         $this->actingAs($this->user)
+            ->post('/automation/live-paper-portfolio')
+            ->assertStatus(403);
+
+        $this->actingAs($this->admin)
             ->post('/automation/live-paper-portfolio')
             ->assertRedirect();
         $this->assertDatabaseHas('paper_portfolios', [
-            'user_id' => $this->user->id,
+            'user_id' => $this->admin->id,
             'data_mode' => 'LIVE_MARKET_PAPER',
             'is_paper_only' => 1,
         ]);

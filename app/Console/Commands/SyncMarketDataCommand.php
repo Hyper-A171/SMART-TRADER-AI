@@ -1,0 +1,178 @@
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Instrument;
+use App\Models\LearningAlert;
+use App\Models\MarketDataProviderConnection;
+use App\Services\MarketData\ExchangeCalendarService;
+use App\Services\MarketData\MarketDataHealthService;
+use App\Services\MarketData\MarketDataIngestionService;
+use Carbon\Carbon;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Cache;
+use Throwable;
+
+class SyncMarketDataCommand extends Command
+{
+    protected $signature = 'trading:sync-market-data
+        {--mode=quotes : Sync mode (quotes or candles)}
+        {--timeframe=15m : Candle timeframe for incremental backfill (15m, 1d)}
+        {--force : Execute sync even if MARKET_DATA_AUTO_SYNC_ENABLED is false (for manual/diagnostic runs)}';
+
+    protected $description = 'Rate-limit-aware NSE market-data synchronization using encrypted read-only provider tokens.';
+
+    public function handle(
+        MarketDataHealthService $healthService,
+        MarketDataIngestionService $ingestionService,
+        ExchangeCalendarService $calendarService,
+    ): int {
+        if (config('trading.real_trading_enabled', false) !== false || ! config('trading.paper_only', true)) {
+            $this->error('Real trading must remain permanently disabled.');
+
+            return self::FAILURE;
+        }
+
+        if (! $this->option('force') && ! (bool) config('trading.market_data.auto_sync_enabled', false)) {
+            $this->info('Automatic market-data sync is disabled (MARKET_DATA_AUTO_SYNC_ENABLED=false).');
+
+            return self::SUCCESS;
+        }
+
+        $connection = $healthService->getPrimaryConnection();
+        if ($connection === null || ! $connection->is_enabled) {
+            $this->warn('No enabled primary market-data provider connection configured.');
+
+            return self::SUCCESS;
+        }
+
+        if ($connection->isTokenExpired()) {
+            $this->createTokenAlertIfNeeded(
+                $connection,
+                'Upstox token has expired. Renew your free Analytics Token in /settings/integrations to resume genuine quotes.'
+            );
+            $this->warn('Provider token expired; automatic sync paused.');
+
+            return self::SUCCESS;
+        }
+
+        if ($connection->isTokenExpiringSoon((int) config('trading.market_data.token_expiry_warning_days', 14))) {
+            $this->createTokenAlertIfNeeded(
+                $connection,
+                sprintf(
+                    'Upstox Analytics Token expires on %s IST. Generate a replacement token in Upstox Developer Apps soon.',
+                    $connection->token_expires_at?->timezone('Asia/Kolkata')->format('d M Y') ?? 'soon'
+                )
+            );
+        }
+
+        if ($connection->isInCooldown()) {
+            $this->warn(sprintf('Rate-limit cooldown active until %s; skipping cycle cleanly.', $connection->cooldown_until?->toIso8601String()));
+
+            return self::SUCCESS;
+        }
+
+        $mode = strtolower((string) $this->option('mode'));
+        $timeframe = (string) $this->option('timeframe');
+
+        $lock = Cache::lock('trading:lock:sync_market_data:'.$mode.':'.$timeframe, 55);
+        if (! $lock->get()) {
+            $this->warn('Previous market-data sync is still running; overlap skipped.');
+
+            return self::SUCCESS;
+        }
+
+        try {
+            $watchlist = Instrument::query()
+                ->active()
+                ->watchlist()
+                ->whereNotNull('provider_instrument_id')
+                ->get();
+
+            if ($watchlist->isEmpty()) {
+                $this->warn('No NSE watchlist instruments have provider_instrument_id mappings.');
+
+                return self::SUCCESS;
+            }
+
+            $istNow = $calendarService->nowIst();
+            if ($mode === 'quotes') {
+                if (! $this->option('force') && ! $calendarService->isMarketOpen($istNow)) {
+                    $this->info('NSE session closed; quote polling skipped.');
+
+                    return self::SUCCESS;
+                }
+
+                $run = $ingestionService->syncMarketQuotes($connection, $watchlist);
+                $this->handleRateLimitCooldown($connection, $run->status);
+                $this->info(sprintf('Batched quote sync (%s): upserted %d, rejected %d.', $run->status, $run->records_upserted, $run->records_rejected));
+
+                return self::SUCCESS;
+            }
+
+            if ($mode === 'candles') {
+                $to = $istNow->copy();
+                $from = $timeframe === '1d' ? $istNow->copy()->subDays(10) : $istNow->copy()->subDays(3);
+                $upsertedTotal = 0;
+
+                foreach ($watchlist as $inst) {
+                    $run = $ingestionService->syncHistoricalCandles($connection->fresh(), $inst, $timeframe, $from, $to);
+                    $upsertedTotal += $run->records_upserted;
+                    if ($run->status === 'RATE_LIMITED') {
+                        $this->handleRateLimitCooldown($connection, $run->status);
+                        $this->warn('Rate limit reached during incremental candle sync; backing off cleanly.');
+                        break;
+                    }
+                }
+
+                $this->info(sprintf('Incremental %s candle sync completed: %d candle(s) upserted across %d stock(s).', $timeframe, $upsertedTotal, $watchlist->count()));
+
+                return self::SUCCESS;
+            }
+
+            $this->error('Unsupported --mode option. Allowed: quotes, candles.');
+
+            return self::FAILURE;
+        } catch (Throwable $e) {
+            $connection->increment('api_error_count');
+            $connection->update(['last_error' => $e->getMessage()]);
+            $this->error('Market data sync failed: '.$e->getMessage());
+
+            return self::FAILURE;
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function handleRateLimitCooldown(MarketDataProviderConnection $connection, string $status): void
+    {
+        if ($status === 'RATE_LIMITED') {
+            $connection->update([
+                'cooldown_until' => Carbon::now()->addMinutes(5),
+                'last_error' => 'Upstox HTTP 429 rate limit reached; automatic 5-minute cooldown applied.',
+            ]);
+        }
+    }
+
+    private function createTokenAlertIfNeeded(MarketDataProviderConnection $connection, string $message): void
+    {
+        if ($connection->token_warning_sent_at !== null && $connection->token_warning_sent_at->gt(Carbon::now()->subHours(20))) {
+            return;
+        }
+
+        $ownerId = $connection->owner_user_id ?? $connection->updated_by;
+        if ($ownerId === null) {
+            return;
+        }
+
+        LearningAlert::query()->create([
+            'user_id' => $ownerId,
+            'alert_type' => 'TOKEN_EXPIRY_WARNING',
+            'severity' => 'WARNING',
+            'title' => 'Upstox Token Expiry Notice',
+            'message' => $message,
+        ]);
+
+        $connection->update(['token_warning_sent_at' => Carbon::now()]);
+    }
+}

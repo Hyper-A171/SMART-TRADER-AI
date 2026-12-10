@@ -10,7 +10,16 @@
             Shadow-first external alert verification reconciled against authorized backend NSE data &amp; risk rules.
         </div>
     </div>
-    <a href="{{ route('dashboard') }}" class="btn btn-outline-secondary btn-sm">Back to Dashboard</a>
+    <div class="d-flex flex-wrap gap-2">
+        @if (Auth::user()?->isAdmin())
+            <a href="{{ route('settings.integrations') }}" class="btn btn-outline-primary btn-sm">Free-First Integrations Center</a>
+        @endif
+        <a href="{{ route('dashboard') }}" class="btn btn-outline-secondary btn-sm">Back to Dashboard</a>
+    </div>
+</div>
+
+<div class="alert alert-info py-2 small mb-4">
+    <strong>OPTIONAL ADVANCED INTEGRATION (NOT REQUIRED):</strong> TradingView Pine Script alert webhooks require a paid TradingView plan. Smart Trader AI's Free-First core architecture (<strong>Upstox Analytics Token + Lightweight Charts™ + Internal Laravel Strategy Engine</strong>) runs completely independently at ₹0 additional cost with webhooks disabled.
 </div>
 
 {{-- Status & Telemetry Cards --}}

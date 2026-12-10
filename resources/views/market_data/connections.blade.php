@@ -10,7 +10,10 @@
             Authorized NSE read-only market data configuration, encrypted credentials, instrument master sync &amp; quality telemetry.
         </div>
     </div>
-    <a href="{{ route('dashboard') }}" class="btn btn-outline-secondary btn-sm">Back to Dashboard</a>
+    <div class="d-flex flex-wrap gap-2">
+        <a href="{{ route('settings.integrations') }}" class="btn btn-primary btn-sm">Analytics Token Wizard &amp; Readiness</a>
+        <a href="{{ route('dashboard') }}" class="btn btn-outline-secondary btn-sm">Back to Dashboard</a>
+    </div>
 </div>
 
 {{-- Provider Health Summary --}}
@@ -105,10 +108,15 @@
                         <div class="col-6">
                             <label class="form-label fw-semibold">Auth Method</label>
                             <select name="auth_mode" class="form-select form-select-sm">
-                                <option value="oauth2" @selected($health['auth_mode'] === 'oauth2')>OAuth 2.0 Redirect</option>
+                                <option value="analytics_token" @selected($health['auth_mode'] === 'analytics_token')>Upstox Analytics Token (Free 1-Year)</option>
+                                <option value="oauth2" @selected($health['auth_mode'] === 'oauth2')>OAuth 2.0 Redirect (Optional)</option>
                                 <option value="token" @selected($health['auth_mode'] === 'token')>Manual Read-Only Access Token</option>
                             </select>
                         </div>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label fw-semibold">Analytics Token (Preferred — 1 Year Validity)</label>
+                        <input type="password" name="analytics_token" class="form-control form-control-sm" placeholder="Leave blank to keep stored encrypted token">
                     </div>
                     <div class="mb-2">
                         <label class="form-label fw-semibold">API Client Key / ID</label>

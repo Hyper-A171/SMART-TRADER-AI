@@ -4,6 +4,7 @@ namespace App\Services\MarketData;
 
 use App\Models\Instrument;
 use App\Models\MarketCandle;
+use App\Models\PaperOrder;
 use App\Models\PaperPortfolio;
 use App\Models\TechnicalIndicator;
 use App\Services\Math\StatisticsMathService;
@@ -508,6 +509,7 @@ class MarketDataService
         string $timeframe = '1d',
         int $limit = 120,
         ?bool $onlyDemo = null,
+        ?PaperPortfolio $portfolio = null,
     ): array {
         $this->assertValidTimeframe($timeframe);
 
@@ -595,6 +597,31 @@ class MarketDataService
 
         $isDemoCandles = $candles->contains(fn (MarketCandle $c): bool => (bool) $c->is_demo);
 
+        $tradeMarkers = [];
+        if ($portfolio !== null && $candleList !== []) {
+            $minTime = Carbon::parse($candleList[0]['candle_time'], 'Asia/Kolkata');
+            $orders = PaperOrder::query()
+                ->where('portfolio_id', $portfolio->id)
+                ->where('instrument_id', $instrument->id)
+                ->where('status', 'FILLED')
+                ->whereNotNull('executed_at')
+                ->where('executed_at', '>=', $minTime)
+                ->orderBy('executed_at')
+                ->limit(30)
+                ->get();
+
+            foreach ($orders as $order) {
+                $isBuy = $order->side->value === 'BUY';
+                $tradeMarkers[] = [
+                    'time' => $order->executed_at->getTimestamp(),
+                    'position' => $isBuy ? 'belowBar' : 'aboveBar',
+                    'color' => $isBuy ? '#198754' : '#dc3545',
+                    'shape' => $isBuy ? 'arrowUp' : 'arrowDown',
+                    'text' => sprintf('%s %d @ ₹%.2f', $order->side->value, $order->filled_quantity, (float) $order->executed_price),
+                ];
+            }
+        }
+
         return [
             'instrument' => [
                 'id' => $instrument->id,
@@ -619,6 +646,7 @@ class MarketDataService
                 'rvol_20' => $rvol20,
             ],
             'latest' => $latest,
+            'trade_markers' => $tradeMarkers,
         ];
     }
 

@@ -6,6 +6,7 @@ use App\Enums\PositionStatus;
 use App\Models\AutomationLog;
 use App\Models\Instrument;
 use App\Models\MarketQuote;
+use App\Services\MarketData\MarketDataAccessService;
 use App\Services\MarketData\MarketDataHealthService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Trading\AutomationControlService;
@@ -22,8 +23,10 @@ class DashboardController extends Controller
         MarketDataService $marketDataService,
         AutomationControlService $controlService,
         MarketDataHealthService $healthService,
+        MarketDataAccessService $accessService,
     ): View {
         $user = Auth::user();
+        $isAuthorizedOwner = $accessService->isAuthorizedOwner($user);
         $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
         $portfolio = $portfolioService->refreshPortfolioValuation($portfolio);
         $summary = $portfolioService->getSummary($portfolio);
@@ -69,9 +72,11 @@ class DashboardController extends Controller
             ? (string) $request->query('timeframe', '1d')
             : '1d';
 
-        $onlyDemo = $portfolio->data_mode === 'LIVE_MARKET_PAPER' ? false : null;
+        $onlyDemo = ! $isAuthorizedOwner
+            ? true
+            : ($portfolio->data_mode === 'LIVE_MARKET_PAPER' ? false : null);
         $chartPayload = $chartInstrument !== null
-            ? $marketDataService->buildChartAndIndicatorPayload($chartInstrument, $chartTimeframe, 90, $onlyDemo)
+            ? $marketDataService->buildChartAndIndicatorPayload($chartInstrument, $chartTimeframe, 90, $onlyDemo, $portfolio)
             : null;
 
         $agentSnapshot = $controlService->getAgentStatusSnapshot($portfolio);
@@ -83,8 +88,8 @@ class DashboardController extends Controller
             ->limit(15)
             ->get();
 
-        $latestChartQuote = $chartInstrument !== null
-            ? MarketQuote::query()->where('instrument_id', $chartInstrument->id)->latest('received_at')->first()
+        $latestChartQuote = ($chartInstrument !== null && $isAuthorizedOwner)
+            ? MarketQuote::query()->where('instrument_id', $chartInstrument->id)->where('is_demo', false)->latest('received_at')->first()
             : null;
 
         return view('dashboard', [
@@ -92,6 +97,7 @@ class DashboardController extends Controller
             'summary' => $summary,
             'agentSnapshot' => $agentSnapshot,
             'marketDataHealth' => $marketDataHealth,
+            'isAuthorizedOwner' => $isAuthorizedOwner,
             'latestChartQuote' => $latestChartQuote,
             'recentAutomationLogs' => $recentAutomationLogs,
             'instruments' => $instruments,

@@ -28,9 +28,11 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
             'supports_quotes' => true,
             'supports_websocket' => false, // Shared-hosting REST mode; interface preserved for future daemon
             'supports_instrument_master' => true,
+            'supports_analytics_token' => true,
+            'supported_auth_modes' => ['analytics_token', 'oauth2', 'token'],
             'supported_timeframes' => ['1m', '5m', '15m', '1h', '1d'],
             'rate_limit_per_minute' => (int) config('trading.market_data.upstox.rate_limit_per_minute', 450),
-            'requires_daily_reauth' => true,
+            'requires_daily_reauth' => false,
             'is_read_only_market_data' => true,
         ];
     }
@@ -160,10 +162,9 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
         $started = microtime(true);
 
         try {
-            $resp = Http::timeout($this->timeoutSeconds())
-                ->withToken($token)
-                ->withHeaders(['Accept' => 'application/json', 'Api-Version' => '2.0'])
-                ->get($baseUrl.'/v2/user/profile');
+            // Use public read-only market status endpoint: works with Analytics Token without Static IP
+            // and avoids unnecessary access to private profile/portfolio/order endpoints.
+            $resp = $this->getWithRetry($baseUrl.'/v2/market/status/NSE', $token);
 
             $latency = (int) round((microtime(true) - $started) * 1000.0);
             $mapped = $this->mapHttpFailure($resp);
@@ -178,13 +179,16 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
                 ];
             }
 
+            $authLabel = $connection->auth_mode === 'analytics_token' ? 'Upstox Analytics Token' : 'Upstox Bearer session';
+            $exchStatus = (string) ($resp->json('data.status') ?? 'VERIFIED');
+
             return [
                 'ok' => true,
                 'status' => 'CONNECTED',
                 'rejection_code' => null,
-                'message' => 'Upstox API session authenticated (read-only market data access verified).',
+                'message' => sprintf('%s verified (NSE read-only status: %s; no static IP required).', $authLabel, $exchStatus),
                 'latency_ms' => $latency,
-                'entitlement_status' => 'HISTORICAL_AND_QUOTE',
+                'entitlement_status' => 'READ_ONLY_MARKET_DATA',
             ];
         } catch (Throwable $e) {
             return [
@@ -312,12 +316,9 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
 
         foreach (array_chunk(array_values(array_unique($providerInstrumentIds)), 100) as $chunk) {
             try {
-                $resp = Http::timeout($this->timeoutSeconds())
-                    ->withToken($token)
-                    ->withHeaders(['Accept' => 'application/json', 'Api-Version' => '2.0'])
-                    ->get($baseUrl.'/v2/market-quote/quotes', [
-                        'instrument_key' => implode(',', $chunk),
-                    ]);
+                $resp = $this->getWithRetry($baseUrl.'/v2/market-quote/quotes', $token, [
+                    'instrument_key' => implode(',', $chunk),
+                ]);
 
                 $failure = $this->mapHttpFailure($resp);
                 if ($failure !== null) {
@@ -389,12 +390,13 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
         $this->assertTrustedHost($baseUrl);
 
         try {
-            $resp = Http::timeout($this->timeoutSeconds())
-                ->withToken($token)
-                ->withHeaders(['Accept' => 'application/json', 'Api-Version' => '2.0'])
-                ->get($baseUrl.'/v2/market-quote/ltp', [
-                    'instrument_key' => $providerInstrumentId,
-                ]);
+            $useV3 = (bool) config('trading.market_data.upstox.use_v3_endpoints', true);
+            $endpoint = $useV3 ? '/v3/market-quote/ltp' : '/v2/market-quote/ltp';
+            $resp = $this->getWithRetry($baseUrl.$endpoint, $token, ['instrument_key' => $providerInstrumentId]);
+
+            if ($useV3 && in_array($resp->status(), [404, 410], true)) {
+                $resp = $this->getWithRetry($baseUrl.'/v2/market-quote/ltp', $token, ['instrument_key' => $providerInstrumentId]);
+            }
 
             $failure = $this->mapHttpFailure($resp);
             if ($failure !== null) {
@@ -435,7 +437,16 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
             return ['ok' => false, 'rejection_code' => 'TOKEN_EXPIRED', 'error' => 'Upstox access token expired.', 'candles' => []];
         }
 
-        $interval = match ($timeframe) {
+        $v3Map = match ($timeframe) {
+            '1m' => ['unit' => 'minutes', 'interval' => '1', 'minutes' => 1],
+            '5m' => ['unit' => 'minutes', 'interval' => '5', 'minutes' => 5],
+            '15m' => ['unit' => 'minutes', 'interval' => '15', 'minutes' => 15],
+            '1h' => ['unit' => 'hours', 'interval' => '1', 'minutes' => 60],
+            '1d' => ['unit' => 'days', 'interval' => '1', 'minutes' => 0],
+            default => null,
+        };
+
+        $v2Interval = match ($timeframe) {
             '1m' => '1minute',
             '5m' => '5minute',
             '15m' => '15minute',
@@ -444,7 +455,7 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
             default => null,
         };
 
-        if ($interval === null) {
+        if ($v3Map === null || $v2Interval === null) {
             return ['ok' => false, 'rejection_code' => 'INVALID_MARKET_DATA', 'error' => 'Unsupported Upstox timeframe: '.$timeframe, 'candles' => []];
         }
 
@@ -454,20 +465,30 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
         $tz = 'Asia/Kolkata';
         $fromDate = $from->copy()->timezone($tz)->format('Y-m-d');
         $toDate = $to->copy()->timezone($tz)->format('Y-m-d');
-        $url = sprintf(
+        $useV3 = (bool) config('trading.market_data.upstox.use_v3_endpoints', true);
+        $v3Url = sprintf(
+            '%s/v3/historical-candle/%s/%s/%s/%s/%s',
+            $baseUrl,
+            rawurlencode($providerInstrumentId),
+            $v3Map['unit'],
+            $v3Map['interval'],
+            $toDate,
+            $fromDate
+        );
+        $v2Url = sprintf(
             '%s/v2/historical-candle/%s/%s/%s/%s',
             $baseUrl,
             rawurlencode($providerInstrumentId),
-            $interval,
+            $v2Interval,
             $toDate,
             $fromDate
         );
 
         try {
-            $resp = Http::timeout($this->timeoutSeconds())
-                ->withToken($token)
-                ->withHeaders(['Accept' => 'application/json', 'Api-Version' => '2.0'])
-                ->get($url);
+            $resp = $this->getWithRetry($useV3 ? $v3Url : $v2Url, $token);
+            if ($useV3 && in_array($resp->status(), [404, 410], true)) {
+                $resp = $this->getWithRetry($v2Url, $token);
+            }
 
             $failure = $this->mapHttpFailure($resp);
             if ($failure !== null) {
@@ -484,41 +505,29 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
                 return ['ok' => false, 'rejection_code' => 'INVALID_MARKET_DATA', 'error' => 'Malformed historical candle structure.', 'candles' => []];
             }
 
-            $durationMinutes = match ($timeframe) {
-                '1m' => 1,
-                '5m' => 5,
-                '15m' => 15,
-                '1h' => 60,
-                default => 0,
-            };
+            $normalizedByTime = [];
             $nowIst = Carbon::now($tz);
-            $normalized = [];
+            $this->normalizeCandleRows($rawCandles, $timeframe, $v3Map['minutes'], $tz, $nowIst, $normalizedByTime);
 
-            foreach (array_reverse($rawCandles) as $bar) {
-                if (! is_array($bar) || count($bar) < 6) {
-                    continue;
+            // Supplement current-session intraday completed bars when requested date reaches today.
+            $todayIst = $nowIst->format('Y-m-d');
+            if ($timeframe !== '1d' && $toDate >= $todayIst && $useV3) {
+                $intradayUrl = sprintf(
+                    '%s/v3/historical-candle/intraday/%s/%s/%s',
+                    $baseUrl,
+                    rawurlencode($providerInstrumentId),
+                    $v3Map['unit'],
+                    $v3Map['interval']
+                );
+                $intradayResp = $this->getWithRetry($intradayUrl, $token);
+                if ($intradayResp->successful() && is_array($intradayResp->json('data.candles'))) {
+                    $this->normalizeCandleRows($intradayResp->json('data.candles'), $timeframe, $v3Map['minutes'], $tz, $nowIst, $normalizedByTime);
                 }
-
-                $openDt = Carbon::parse((string) $bar[0], $tz)->timezone($tz);
-                $endDt = $timeframe === '1d'
-                    ? $openDt->copy()->setTime(15, 30, 0)
-                    : $openDt->copy()->addMinutes($durationMinutes);
-
-                $normalized[] = [
-                    'candle_time' => $openDt->format('Y-m-d H:i:s'),
-                    'candle_end_time' => $endDt->format('Y-m-d H:i:s'),
-                    'open' => (float) $bar[1],
-                    'high' => (float) $bar[2],
-                    'low' => (float) $bar[3],
-                    'close' => (float) $bar[4],
-                    'volume' => max(0, (int) $bar[5]),
-                    'is_completed' => $endDt->lessThanOrEqualTo($nowIst),
-                    'is_adjusted' => true,
-                    'adjustment_factor' => null,
-                ];
             }
 
-            return ['ok' => true, 'rejection_code' => null, 'error' => null, 'candles' => $normalized];
+            ksort($normalizedByTime);
+
+            return ['ok' => true, 'rejection_code' => null, 'error' => null, 'candles' => array_values($normalizedByTime)];
         } catch (Throwable $e) {
             return [
                 'ok' => false,
@@ -562,10 +571,133 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
         ];
     }
 
+    /**
+     * Fetch exchange market status (public read-only endpoint, no static IP needed).
+     *
+     * @return array{ok: bool, data: array<string, mixed>|null, rejection_code: ?string, error: ?string}
+     */
+    public function getMarketStatus(MarketDataProviderConnection $connection, string $exchange = 'NSE'): array
+    {
+        return $this->fetchSimpleMarketInfo($connection, '/v2/market/status/'.rawurlencode(strtoupper($exchange)));
+    }
+
+    /**
+     * Fetch official NSE/BSE market holidays calendar.
+     *
+     * @return array{ok: bool, data: array<string, mixed>|null, rejection_code: ?string, error: ?string}
+     */
+    public function getMarketHolidays(MarketDataProviderConnection $connection): array
+    {
+        return $this->fetchSimpleMarketInfo($connection, '/v2/market/holidays');
+    }
+
+    /**
+     * Fetch exchange session timings for a given date (YYYY-MM-DD).
+     *
+     * @return array{ok: bool, data: array<string, mixed>|null, rejection_code: ?string, error: ?string}
+     */
+    public function getMarketTimings(MarketDataProviderConnection $connection, string $date): array
+    {
+        return $this->fetchSimpleMarketInfo($connection, '/v2/market/timings/'.rawurlencode($date));
+    }
+
+    /**
+     * @return array{ok: bool, data: array<string, mixed>|null, rejection_code: ?string, error: ?string}
+     */
+    private function fetchSimpleMarketInfo(MarketDataProviderConnection $connection, string $path): array
+    {
+        $token = $this->extractToken($connection);
+        if ($token === null) {
+            return ['ok' => false, 'data' => null, 'rejection_code' => 'PROVIDER_DISCONNECTED', 'error' => 'Provider is not connected.'];
+        }
+        if ($connection->isTokenExpired()) {
+            return ['ok' => false, 'data' => null, 'rejection_code' => 'TOKEN_EXPIRED', 'error' => 'Upstox token expired.'];
+        }
+
+        $baseUrl = rtrim((string) config('trading.market_data.upstox.base_url', 'https://api.upstox.com'), '/');
+        $this->assertTrustedHost($baseUrl);
+
+        try {
+            $resp = $this->getWithRetry($baseUrl.$path, $token);
+            $failure = $this->mapHttpFailure($resp);
+            if ($failure !== null) {
+                return ['ok' => false, 'data' => null, 'rejection_code' => $failure['rejection_code'], 'error' => $failure['error']];
+            }
+
+            $data = $resp->json('data');
+
+            return ['ok' => true, 'data' => is_array($data) ? $data : [], 'rejection_code' => null, 'error' => null];
+        } catch (Throwable $e) {
+            return ['ok' => false, 'data' => null, 'rejection_code' => 'PROVIDER_DISCONNECTED', 'error' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * Execute read-only Upstox GET with conservative exponential backoff on transient failures.
+     *
+     * @param  array<string, mixed>  $query
+     */
+    private function getWithRetry(string $url, string $token, array $query = []): Response
+    {
+        $attempts = max(1, (int) config('trading.market_data.retry_attempts', 2));
+        $backoffMs = max(100, (int) config('trading.market_data.retry_backoff_ms', 400));
+
+        return Http::timeout($this->timeoutSeconds())
+            ->retry($attempts, fn (int $attempt): int => $backoffMs * $attempt, function (Throwable $e): bool {
+                // Only retry connection timeouts/exceptions cleanly; handle HTTP status explicitly via mapHttpFailure.
+                return ! ($e instanceof \Illuminate\Http\Client\RequestException);
+            }, throw: false)
+            ->withToken($token)
+            ->withHeaders(['Accept' => 'application/json', 'Api-Version' => '2.0'])
+            ->get($url, $query);
+    }
+
+    /**
+     * @param  array<int, mixed>  $rawCandles
+     * @param  array<string, array<string, mixed>>  $target
+     */
+    private function normalizeCandleRows(
+        array $rawCandles,
+        string $timeframe,
+        int $durationMinutes,
+        string $tz,
+        Carbon $nowIst,
+        array &$target,
+    ): void {
+        foreach (array_reverse($rawCandles) as $bar) {
+            if (! is_array($bar) || count($bar) < 6) {
+                continue;
+            }
+
+            $openDt = Carbon::parse((string) $bar[0], $tz)->timezone($tz);
+            $endDt = $timeframe === '1d'
+                ? $openDt->copy()->setTime(15, 30, 0)
+                : $openDt->copy()->addMinutes($durationMinutes);
+
+            $key = $openDt->format('Y-m-d H:i:s');
+            $target[$key] = [
+                'candle_time' => $key,
+                'candle_end_time' => $endDt->format('Y-m-d H:i:s'),
+                'open' => (float) $bar[1],
+                'high' => (float) $bar[2],
+                'low' => (float) $bar[3],
+                'close' => (float) $bar[4],
+                'volume' => max(0, (int) $bar[5]),
+                'is_completed' => $endDt->lessThanOrEqualTo($nowIst),
+                'is_adjusted' => true,
+                'adjustment_factor' => null,
+            ];
+        }
+    }
+
     private function extractToken(MarketDataProviderConnection $connection): ?string
     {
         $creds = $connection->encrypted_credentials_json ?? [];
-        $token = trim((string) ($creds['access_token'] ?? ''));
+        if ($connection->auth_mode === 'analytics_token') {
+            $token = trim((string) ($creds['analytics_token'] ?? $creds['access_token'] ?? ''));
+        } else {
+            $token = trim((string) ($creds['access_token'] ?? $creds['analytics_token'] ?? ''));
+        }
 
         return $token !== '' ? $token : null;
     }

@@ -11,16 +11,59 @@ use App\Services\MarketData\MarketDataHealthService;
 use App\Services\MarketData\MarketDataIngestionService;
 use App\Services\MarketData\MarketDataProviderManager;
 use App\Services\MarketData\MarketDataService;
+use App\Services\Strategy\StrategySignalEvaluator;
+use App\Services\Trading\AutomationControlService;
+use App\Services\Trading\ProductionReadinessService;
+use App\Services\Trading\RiskManagementService;
+use App\Services\Trading\VirtualPortfolioService;
 use Carbon\Carbon;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\View\View;
+use Throwable;
 
 class MarketDataConnectionController extends Controller
 {
+    public function integrations(
+        Request $request,
+        MarketDataHealthService $healthService,
+        ProductionReadinessService $readinessService,
+        VirtualPortfolioService $portfolioService,
+        AutomationControlService $controlService,
+    ): View {
+        $this->authorizeAdmin();
+
+        $user = Auth::user();
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
+        $health = $healthService->getHealthSnapshot();
+        $connection = $healthService->getPrimaryConnection();
+        $readiness = $readinessService->evaluate($portfolio);
+        $agentSnapshot = $controlService->getAgentStatusSnapshot($portfolio);
+
+        $watchlist = Instrument::query()->active()->watchlist()->orderBy('symbol')->get();
+        $syncRuns = MarketDataSyncRun::query()->with('triggeredBy')->latest('id')->limit(15)->get();
+        $qualityLogs = MarketDataQualityLog::query()->with('instrument')->latest('id')->limit(15)->get();
+        $latestQuotes = MarketQuote::query()->with('instrument')->latest('received_at')->limit(15)->get();
+        $tvConnection = MarketDataProviderConnection::query()->where('provider_code', 'tradingview_webhook')->first();
+
+        return view('settings.integrations', [
+            'health' => $health,
+            'connection' => $connection,
+            'readiness' => $readiness,
+            'agentSnapshot' => $agentSnapshot,
+            'watchlist' => $watchlist,
+            'syncRuns' => $syncRuns,
+            'qualityLogs' => $qualityLogs,
+            'latestQuotes' => $latestQuotes,
+            'tvConnection' => $tvConnection,
+            'lastDiagnosticAt' => Cache::get('integrations:last_diagnostic_at'),
+            'lastScannerTest' => Cache::get('integrations:last_scanner_test'),
+        ]);
+    }
     public function index(Request $request, MarketDataHealthService $healthService): View
     {
         $this->authorizeAdmin();
@@ -63,10 +106,13 @@ class MarketDataConnectionController extends Controller
 
         $validated = $request->validate([
             'provider_code' => ['required', 'string', Rule::in(['upstox', 'demo', 'historical_replay'])],
-            'auth_mode' => ['required', 'string', Rule::in(['oauth2', 'token'])],
+            'auth_mode' => ['required', 'string', Rule::in(['analytics_token', 'oauth2', 'token'])],
+            'analytics_token' => ['nullable', 'string', 'max:2500'],
+            'token_expires_at' => ['nullable', 'date'],
+            'replace_token' => ['nullable', 'boolean'],
             'client_id' => ['nullable', 'string', 'max:200'],
             'client_secret' => ['nullable', 'string', 'max:400'],
-            'access_token' => ['nullable', 'string', 'max:2000'],
+            'access_token' => ['nullable', 'string', 'max:2500'],
             'is_enabled' => ['nullable', 'boolean'],
         ]);
 
@@ -80,15 +126,42 @@ class MarketDataConnectionController extends Controller
         if (! empty($validated['client_secret'])) {
             $creds['client_secret'] = trim((string) $validated['client_secret']);
         }
-        if (! empty($validated['access_token'])) {
-            $creds['access_token'] = trim((string) $validated['access_token']);
+
+        $newAnalyticsToken = trim((string) ($validated['analytics_token'] ?? ''));
+        $newAccessToken = trim((string) ($validated['access_token'] ?? ''));
+        $hasExistingValidToken = $connection->exists
+            && ! $connection->isTokenExpired()
+            && (! empty($creds['analytics_token']) || ! empty($creds['access_token']));
+
+        if ($newAnalyticsToken !== '') {
+            if ($hasExistingValidToken && ! $request->boolean('replace_token')) {
+                return back()->withErrors([
+                    'analytics_token' => 'An active non-expired token is already saved. Tick "Replace Existing Valid Token" explicitly to overwrite it.',
+                ]);
+            }
+
+            $creds['analytics_token'] = $newAnalyticsToken;
             $connection->last_authenticated_at = Carbon::now();
-            $connection->token_expires_at = Carbon::now('Asia/Kolkata')->addDay()->setTime(3, 30, 0);
+            $connection->token_warning_sent_at = null;
+            $connection->cooldown_until = null;
+            $connection->token_expires_at = ! empty($validated['token_expires_at'])
+                ? Carbon::parse((string) $validated['token_expires_at'], 'Asia/Kolkata')->endOfDay()
+                : Carbon::now('Asia/Kolkata')->addDays((int) config('trading.market_data.upstox.analytics_token_validity_days', 365));
             $connection->connection_status = 'CONNECTED';
+        } elseif ($newAccessToken !== '') {
+            $creds['access_token'] = $newAccessToken;
+            $connection->last_authenticated_at = Carbon::now();
+            $connection->cooldown_until = null;
+            $connection->token_expires_at = ! empty($validated['token_expires_at'])
+                ? Carbon::parse((string) $validated['token_expires_at'], 'Asia/Kolkata')->endOfDay()
+                : Carbon::now('Asia/Kolkata')->addDay()->setTime(3, 30, 0);
+            $connection->connection_status = 'CONNECTED';
+        } elseif (! empty($validated['token_expires_at'])) {
+            $connection->token_expires_at = Carbon::parse((string) $validated['token_expires_at'], 'Asia/Kolkata')->endOfDay();
         }
 
         $connection->display_name = match ($code) {
-            'upstox' => 'Upstox API v2 (NSE Read-Only)',
+            'upstox' => 'Upstox Analytics Token / Market Data (NSE Read-Only)',
             'historical_replay' => 'Local Historical Replay Store',
             default => 'Simulated Demo Provider',
         };
@@ -96,9 +169,10 @@ class MarketDataConnectionController extends Controller
         $connection->is_enabled = (bool) ($validated['is_enabled'] ?? $connection->is_enabled ?? true);
         $connection->encrypted_credentials_json = $creds;
         $connection->updated_by = Auth::id();
+        $connection->owner_user_id = $connection->owner_user_id ?? Auth::id();
         $connection->save();
 
-        return back()->with('status', 'Encrypted provider settings saved cleanly (credentials masked and never logged).');
+        return back()->with('status', 'Encrypted provider settings saved cleanly (Analytics Token masked and never logged).');
     }
 
     public function redirectOAuth(
@@ -193,12 +267,13 @@ class MarketDataConnectionController extends Controller
         $connection = $healthService->getPrimaryConnection();
         if ($connection !== null) {
             $creds = is_array($connection->encrypted_credentials_json) ? $connection->encrypted_credentials_json : [];
-            unset($creds['access_token'], $creds['refresh_token']);
+            unset($creds['analytics_token'], $creds['access_token'], $creds['refresh_token']);
             $connection->update([
                 'is_enabled' => false,
                 'connection_status' => 'DISCONNECTED',
                 'encrypted_credentials_json' => $creds,
                 'token_expires_at' => null,
+                'cooldown_until' => null,
                 'updated_by' => Auth::id(),
             ]);
         }
@@ -317,6 +392,89 @@ class MarketDataConnectionController extends Controller
             'Instrument %s %s approved watchlist.',
             $instrument->symbol,
             $instrument->is_watchlist ? 'added to' : 'removed from'
+        ));
+    }
+
+    public function testScanner(
+        Request $request,
+        MarketDataService $marketDataService,
+        StrategySignalEvaluator $signalEvaluator,
+        VirtualPortfolioService $portfolioService,
+        RiskManagementService $riskService,
+    ): RedirectResponse {
+        $this->authorizeAdmin();
+
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $timeframe = (string) $request->input('timeframe', '15m');
+        $strategies = \App\Models\TradingStrategy::query()->where('status', 'ACTIVE')->where('is_experimental', false)->get();
+        $watchlist = Instrument::query()->active()->watchlist()->orderBy('symbol')->get();
+
+        $evaluated = 0;
+        $buy = 0;
+        $sell = 0;
+        $hold = 0;
+        $noData = 0;
+
+        foreach ($strategies as $strategy) {
+            $minBars = $signalEvaluator->warmupBarsRequired($strategy);
+            foreach ($watchlist as $inst) {
+                $feed = $marketDataService->fetchEligibleFeedForPortfolio(
+                    portfolio: $portfolio,
+                    instrument: $inst,
+                    timeframe: $timeframe,
+                    minBars: $minBars,
+                    asOf: null,
+                    validateStaleness: false,
+                );
+                if (! $feed['ok']) {
+                    $noData++;
+                    continue;
+                }
+
+                try {
+                    $sig = $signalEvaluator->evaluate($strategy, $feed['candles'], null, $timeframe);
+                    $evaluated++;
+                    match (strtoupper((string) $sig['action'])) {
+                        'BUY' => $buy++,
+                        'SELL' => $sell++,
+                        default => $hold++,
+                    };
+                } catch (Throwable) {
+                    $noData++;
+                }
+            }
+        }
+
+        $summary = sprintf(
+            'Internal Dry-Run Scanner (%s, Webhooks NOT required): %d evaluations | BUY: %d | SELL: %d | HOLD: %d | Skipped/Insufficient Data: %d.',
+            $timeframe,
+            $evaluated,
+            $buy,
+            $sell,
+            $hold,
+            $noData
+        );
+        Cache::put('integrations:last_scanner_test', $summary.' (Checked '.Carbon::now('Asia/Kolkata')->format('d M H:i:s IST').')', now()->addDays(7));
+
+        return back()->with('status', $summary);
+    }
+
+    public function runDiagnostics(
+        ProductionReadinessService $readinessService,
+        VirtualPortfolioService $portfolioService,
+    ): RedirectResponse {
+        $this->authorizeAdmin();
+
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $readiness = $readinessService->evaluate($portfolio);
+        $nowStr = Carbon::now('Asia/Kolkata')->format('d M Y H:i:s IST');
+        Cache::put('integrations:last_diagnostic_at', $nowStr, now()->addDays(7));
+
+        return back()->with('status', sprintf(
+            'Safe Readiness Diagnostics completed at %s: %d / %d required gates passing (Optional TradingView webhooks: NOT required).',
+            $nowStr,
+            $readiness['passed_count'],
+            $readiness['total_required']
         ));
     }
 

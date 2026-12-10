@@ -2,10 +2,19 @@
 
 namespace Tests\Feature;
 
+use App\Enums\OrderSide;
+use App\Enums\OrderType;
+use App\Enums\PositionStatus;
+use App\Enums\TradingStyle;
+use App\Exceptions\PaperOrderRejectedException;
 use App\Models\Instrument;
 use App\Models\MarketCandle;
 use App\Models\PaperOrder;
+use App\Models\PaperPosition;
+use App\Models\PaperTrade;
+use App\Models\TradingStrategy;
 use App\Models\User;
+use App\Services\Trading\DecimalMath;
 use App\Services\Trading\ManualPaperTradingEngine;
 use App\Services\Trading\VirtualPortfolioService;
 use Illuminate\Database\QueryException;
@@ -151,5 +160,103 @@ class MySqlConcurrencyAndMigrationTest extends TestCase
             'is_demo' => false,
             'is_completed' => true,
         ]);
+    }
+
+    public function test_mysql_buy_sell_reservations_exit_isolation_and_decimal_fifo_accounting(): void
+    {
+        $this->requireMysqlDriver();
+
+        $user = User::factory()->create();
+        $portfolio = app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($user);
+        $engine = app(ManualPaperTradingEngine::class);
+
+        $inst = Instrument::query()->create([
+            'symbol' => 'NHPC',
+            'exchange' => 'NSE',
+            'name' => 'NHPC Ltd',
+            'last_price' => 86.7000,
+            'is_watchlist' => true,
+            'is_active' => true,
+            'is_demo_data' => false,
+        ]);
+        $strategy = TradingStrategy::query()->create([
+            'name' => 'EMA 9/21 + RSI Momentum',
+            'code' => 'EMA_RSI_MOMENTUM',
+            'trading_style' => TradingStyle::Intraday->value,
+            'status' => 'ACTIVE',
+            'is_auto_enabled' => true,
+            'is_experimental' => false,
+            'parameters' => ['ema_fast' => 9, 'ema_slow' => 21],
+        ]);
+
+        // Place BUY 5 shares
+        $buy = $engine->placeOrder($portfolio, [
+            'instrument_id' => $inst->id,
+            'strategy_id' => $strategy->id,
+            'side' => OrderSide::Buy->value,
+            'order_type' => OrderType::Market->value,
+            'trading_style' => TradingStyle::Intraday->value,
+            'quantity' => 5,
+            'stop_loss_price' => 84.80,
+            'target_price' => 90.50,
+            'idempotency_key' => 'mysql-buy-1',
+        ]);
+
+        // Pending LIMIT SELL for 3 shares reserves 3 shares -> only 2 sellable remain
+        $pendingSell = $engine->placeOrder($portfolio->fresh(), [
+            'instrument_id' => $inst->id,
+            'strategy_id' => $strategy->id,
+            'side' => OrderSide::Sell->value,
+            'order_type' => OrderType::Limit->value,
+            'limit_price' => 92.00,
+            'trading_style' => TradingStyle::Intraday->value,
+            'quantity' => 3,
+            'idempotency_key' => 'mysql-sell-lim-1',
+        ]);
+
+        $pos = PaperPosition::query()->where('portfolio_id', $portfolio->id)->where('status', PositionStatus::Open->value)->firstOrFail();
+        $this->assertSame(5, $pos->quantity);
+        $this->assertSame(3, $pos->reserved_quantity);
+
+        // Concurrent/duplicate SELL exceeding available 2 remaining shares MUST fail cleanly without mutating DB
+        try {
+            $engine->placeOrder($portfolio->fresh(), [
+                'instrument_id' => $inst->id,
+                'strategy_id' => $strategy->id,
+                'side' => OrderSide::Sell->value,
+                'order_type' => OrderType::Market->value,
+                'trading_style' => TradingStyle::Intraday->value,
+                'quantity' => 3,
+                'idempotency_key' => 'mysql-sell-excess',
+            ]);
+            $this->fail('Expected insufficient unreserved share quantity rejection.');
+        } catch (PaperOrderRejectedException) {
+            $this->assertSame(3, $pos->fresh()->reserved_quantity);
+        }
+
+        // Cancel LIMIT SELL and execute full MARKET exit cleanly
+        $engine->cancelOrder($pendingSell->fresh());
+        $this->assertSame(0, $pos->fresh()->reserved_quantity);
+
+        $inst->update(['last_price' => 89.5000]);
+        $engine->placeOrder($portfolio->fresh(), [
+            'instrument_id' => $inst->id,
+            'strategy_id' => $strategy->id,
+            'side' => OrderSide::Sell->value,
+            'order_type' => OrderType::Market->value,
+            'trading_style' => TradingStyle::Intraday->value,
+            'quantity' => 5,
+            'exit_reason' => 'TARGET',
+            'idempotency_key' => 'mysql-sell-mkt-1',
+        ]);
+
+        $finalPortfolio = $portfolio->fresh();
+        $trade = PaperTrade::query()->where('portfolio_id', $finalPortfolio->id)->firstOrFail();
+        $this->assertSame($buy->id, $trade->buy_order_allocations[0]['buy_order_id']);
+        $this->assertEqualsWithDelta(
+            DecimalMath::add((float) $finalPortfolio->starting_capital, (float) $finalPortfolio->realised_pnl),
+            (float) $finalPortfolio->available_cash,
+            0.001
+        );
     }
 }
