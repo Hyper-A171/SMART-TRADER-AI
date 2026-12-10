@@ -122,7 +122,7 @@ class ManualPaperTradingEngine
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id);
+            $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id, $lockedPortfolio);
             $requestedPrice = $orderType === OrderType::Limit && $limitPrice !== null
                 ? $limitPrice
                 : $marketPrice;
@@ -176,6 +176,8 @@ class ManualPaperTradingEngine
                     'strategy_id' => $strategyId,
                     'idempotency_key' => $idempotencyKey,
                     'execution_mode' => 'PAPER',
+                    'data_mode' => $lockedPortfolio->data_mode ?: 'DEMO',
+                    'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
                     'side' => $side->value,
                     'order_type' => $orderType->value,
                     'trading_style' => $style->value,
@@ -397,7 +399,7 @@ class ManualPaperTradingEngine
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            $marketPrice = $overrideMarketPrice ?? $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id);
+            $marketPrice = $overrideMarketPrice ?? $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id, $lockedPortfolio);
             $limitPrice = (float) $lockedOrder->limit_price;
             $side = $lockedOrder->side;
             $style = $lockedOrder->trading_style;
@@ -557,6 +559,8 @@ class ManualPaperTradingEngine
             'strategy_id' => $strategyId,
             'idempotency_key' => $idempotencyKey,
             'execution_mode' => 'PAPER',
+            'data_mode' => $portfolio->data_mode ?: 'DEMO',
+            'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
             'side' => $side->value,
             'order_type' => OrderType::Limit->value,
             'trading_style' => $style->value,
@@ -631,6 +635,8 @@ class ManualPaperTradingEngine
             'strategy_id' => $strategyId,
             'idempotency_key' => $idempotencyKey,
             'execution_mode' => 'PAPER',
+            'data_mode' => $portfolio->data_mode ?: 'DEMO',
+            'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
             'side' => OrderSide::Buy->value,
             'order_type' => $orderType->value,
             'trading_style' => $style->value,
@@ -718,7 +724,7 @@ class ManualPaperTradingEngine
         }
         $order->save();
 
-        $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id);
+        $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id, $portfolio);
 
         if ($openPosition !== null) {
             $newQuantity = $openPosition->quantity + $fillQuantity;
@@ -754,6 +760,8 @@ class ManualPaperTradingEngine
                 'realised_pnl' => 0.0000,
                 'total_charges' => $totalCharges,
                 'status' => PositionStatus::Open->value,
+                'data_mode' => $portfolio->data_mode ?: 'DEMO',
+                'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
                 'opened_at' => $now,
             ]);
         }
@@ -823,6 +831,8 @@ class ManualPaperTradingEngine
             'strategy_id' => $strategyId,
             'idempotency_key' => $idempotencyKey,
             'execution_mode' => 'PAPER',
+            'data_mode' => $portfolio->data_mode ?: 'DEMO',
+            'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
             'side' => OrderSide::Sell->value,
             'order_type' => $orderType->value,
             'trading_style' => $style->value,
@@ -951,12 +961,14 @@ class ManualPaperTradingEngine
             'return_pct' => $returnPct,
             'holding_seconds' => $holdingSeconds,
             'exit_reason' => $exitReason,
+            'data_mode' => $portfolio->data_mode ?: 'DEMO',
+            'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
             'entered_at' => $openPosition->opened_at,
             'exited_at' => $now,
         ]);
 
         $remainingQty = $openPosition->quantity - $sellQty;
-        $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id);
+        $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id, $portfolio);
 
         $openPosition->realised_pnl = DecimalMath::add((float) $openPosition->realised_pnl, $netPnl);
         if ($remainingQty <= 0) {
@@ -1026,17 +1038,31 @@ class ManualPaperTradingEngine
      */
     private function computeFifoBuyAllocations(PaperPosition $position, int $sellQty): array
     {
-        $openedAtWindow = $position->opened_at->copy()->subSecond();
+        $positionOrderIds = TradeDecisionLog::query()
+            ->where('position_id', $position->id)
+            ->whereIn('event_type', ['ORDER_FILLED', 'ORDER_PARTIALLY_FILLED'])
+            ->where('decision', 'EXECUTED')
+            ->whereNotNull('order_id')
+            ->pluck('order_id')
+            ->unique()
+            ->all();
 
-        $buyOrders = PaperOrder::query()
-            ->where('portfolio_id', $position->portfolio_id)
-            ->where('instrument_id', $position->instrument_id)
-            ->where('trading_style', $position->trading_style->value)
-            ->where('side', OrderSide::Buy->value)
-            ->where('filled_quantity', '>', 0)
-            ->where('placed_at', '>=', $openedAtWindow)
-            ->orderBy('id')
-            ->get();
+        $buyOrders = $positionOrderIds !== []
+            ? PaperOrder::query()
+                ->whereIn('id', $positionOrderIds)
+                ->where('side', OrderSide::Buy->value)
+                ->where('filled_quantity', '>', 0)
+                ->orderBy('id')
+                ->get()
+            : PaperOrder::query()
+                ->where('portfolio_id', $position->portfolio_id)
+                ->where('instrument_id', $position->instrument_id)
+                ->where('trading_style', $position->trading_style->value)
+                ->where('side', OrderSide::Buy->value)
+                ->where('filled_quantity', '>', 0)
+                ->where('placed_at', '>=', $position->opened_at->copy()->subSecond())
+                ->orderBy('id')
+                ->get();
 
         if ($buyOrders->isEmpty()) {
             return [];

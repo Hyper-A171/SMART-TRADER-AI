@@ -60,6 +60,12 @@
                    href="{{ route('learning.index') }}">Self-Learning &amp; Alerts</a>
                 <a class="nav-link {{ request()->routeIs('automation.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
                    href="{{ route('automation.logs') }}">Agent Logs</a>
+                <a class="nav-link {{ request()->routeIs('tradingview.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                   href="{{ route('tradingview.index') }}">TradingView</a>
+                @if (Auth::user()?->isAdmin())
+                    <a class="nav-link {{ request()->routeIs('market-data.connections*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                       href="{{ route('market-data.connections') }}">Market Data</a>
+                @endif
             </div>
         @endauth
         <div class="d-flex align-items-center gap-3 ms-auto">

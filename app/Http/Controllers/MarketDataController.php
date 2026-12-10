@@ -4,17 +4,22 @@ namespace App\Http\Controllers;
 
 use App\Models\Instrument;
 use App\Services\MarketData\MarketDataService;
+use App\Services\Trading\VirtualPortfolioService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\Rule;
 use InvalidArgumentException;
 
 class MarketDataController extends Controller
 {
-    public function candles(Request $request, MarketDataService $marketDataService): JsonResponse
-    {
+    public function candles(
+        Request $request,
+        MarketDataService $marketDataService,
+        VirtualPortfolioService $portfolioService,
+    ): JsonResponse {
         $validated = $request->validate([
             'instrument_id' => ['required', 'integer', 'exists:instruments,id'],
             'timeframe' => ['nullable', 'string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
@@ -24,9 +29,17 @@ class MarketDataController extends Controller
         $instrument = Instrument::query()->findOrFail((int) $validated['instrument_id']);
         $timeframe = $validated['timeframe'] ?? '1d';
         $limit = (int) ($validated['limit'] ?? 90);
+        $user = Auth::user();
+        $onlyDemo = null;
+        if ($user !== null) {
+            $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
+            if ($portfolio->data_mode === 'LIVE_MARKET_PAPER') {
+                $onlyDemo = false;
+            }
+        }
 
         return response()->json(
-            $marketDataService->buildChartAndIndicatorPayload($instrument, $timeframe, $limit)
+            $marketDataService->buildChartAndIndicatorPayload($instrument, $timeframe, $limit, $onlyDemo)
         );
     }
 

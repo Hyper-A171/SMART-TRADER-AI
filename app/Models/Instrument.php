@@ -11,9 +11,12 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 #[Fillable([
     'symbol',
     'exchange',
+    'provider_code',
+    'provider_instrument_id',
     'name',
     'isin',
     'series',
+    'instrument_type',
     'sector',
     'lot_size',
     'tick_size',
@@ -22,7 +25,9 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
     'is_watchlist',
     'is_active',
     'is_demo_data',
+    'data_source',
     'price_updated_at',
+    'last_synced_at',
 ])]
 class Instrument extends Model
 {
@@ -42,6 +47,7 @@ class Instrument extends Model
             'is_active' => 'boolean',
             'is_demo_data' => 'boolean',
             'price_updated_at' => 'datetime',
+            'last_synced_at' => 'datetime',
         ];
     }
 

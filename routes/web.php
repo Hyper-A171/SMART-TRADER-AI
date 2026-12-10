@@ -4,9 +4,11 @@ use App\Http\Controllers\AuthController;
 use App\Http\Controllers\AutomationController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\LearningController;
+use App\Http\Controllers\MarketDataConnectionController;
 use App\Http\Controllers\MarketDataController;
 use App\Http\Controllers\PaperOrderController;
 use App\Http\Controllers\StrategyBacktestController;
+use App\Http\Controllers\TradingViewIntegrationController;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Route;
 
@@ -97,12 +99,32 @@ Route::middleware('auth')->group(function (): void {
     Route::post('/automation/simulation-mode', [AutomationController::class, 'updateSimulationMode'])
         ->middleware('throttle:automation')
         ->name('automation.simulation-mode');
+    Route::post('/automation/live-paper-portfolio', [AutomationController::class, 'createLiveMarketPaperPortfolio'])
+        ->middleware('throttle:automation')
+        ->name('automation.live-paper-portfolio');
     Route::post('/automation/global-emergency-stop', [AutomationController::class, 'globalEmergencyStop'])
         ->middleware('throttle:automation')
         ->name('automation.global-emergency-stop');
     Route::post('/automation/global-emergency-clear', [AutomationController::class, 'clearGlobalEmergencyStop'])
         ->middleware('throttle:automation')
         ->name('automation.global-emergency-clear');
+
+    // Market Data Connection Center (Admin-only for provider mutations)
+    Route::get('/market-data/connections', [MarketDataConnectionController::class, 'index'])->name('market-data.connections');
+    Route::post('/market-data/connections/save', [MarketDataConnectionController::class, 'saveSettings'])->name('market-data.connections.save');
+    Route::get('/market-data/oauth/redirect', [MarketDataConnectionController::class, 'redirectOAuth'])->name('market-data.oauth.redirect');
+    Route::get('/market-data/oauth/callback', [MarketDataConnectionController::class, 'handleOAuthCallback'])->name('market-data.oauth.callback');
+    Route::post('/market-data/connections/disconnect', [MarketDataConnectionController::class, 'disconnect'])->name('market-data.connections.disconnect');
+    Route::post('/market-data/connections/test', [MarketDataConnectionController::class, 'testConnection'])->name('market-data.connections.test');
+    Route::post('/market-data/connections/sync-instruments', [MarketDataConnectionController::class, 'syncInstruments'])->name('market-data.connections.sync-instruments');
+    Route::post('/market-data/connections/backfill', [MarketDataConnectionController::class, 'backfill'])->name('market-data.connections.backfill');
+    Route::post('/market-data/connections/refresh-quotes', [MarketDataConnectionController::class, 'refreshQuotes'])->name('market-data.connections.refresh-quotes');
+    Route::post('/market-data/watchlist/{instrument}/toggle', [MarketDataConnectionController::class, 'toggleWatchlist'])->name('market-data.watchlist.toggle');
+
+    // TradingView Integration Center & Audit Logs
+    Route::get('/tradingview', [TradingViewIntegrationController::class, 'index'])->name('tradingview.index');
+    Route::post('/tradingview/settings', [TradingViewIntegrationController::class, 'updateSettings'])->name('tradingview.settings');
+    Route::post('/tradingview/test-webhook', [TradingViewIntegrationController::class, 'sendTestWebhook'])->name('tradingview.test-webhook');
 
     Route::get('/learning', [LearningController::class, 'index'])->name('learning.index');
     Route::post('/learning/investigate-pending', [LearningController::class, 'investigatePending'])

@@ -192,20 +192,24 @@ class AutomationController extends Controller
         MarketDataService $marketDataService,
     ): RedirectResponse {
         $validated = $request->validate([
-            'data_mode' => ['required', 'string', Rule::in(['DEMO', 'HISTORICAL_REPLAY'])],
+            'data_mode' => ['required', 'string', Rule::in(['DEMO', 'HISTORICAL_REPLAY', 'LIVE_MARKET_PAPER'])],
             'replay_cursor_at' => ['nullable', 'date'],
             'advance_replay' => ['nullable', 'boolean'],
             'timeframe' => ['nullable', 'string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
         ]);
 
         $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
-        $portfolio->data_mode = $validated['data_mode'];
+
+        try {
+            $portfolio = $portfolioService->switchPortfolioDataMode($portfolio, $validated['data_mode']);
+        } catch (InvalidArgumentException $e) {
+            return back()->withErrors(['automation' => $e->getMessage()]);
+        }
 
         if (! empty($validated['replay_cursor_at'])) {
             $portfolio->replay_cursor_at = Carbon::parse((string) $validated['replay_cursor_at'], (string) config('trading.timezone', 'Asia/Kolkata'));
+            $portfolio->save();
         }
-
-        $portfolio->save();
 
         if (! empty($validated['advance_replay']) && $portfolio->data_mode === 'HISTORICAL_REPLAY') {
             $marketDataService->advanceReplayClock($portfolio, $validated['timeframe'] ?? '15m');
@@ -216,6 +220,20 @@ class AutomationController extends Controller
             $portfolio->data_mode,
             $portfolio->replay_cursor_at ? ' (Clock: '.$portfolio->replay_cursor_at->format('Y-m-d H:i').' IST)' : ''
         ));
+    }
+
+    public function createLiveMarketPaperPortfolio(VirtualPortfolioService $portfolioService): RedirectResponse
+    {
+        $user = Auth::user();
+        $livePortfolio = $portfolioService->getOrCreateLiveMarketPaperPortfolio($user);
+
+        // Make this portfolio active cleanly while keeping existing DEMO portfolio records intact in database.
+        $user->paperPortfolios()
+            ->where('id', '!=', $livePortfolio->id)
+            ->update(['is_active' => false]);
+        $livePortfolio->update(['is_active' => true]);
+
+        return back()->with('status', sprintf('Switched to isolated LIVE_MARKET_PAPER portfolio #%d (real-money execution remains disabled).', $livePortfolio->id));
     }
 
     public function globalEmergencyStop(

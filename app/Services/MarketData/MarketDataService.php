@@ -15,13 +15,14 @@ use InvalidArgumentException;
 
 class MarketDataService
 {
-    public const SUPPORTED_TIMEFRAMES = ['5m', '15m', '1h', '1d'];
+    public const SUPPORTED_TIMEFRAMES = ['1m', '5m', '15m', '1h', '1d'];
 
-    public const SUPPORTED_DATA_MODES = ['DEMO', 'HISTORICAL_REPLAY', 'LIVE'];
+    public const SUPPORTED_DATA_MODES = ['DEMO', 'HISTORICAL_REPLAY', 'LIVE_MARKET_PAPER', 'LIVE'];
 
     public function __construct(
         private readonly TechnicalIndicatorService $indicatorService,
         private readonly StatisticsMathService $statsService,
+        private readonly ExchangeCalendarService $calendarService,
     ) {}
 
     /**
@@ -125,8 +126,8 @@ class MarketDataService
             foreach (array_chunk($rowsToUpsert, 250) as $chunk) {
                 MarketCandle::query()->upsert(
                     $chunk,
-                    ['instrument_id', 'timeframe', 'candle_time'],
-                    ['open', 'high', 'low', 'close', 'volume', 'source', 'is_demo', 'updated_at']
+                    ['instrument_id', 'timeframe', 'candle_time', 'is_demo', 'source'],
+                    ['open', 'high', 'low', 'close', 'volume', 'updated_at']
                 );
             }
 
@@ -212,8 +213,8 @@ class MarketDataService
 
         MarketCandle::query()->upsert(
             $rows,
-            ['instrument_id', 'timeframe', 'candle_time'],
-            ['open', 'high', 'low', 'close', 'volume', 'source', 'is_demo', 'updated_at']
+            ['instrument_id', 'timeframe', 'candle_time', 'is_demo', 'source'],
+            ['open', 'high', 'low', 'close', 'volume', 'updated_at']
         );
 
         return count($rows);
@@ -244,6 +245,8 @@ class MarketDataService
         if ($onlyDemo !== null) {
             $query->where('is_demo', $onlyDemo);
         }
+
+        $query->where('is_completed', true);
 
         return $query
             ->orderByDesc('candle_time')
@@ -286,10 +289,24 @@ class MarketDataService
             return [
                 'ok' => false,
                 'rejection_code' => 'STRATEGY_NOT_ELIGIBLE',
-                'reason' => 'Live NSE data mode is disabled in Phase P1 (planned for Phase P2). Switch portfolio to DEMO or HISTORICAL_REPLAY.',
+                'reason' => 'Live broker mode is permanently disabled (PAPER_ONLY). Use DEMO, HISTORICAL_REPLAY, or LIVE_MARKET_PAPER.',
                 'data_mode' => $mode,
                 'data_source' => null,
                 'is_demo' => false,
+                'candles' => [],
+                'latest_candle_time' => null,
+                'latest_price' => null,
+            ];
+        }
+
+        if ($mode === 'LIVE_MARKET_PAPER' && ! $instrument->provider_instrument_id) {
+            return [
+                'ok' => false,
+                'rejection_code' => 'SYMBOL_MAPPING_MISSING',
+                'reason' => sprintf('Instrument %s has no authorized provider mapping for LIVE_MARKET_PAPER mode.', $instrument->symbol),
+                'data_mode' => $mode,
+                'data_source' => null,
+                'is_demo' => (bool) $instrument->is_demo_data,
                 'candles' => [],
                 'latest_candle_time' => null,
                 'latest_price' => null,
@@ -311,13 +328,22 @@ class MarketDataService
         };
 
         $onlyDemo = null;
-        if (! $instrument->is_demo_data) {
-            // Never silently mix or substitute demo candles onto non-demo / genuine CSV instruments.
+        if ($mode === 'LIVE_MARKET_PAPER' || ! $instrument->is_demo_data) {
+            // Never silently mix or substitute demo candles onto non-demo / genuine instruments or LIVE_MARKET_PAPER portfolios.
             $onlyDemo = false;
         }
 
-        $limit = max(120, $minBars + 20);
-        $candleCollection = $this->getCandles($instrument, $timeframe, $limit, $effectiveAsOf, $onlyDemo);
+        $limit = max(120, $minBars + 25);
+        $rawCollection = $this->getCandles($instrument, $timeframe, $limit, $effectiveAsOf, $onlyDemo);
+
+        // Strictly exclude any candle whose bar period has not yet completed at $effectiveAsOf.
+        $candleCollection = $rawCollection->filter(fn (MarketCandle $c): bool => $this->calendarService->isCandleCompleted(
+            candleTime: $c->candle_time,
+            timeframe: $timeframe,
+            asOf: $effectiveAsOf,
+            candleEndTime: $c->candle_end_time,
+            isDemo: (bool) $c->is_demo,
+        ))->values();
 
         if ($candleCollection->isEmpty()) {
             return [
@@ -481,13 +507,14 @@ class MarketDataService
         Instrument $instrument,
         string $timeframe = '1d',
         int $limit = 120,
+        ?bool $onlyDemo = null,
     ): array {
         $this->assertValidTimeframe($timeframe);
 
-        $candles = $this->getCandles($instrument, $timeframe, $limit);
-        if ($candles->isEmpty()) {
+        $candles = $this->getCandles($instrument, $timeframe, $limit, null, $onlyDemo);
+        if ($candles->isEmpty() && $onlyDemo !== false) {
             $this->seedDemoCandles($instrument, $timeframe, 90);
-            $candles = $this->getCandles($instrument, $timeframe, $limit);
+            $candles = $this->getCandles($instrument, $timeframe, $limit, null, $onlyDemo);
         }
 
         $candleList = $candles->map(fn (MarketCandle $c): array => [

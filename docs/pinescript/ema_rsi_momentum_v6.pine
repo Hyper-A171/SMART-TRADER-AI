@@ -1,0 +1,51 @@
+//@version=6
+// Smart Trader AI — Confirmed Non-Repainting EMA 9/21 + RSI Momentum Alert Reference
+// Matches: EMA_RSI_MOMENTUM (NSE Equities)
+// Note: Requires TradingView Paid Plan (Essential / Plus / Premium) for Webhook Alerts.
+// Parity Note: TradingView ta.vwap resets by exchange session on intraday timeframes while Smart Trader AI
+// uses 20-bar rolling VWAP on 1d daily charts. Tiny Wilder RMA seed differences vs SMA-seeded RSI/ATR
+// may cause minor divergence on edge threshold bars — internal Laravel cross-validation adjudicates every signal.
+
+strategy("Smart Trader AI — EMA 9/21 + RSI Momentum [NSE v6]", overlay = true, process_orders_on_close = true)
+
+// --- Inputs (Match TradingStrategySeeder defaults) ---
+emaFastLen   = input.int(9, "EMA Fast", minval = 2, maxval = 100)
+emaSlowLen   = input.int(21, "EMA Slow", minval = 3, maxval = 200)
+rsiLen       = input.int(14, "RSI Period", minval = 2, maxval = 50)
+rsiMin       = input.float(50.0, "RSI Min", minval = 1.0, maxval = 98.0)
+rsiMax       = input.float(70.0, "RSI Max", minval = 2.0, maxval = 99.0)
+atrLen       = input.int(14, "ATR Period", minval = 2, maxval = 50)
+atrSlMult    = input.float(1.5, "ATR Stop-Loss Multiplier", minval = 0.2, maxval = 10.0)
+rewardRatio  = input.float(2.0, "Risk/Reward Ratio", minval = 0.5, maxval = 10.0)
+webhookSec   = input.string("REPLACE_WITH_CONFIGURED_WEBHOOK_SECRET", "Webhook Secret (Native Auth)", confirm = true)
+
+// --- Indicators ---
+emaFast = ta.ema(close, emaFastLen)
+emaSlow = ta.ema(close, emaSlowLen)
+rsiVal  = ta.rsi(close, rsiLen)
+vwapVal = ta.vwap(hlc3)
+atrVal  = ta.atr(atrLen)
+
+plot(emaFast, "EMA Fast", color = color.blue)
+plot(emaSlow, "EMA Slow", color = color.orange)
+plot(vwapVal, "Session VWAP", color = color.teal)
+
+// --- Strictly Non-Repainting Confirmed Bar Evaluation ---
+isConfirmed = barstate.isconfirmed
+buyTrigger  = isConfirmed and (emaFast > emaSlow) and (rsiVal >= rsiMin and rsiVal <= rsiMax) and (close >= vwapVal)
+sellTrigger = isConfirmed and ((emaFast < emaSlow) or (rsiVal > 75.0))
+
+riskDist   = math.max(close * 0.008, nz(atrVal, close * 0.012)) * atrSlMult
+stopLoss   = math.round(math.max(0.05, close - riskDist), 2)
+targetPx   = math.round(close + (riskDist * rewardRatio), 2)
+
+tfLabel = timeframe.period == "D" ? "1d" : timeframe.period == "60" ? "1h" : timeframe.period + "m"
+eventId = "tv-" + syminfo.ticker + "-" + tfLabel + "-" + str.tostring(time)
+
+if buyTrigger
+    payloadBuy = '{"schema_version":"1.0","secret":"' + webhookSec + '","event_id":"' + eventId + '-BUY","symbol":"' + syminfo.ticker + '","exchange":"NSE","strategy_code":"EMA_RSI_MOMENTUM","timeframe":"' + tfLabel + '","action":"BUY","signal_price":' + str.tostring(close) + ',"proposed_stop_loss":' + str.tostring(stopLoss) + ',"proposed_target":' + str.tostring(targetPx) + ',"candle_timestamp":"' + str.format("{0,date,yyyy-MM-dd HH:mm:ss}", time) + '","alert_timestamp":"' + str.format("{0,date,yyyy-MM-dd HH:mm:ss}", timenow) + '"}'
+    alert(payloadBuy, alert.freq_once_per_bar_close)
+
+if sellTrigger
+    payloadSell = '{"schema_version":"1.0","secret":"' + webhookSec + '","event_id":"' + eventId + '-SELL","symbol":"' + syminfo.ticker + '","exchange":"NSE","strategy_code":"EMA_RSI_MOMENTUM","timeframe":"' + tfLabel + '","action":"SELL","signal_price":' + str.tostring(close) + ',"candle_timestamp":"' + str.format("{0,date,yyyy-MM-dd HH:mm:ss}", time) + '","alert_timestamp":"' + str.format("{0,date,yyyy-MM-dd HH:mm:ss}", timenow) + '"}'
+    alert(payloadSell, alert.freq_once_per_bar_close)

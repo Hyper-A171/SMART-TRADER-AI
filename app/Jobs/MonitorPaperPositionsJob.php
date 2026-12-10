@@ -61,6 +61,7 @@ class MonitorPaperPositionsJob implements ShouldBeUnique, ShouldQueue
         $asOf = $this->asOfIso !== null ? Carbon::parse($this->asOfIso) : null;
 
         $automatedTrading->monitorOpenPositionsAndLimitOrders($portfolio, $asOf, $this->runUuid);
+        $automatedTrading->processQueuedNextSessionSignals($portfolio->fresh(), $asOf, $this->runUuid);
 
         if ($this->includeIntradaySquareOff) {
             $automatedTrading->squareOffIntradayPositions($portfolio->fresh(), $asOf, $this->runUuid);

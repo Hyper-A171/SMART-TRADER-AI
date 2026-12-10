@@ -14,6 +14,7 @@ use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
 use App\Models\User;
 use App\Services\MarketData\ExchangeCalendarService;
+use App\Services\MarketData\MarketDataHealthService;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -27,6 +28,7 @@ class AutomationControlService
         private readonly VirtualPortfolioService $portfolioService,
         private readonly ExchangeCalendarService $calendarService,
         private readonly RiskManagementService $riskService,
+        private readonly MarketDataHealthService $healthService,
     ) {}
 
     public function isGlobalEmergencyStopped(): bool
@@ -431,10 +433,19 @@ class AutomationControlService
         };
 
         $dataSource = $latestDataLog?->data_source
-            ?? ($portfolio->data_mode === 'HISTORICAL_REPLAY' ? 'historical_replay_store' : 'demo_simulated');
+            ?? ($portfolio->data_mode === 'LIVE_MARKET_PAPER'
+                ? (string) config('trading.market_data.primary_provider', 'upstox')
+                : ($portfolio->data_mode === 'HISTORICAL_REPLAY' ? 'historical_replay_store' : 'demo_simulated'));
+
+        $providerHealth = $this->healthService->getHealthSnapshot();
+
+        if (strtoupper((string) $portfolio->data_mode) === 'LIVE_MARKET_PAPER' && ! ($providerHealth['is_usable'] ?? false)) {
+            $agentStatus = 'DATA_UNAVAILABLE';
+        }
 
         return [
             'agent_status' => $agentStatus,
+            'provider_health' => $providerHealth,
             'automation_enabled' => (bool) $portfolio->automation_enabled,
             'automation_paused' => (bool) $portfolio->automation_paused,
             'pause_reason' => $portfolio->automation_pause_reason,

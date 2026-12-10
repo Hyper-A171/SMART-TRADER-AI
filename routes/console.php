@@ -23,7 +23,7 @@ Schedule::command('trading:run-automation --timeframe=15m')
     ->name('nse-paper-scanner-15m');
 
 Schedule::command('trading:run-automation --timeframe=1d')
-    ->dailyAt((string) config('trading.automation.daily_scan_time_ist', '15:25'))
+    ->dailyAt((string) config('trading.automation.daily_scan_time_ist', '15:40'))
     ->timezone($timezone)
     ->withoutOverlapping(5)
     ->name('nse-paper-scanner-1d');

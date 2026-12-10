@@ -27,6 +27,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
     'realised_pnl',
     'total_charges',
     'status',
+    'data_mode',
+    'data_source',
     'opened_at',
     'closed_at',
 ])]

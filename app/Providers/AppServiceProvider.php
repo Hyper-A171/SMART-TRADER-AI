@@ -107,6 +107,14 @@ class AppServiceProvider extends ServiceProvider
                 ->response(fn () => response()->json(['error' => 'Status polling rate limit exceeded.'], 429));
         });
 
+        RateLimiter::for('tradingview-webhook', function (Request $request): Limit {
+            $max = (int) config('trading.rate_limits.tradingview_webhook_per_minute', 60);
+
+            return Limit::perMinute($max)
+                ->by((string) $request->ip())
+                ->response(fn () => response()->json(['error' => 'TradingView webhook rate limit exceeded.'], 429));
+        });
+
         RateLimiter::for('webhooks', function (Request $request): Limit {
             return Limit::perMinute(60)->by((string) $request->ip());
         });

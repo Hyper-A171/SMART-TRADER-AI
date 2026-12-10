@@ -11,13 +11,20 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'instrument_id',
     'timeframe',
     'candle_time',
+    'candle_end_time',
     'open',
     'high',
     'low',
     'close',
     'volume',
     'source',
+    'provider',
     'is_demo',
+    'is_completed',
+    'is_adjusted',
+    'adjustment_factor',
+    'quality_status',
+    'ingested_at',
 ])]
 class MarketCandle extends Model
 {
@@ -30,12 +37,17 @@ class MarketCandle extends Model
     {
         return [
             'candle_time' => 'datetime',
+            'candle_end_time' => 'datetime',
             'open' => 'decimal:4',
             'high' => 'decimal:4',
             'low' => 'decimal:4',
             'close' => 'decimal:4',
             'volume' => 'integer',
             'is_demo' => 'boolean',
+            'is_completed' => 'boolean',
+            'is_adjusted' => 'boolean',
+            'adjustment_factor' => 'decimal:6',
+            'ingested_at' => 'datetime',
         ];
     }
 

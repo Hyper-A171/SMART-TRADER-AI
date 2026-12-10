@@ -5,6 +5,8 @@ namespace App\Http\Controllers;
 use App\Enums\PositionStatus;
 use App\Models\AutomationLog;
 use App\Models\Instrument;
+use App\Models\MarketQuote;
+use App\Services\MarketData\MarketDataHealthService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Trading\AutomationControlService;
 use App\Services\Trading\VirtualPortfolioService;
@@ -19,6 +21,7 @@ class DashboardController extends Controller
         VirtualPortfolioService $portfolioService,
         MarketDataService $marketDataService,
         AutomationControlService $controlService,
+        MarketDataHealthService $healthService,
     ): View {
         $user = Auth::user();
         $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
@@ -30,8 +33,8 @@ class DashboardController extends Controller
             ->watchlist()
             ->orderBy('symbol')
             ->get()
-            ->map(function (Instrument $instrument) use ($portfolioService, $user): Instrument {
-                $instrument->setAttribute('last_price', $portfolioService->resolveMarketPrice($instrument, $user->id));
+            ->map(function (Instrument $instrument) use ($portfolioService, $user, $portfolio): Instrument {
+                $instrument->setAttribute('last_price', $portfolioService->resolveMarketPrice($instrument, $user->id, $portfolio));
 
                 return $instrument;
             });
@@ -66,11 +69,13 @@ class DashboardController extends Controller
             ? (string) $request->query('timeframe', '1d')
             : '1d';
 
+        $onlyDemo = $portfolio->data_mode === 'LIVE_MARKET_PAPER' ? false : null;
         $chartPayload = $chartInstrument !== null
-            ? $marketDataService->buildChartAndIndicatorPayload($chartInstrument, $chartTimeframe, 90)
+            ? $marketDataService->buildChartAndIndicatorPayload($chartInstrument, $chartTimeframe, 90, $onlyDemo)
             : null;
 
         $agentSnapshot = $controlService->getAgentStatusSnapshot($portfolio);
+        $marketDataHealth = $healthService->getHealthSnapshot();
         $recentAutomationLogs = AutomationLog::query()
             ->with(['instrument', 'strategy'])
             ->where('portfolio_id', $portfolio->id)
@@ -78,10 +83,16 @@ class DashboardController extends Controller
             ->limit(15)
             ->get();
 
+        $latestChartQuote = $chartInstrument !== null
+            ? MarketQuote::query()->where('instrument_id', $chartInstrument->id)->latest('received_at')->first()
+            : null;
+
         return view('dashboard', [
             'portfolio' => $portfolio,
             'summary' => $summary,
             'agentSnapshot' => $agentSnapshot,
+            'marketDataHealth' => $marketDataHealth,
+            'latestChartQuote' => $latestChartQuote,
             'recentAutomationLogs' => $recentAutomationLogs,
             'instruments' => $instruments,
             'openPositions' => $openPositions,

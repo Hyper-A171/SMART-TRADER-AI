@@ -1,0 +1,472 @@
+<?php
+
+namespace App\Services\MarketData;
+
+use App\Models\Instrument;
+use App\Models\MarketCandle;
+use App\Models\MarketDataProviderConnection;
+use App\Models\MarketDataSyncRun;
+use App\Models\MarketQuote;
+use App\Models\User;
+use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+
+class MarketDataIngestionService
+{
+    public function __construct(
+        private readonly MarketDataProviderManager $providerManager,
+        private readonly MarketDataValidationService $validationService,
+    ) {}
+
+    /**
+     * Synchronize NSE EQ instrument master mappings without destroying existing demo histories.
+     * Maps known symbols first and preserves watchlist approval controls.
+     */
+    public function syncInstrumentMaster(
+        MarketDataProviderConnection $connection,
+        ?User $actor = null,
+        bool $seedWatchlistOnly = true,
+    ): MarketDataSyncRun {
+        $started = microtime(true);
+        $startedAt = Carbon::now();
+        $provider = $this->providerManager->provider($connection->provider_code);
+        $res = $provider->getInstrumentMaster($connection, 'NSE');
+
+        if (! $res['ok']) {
+            $connection->increment('api_error_count');
+            $connection->last_error = $res['error'];
+            $connection->save();
+
+            return MarketDataSyncRun::query()->create([
+                'provider_code' => $connection->provider_code,
+                'sync_type' => 'INSTRUMENTS',
+                'status' => 'FAILED',
+                'records_fetched' => 0,
+                'records_upserted' => 0,
+                'records_rejected' => 0,
+                'duration_ms' => (int) round((microtime(true) - $started) * 1000.0),
+                'error_message' => $res['error'],
+                'triggered_by' => $actor?->id,
+                'started_at' => $startedAt,
+                'finished_at' => Carbon::now(),
+            ]);
+        }
+
+        $fetched = count($res['instruments']);
+        $upserted = 0;
+        $now = Carbon::now();
+        $existingBySymbol = Instrument::query()
+            ->where('exchange', 'NSE')
+            ->get()
+            ->keyBy(fn (Instrument $i): string => strtoupper($i->symbol));
+
+        DB::transaction(function () use ($res, $connection, $seedWatchlistOnly, $existingBySymbol, $now, &$upserted): void {
+            foreach ($res['instruments'] as $item) {
+                $symbol = strtoupper((string) $item['symbol']);
+                $existing = $existingBySymbol->get($symbol);
+
+                if ($seedWatchlistOnly && $existing === null) {
+                    continue;
+                }
+
+                if ($existing !== null) {
+                    $existing->update([
+                        'provider_code' => $connection->provider_code,
+                        'provider_instrument_id' => $item['provider_instrument_id'],
+                        'isin' => $item['isin'] ?: $existing->isin,
+                        'instrument_type' => $item['instrument_type'] ?? 'EQ',
+                        'tick_size' => $item['tick_size'] ?? $existing->tick_size,
+                        'lot_size' => $item['lot_size'] ?? $existing->lot_size,
+                        'last_synced_at' => $now,
+                    ]);
+                    $upserted++;
+                } else {
+                    Instrument::query()->create([
+                        'symbol' => $symbol,
+                        'exchange' => 'NSE',
+                        'provider_code' => $connection->provider_code,
+                        'provider_instrument_id' => $item['provider_instrument_id'],
+                        'name' => $item['name'],
+                        'isin' => $item['isin'],
+                        'series' => 'EQ',
+                        'instrument_type' => $item['instrument_type'] ?? 'EQ',
+                        'lot_size' => max(1, (int) ($item['lot_size'] ?? 1)),
+                        'tick_size' => max(0.01, (float) ($item['tick_size'] ?? 0.05)),
+                        'is_watchlist' => false,
+                        'is_active' => true,
+                        'is_demo_data' => false,
+                        'data_source' => $connection->provider_code,
+                        'last_synced_at' => $now,
+                    ]);
+                    $upserted++;
+                }
+            }
+        });
+
+        $connection->last_synced_at = $now;
+        $connection->save();
+
+        return MarketDataSyncRun::query()->create([
+            'provider_code' => $connection->provider_code,
+            'sync_type' => 'INSTRUMENTS',
+            'status' => 'OK',
+            'records_fetched' => $fetched,
+            'records_upserted' => $upserted,
+            'records_rejected' => 0,
+            'duration_ms' => (int) round((microtime(true) - $started) * 1000.0),
+            'summary_json' => ['mapped_existing_only' => $seedWatchlistOnly],
+            'triggered_by' => $actor?->id,
+            'started_at' => $startedAt,
+            'finished_at' => Carbon::now(),
+        ]);
+    }
+
+    /**
+     * Ingest genuine OHLCV historical candles idempotently using source-aware unique constraints
+     * so genuine bars never overwrite synthetic demo bars (and vice versa).
+     */
+    public function syncHistoricalCandles(
+        MarketDataProviderConnection $connection,
+        Instrument $instrument,
+        string $timeframe,
+        Carbon $from,
+        Carbon $to,
+        ?User $actor = null,
+    ): MarketDataSyncRun {
+        $started = microtime(true);
+        $startedAt = Carbon::now();
+
+        if (! $instrument->provider_instrument_id) {
+            $msg = sprintf('Instrument %s has no provider instrument mapping.', $instrument->symbol);
+            $this->validationService->recordQualityIssue($connection->provider_code, $instrument, $timeframe, 'SYMBOL_MAPPING_MISSING', $msg);
+
+            return MarketDataSyncRun::query()->create([
+                'provider_code' => $connection->provider_code,
+                'sync_type' => 'HISTORICAL',
+                'status' => 'FAILED',
+                'timeframe' => $timeframe,
+                'records_fetched' => 0,
+                'records_upserted' => 0,
+                'records_rejected' => 0,
+                'duration_ms' => (int) round((microtime(true) - $started) * 1000.0),
+                'error_message' => $msg,
+                'triggered_by' => $actor?->id,
+                'started_at' => $startedAt,
+                'finished_at' => Carbon::now(),
+            ]);
+        }
+
+        $provider = $this->providerManager->provider($connection->provider_code);
+        $res = $provider->getHistoricalCandles($connection, $instrument->provider_instrument_id, $timeframe, $from, $to);
+
+        if (! $res['ok']) {
+            $connection->increment('api_error_count');
+            if ($res['rejection_code'] === 'TOKEN_EXPIRED') {
+                $connection->connection_status = 'TOKEN_EXPIRED';
+            }
+            $connection->last_error = $res['error'];
+            $connection->save();
+
+            $this->validationService->recordQualityIssue(
+                $connection->provider_code,
+                $instrument,
+                $timeframe,
+                $res['rejection_code'] ?: 'PROVIDER_DISCONNECTED',
+                (string) $res['error']
+            );
+
+            return MarketDataSyncRun::query()->create([
+                'provider_code' => $connection->provider_code,
+                'sync_type' => 'HISTORICAL',
+                'status' => $res['rejection_code'] === 'RATE_LIMIT_EXCEEDED' ? 'RATE_LIMITED' : 'FAILED',
+                'timeframe' => $timeframe,
+                'records_fetched' => 0,
+                'records_upserted' => 0,
+                'records_rejected' => 0,
+                'duration_ms' => (int) round((microtime(true) - $started) * 1000.0),
+                'error_message' => $res['error'],
+                'triggered_by' => $actor?->id,
+                'started_at' => $startedAt,
+                'finished_at' => Carbon::now(),
+            ]);
+        }
+
+        $fetched = count($res['candles']);
+        $validated = $this->validationService->validateCandles($connection->provider_code, $instrument, $timeframe, $res['candles']);
+        $now = Carbon::now();
+        $isDemo = $connection->provider_code === 'demo';
+        $gapsDetected = $this->detectTimestampGaps($validated['valid'], $timeframe);
+
+        $rows = array_map(fn (array $bar): array => [
+            'instrument_id' => $instrument->id,
+            'timeframe' => $timeframe,
+            'candle_time' => $bar['candle_time'],
+            'candle_end_time' => $bar['candle_end_time'],
+            'open' => $bar['open'],
+            'high' => $bar['high'],
+            'low' => $bar['low'],
+            'close' => $bar['close'],
+            'volume' => $bar['volume'],
+            'source' => $connection->provider_code,
+            'provider' => $connection->provider_code,
+            'is_demo' => $isDemo,
+            'is_completed' => $bar['is_completed'],
+            'is_adjusted' => $bar['is_adjusted'],
+            'adjustment_factor' => $bar['adjustment_factor'],
+            'quality_status' => 'VALID',
+            'ingested_at' => $now,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ], $validated['valid']);
+
+        if ($rows !== []) {
+            foreach (array_chunk($rows, 250) as $chunk) {
+                MarketCandle::query()->upsert(
+                    $chunk,
+                    ['instrument_id', 'timeframe', 'candle_time', 'is_demo', 'source'],
+                    ['candle_end_time', 'open', 'high', 'low', 'close', 'volume', 'provider', 'is_completed', 'is_adjusted', 'adjustment_factor', 'quality_status', 'ingested_at', 'updated_at']
+                );
+            }
+
+            $latestBar = end($rows);
+            $connection->last_synced_at = $now;
+            $connection->last_completed_candle_at = Carbon::parse($latestBar['candle_time'], 'Asia/Kolkata');
+            $connection->last_error = null;
+            $connection->save();
+
+            if (! $isDemo && ! $instrument->is_demo_data) {
+                $instrument->update([
+                    'last_price' => $latestBar['close'],
+                    'data_source' => $connection->provider_code,
+                    'price_updated_at' => Carbon::parse($latestBar['candle_time'], 'Asia/Kolkata'),
+                ]);
+            }
+        }
+
+        return MarketDataSyncRun::query()->create([
+            'provider_code' => $connection->provider_code,
+            'sync_type' => 'HISTORICAL',
+            'status' => $validated['rejected'] > 0 ? 'PARTIAL' : 'OK',
+            'timeframe' => $timeframe,
+            'records_fetched' => $fetched,
+            'records_upserted' => count($rows),
+            'records_rejected' => $validated['rejected'],
+            'duration_ms' => (int) round((microtime(true) - $started) * 1000.0),
+            'summary_json' => ['instrument' => $instrument->symbol, 'gaps_detected' => $gapsDetected],
+            'triggered_by' => $actor?->id,
+            'started_at' => $startedAt,
+            'finished_at' => Carbon::now(),
+        ]);
+    }
+
+    /**
+     * Aggregate lower-timeframe (e.g. 1m) completed OHLCV candles into higher timeframes (5m, 15m, 1h)
+     * aligned cleanly to the NSE 09:15 IST session open.
+     *
+     * @param  array<int, array<string, mixed>>  $bars
+     * @return array<int, array<string, mixed>>
+     */
+    public function aggregateBars(array $bars, string $targetTimeframe): array
+    {
+        $bucketMinutes = match ($targetTimeframe) {
+            '5m' => 5,
+            '15m' => 15,
+            '1h' => 60,
+            default => throw new InvalidArgumentException('Aggregation supports 5m, 15m, or 1h target timeframes.'),
+        };
+
+        $tz = 'Asia/Kolkata';
+        $buckets = [];
+
+        foreach ($bars as $bar) {
+            $dt = Carbon::parse((string) $bar['candle_time'], $tz);
+            $sessionOpen = $dt->copy()->setTime(9, 15, 0);
+            $minsSinceOpen = max(0, (int) $sessionOpen->diffInMinutes($dt, false));
+            $bucketIndex = intdiv($minsSinceOpen, $bucketMinutes);
+            $bucketOpen = $sessionOpen->copy()->addMinutes($bucketIndex * $bucketMinutes);
+            $bucketEnd = $bucketOpen->copy()->addMinutes($bucketMinutes);
+            $key = $bucketOpen->format('Y-m-d H:i:s');
+
+            if (! isset($buckets[$key])) {
+                $buckets[$key] = [
+                    'candle_time' => $key,
+                    'candle_end_time' => $bucketEnd->format('Y-m-d H:i:s'),
+                    'open' => (float) $bar['open'],
+                    'high' => (float) $bar['high'],
+                    'low' => (float) $bar['low'],
+                    'close' => (float) $bar['close'],
+                    'volume' => (int) ($bar['volume'] ?? 0),
+                    'is_completed' => $bucketEnd->lessThanOrEqualTo(Carbon::now($tz)),
+                    'is_adjusted' => (bool) ($bar['is_adjusted'] ?? false),
+                    'adjustment_factor' => $bar['adjustment_factor'] ?? null,
+                ];
+            } else {
+                $buckets[$key]['high'] = max($buckets[$key]['high'], (float) $bar['high']);
+                $buckets[$key]['low'] = min($buckets[$key]['low'], (float) $bar['low']);
+                $buckets[$key]['close'] = (float) $bar['close'];
+                $buckets[$key]['volume'] += (int) ($bar['volume'] ?? 0);
+            }
+        }
+
+        return array_values($buckets);
+    }
+
+    /**
+     * Fetch and persist latest authorized market quotes for mapped instruments.
+     *
+     * @param  iterable<int, Instrument>  $instruments
+     */
+    public function syncMarketQuotes(
+        MarketDataProviderConnection $connection,
+        iterable $instruments,
+        ?User $actor = null,
+    ): MarketDataSyncRun {
+        $started = microtime(true);
+        $startedAt = Carbon::now();
+        $mapped = [];
+
+        foreach ($instruments as $inst) {
+            if ($inst->provider_instrument_id) {
+                $mapped[$inst->provider_instrument_id] = $inst;
+            }
+        }
+
+        if ($mapped === []) {
+            return MarketDataSyncRun::query()->create([
+                'provider_code' => $connection->provider_code,
+                'sync_type' => 'QUOTES',
+                'status' => 'FAILED',
+                'duration_ms' => (int) round((microtime(true) - $started) * 1000.0),
+                'error_message' => 'No watchlist instruments have provider mappings.',
+                'triggered_by' => $actor?->id,
+                'started_at' => $startedAt,
+                'finished_at' => Carbon::now(),
+            ]);
+        }
+
+        $provider = $this->providerManager->provider($connection->provider_code);
+        $res = $provider->getMarketQuotes($connection, array_keys($mapped));
+
+        if (! $res['ok']) {
+            $connection->increment('api_error_count');
+            $connection->last_error = $res['error'];
+            if ($res['rejection_code'] === 'TOKEN_EXPIRED') {
+                $connection->connection_status = 'TOKEN_EXPIRED';
+            }
+            $connection->save();
+
+            return MarketDataSyncRun::query()->create([
+                'provider_code' => $connection->provider_code,
+                'sync_type' => 'QUOTES',
+                'status' => $res['rejection_code'] === 'RATE_LIMIT_EXCEEDED' ? 'RATE_LIMITED' : 'FAILED',
+                'duration_ms' => (int) round((microtime(true) - $started) * 1000.0),
+                'error_message' => $res['error'],
+                'triggered_by' => $actor?->id,
+                'started_at' => $startedAt,
+                'finished_at' => Carbon::now(),
+            ]);
+        }
+
+        $now = Carbon::now();
+        $upserted = 0;
+        $rejected = 0;
+        $isDemo = $connection->provider_code === 'demo';
+
+        foreach ($res['quotes'] as $pid => $quote) {
+            $inst = $mapped[$pid] ?? null;
+            if ($inst === null) {
+                continue;
+            }
+
+            $check = $this->validationService->validateQuote($connection->provider_code, $inst, $quote);
+            if (! $check['ok']) {
+                $rejected++;
+
+                continue;
+            }
+
+            $exchTs = ! empty($quote['exchange_timestamp']) ? Carbon::parse((string) $quote['exchange_timestamp']) : null;
+            $provTs = ! empty($quote['provider_timestamp']) ? Carbon::parse((string) $quote['provider_timestamp']) : $now;
+
+            MarketQuote::query()->updateOrCreate(
+                [
+                    'instrument_id' => $inst->id,
+                    'provider_code' => $connection->provider_code,
+                ],
+                [
+                    'data_source' => $connection->provider_code,
+                    'last_price' => round((float) $quote['last_price'], 4),
+                    'open_price' => $quote['open_price'],
+                    'high_price' => $quote['high_price'],
+                    'low_price' => $quote['low_price'],
+                    'close_price' => $quote['close_price'],
+                    'volume' => (int) ($quote['volume'] ?? 0),
+                    'bid_price' => $quote['bid_price'],
+                    'ask_price' => $quote['ask_price'],
+                    'bid_qty' => $quote['bid_qty'],
+                    'ask_qty' => $quote['ask_qty'],
+                    'market_status' => (string) ($quote['market_status'] ?? 'OPEN'),
+                    'freshness_status' => $check['freshness_status'],
+                    'exchange_timestamp' => $exchTs,
+                    'provider_timestamp' => $provTs,
+                    'received_at' => $now,
+                    'is_demo' => $isDemo,
+                ]
+            );
+            $upserted++;
+        }
+
+        $latency = (int) round((microtime(true) - $started) * 1000.0);
+        $connection->last_quote_at = $now;
+        $connection->last_latency_ms = $latency;
+        $connection->last_error = null;
+        $connection->save();
+
+        return MarketDataSyncRun::query()->create([
+            'provider_code' => $connection->provider_code,
+            'sync_type' => 'QUOTES',
+            'status' => $rejected > 0 ? 'PARTIAL' : 'OK',
+            'records_fetched' => count($res['quotes']),
+            'records_upserted' => $upserted,
+            'records_rejected' => $rejected,
+            'duration_ms' => $latency,
+            'triggered_by' => $actor?->id,
+            'started_at' => $startedAt,
+            'finished_at' => Carbon::now(),
+        ]);
+    }
+
+    /**
+     * @param  array<int, array<string, mixed>>  $validBars
+     */
+    private function detectTimestampGaps(array $validBars, string $timeframe): int
+    {
+        if (count($validBars) < 2) {
+            return 0;
+        }
+
+        $expectedMinutes = match ($timeframe) {
+            '1m' => 1,
+            '5m' => 5,
+            '15m' => 15,
+            '1h' => 60,
+            default => null,
+        };
+
+        if ($expectedMinutes === null) {
+            return 0;
+        }
+
+        $gaps = 0;
+        for ($i = 1; $i < count($validBars); $i++) {
+            $prev = Carbon::parse($validBars[$i - 1]['candle_time'], 'Asia/Kolkata');
+            $curr = Carbon::parse($validBars[$i]['candle_time'], 'Asia/Kolkata');
+            if ($prev->isSameDay($curr) && (int) $prev->diffInMinutes($curr, false) > $expectedMinutes) {
+                $gaps++;
+            }
+        }
+
+        return $gaps;
+    }
+}

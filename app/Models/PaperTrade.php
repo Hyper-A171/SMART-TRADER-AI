@@ -28,6 +28,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'return_pct',
     'holding_seconds',
     'exit_reason',
+    'data_mode',
+    'data_source',
     'entered_at',
     'exited_at',
 ])]

@@ -4,13 +4,17 @@ namespace App\Services\Trading;
 
 use App\Enums\PositionStatus;
 use App\Models\Instrument;
+use App\Models\MarketQuote;
+use App\Models\PaperOrder;
 use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
+use App\Models\PaperTrade;
 use App\Models\User;
 use App\Models\UserDemoQuote;
 use App\Services\Math\PerformanceMathService;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
 
 class VirtualPortfolioService
 {
@@ -56,6 +60,7 @@ class VirtualPortfolioService
                 'daily_loss_date' => $todayIst,
                 'risk_per_trade_pct' => (float) config('trading.risk_per_trade_pct', 1.00),
                 'max_daily_loss_pct' => (float) config('trading.max_daily_loss_pct', 3.00),
+                'data_mode' => 'DEMO',
                 'is_paper_only' => true,
                 'is_active' => true,
             ]);
@@ -105,8 +110,11 @@ class VirtualPortfolioService
 
             foreach ($openPositions as $position) {
                 $marketPrice = $position->instrument !== null
-                    ? $this->resolveMarketPrice($position->instrument, $locked->user_id)
+                    ? $this->resolveMarketPrice($position->instrument, $locked->user_id, $locked)
                     : (float) $position->current_price;
+                if ($marketPrice <= 0.0) {
+                    $marketPrice = (float) $position->current_price;
+                }
                 $positionUnrealised = $position->calculateUnrealisedPnl($marketPrice);
 
                 $position->current_price = $marketPrice;
@@ -213,10 +221,38 @@ class VirtualPortfolioService
     }
 
     /**
-     * Resolve effective market price, respecting per-user simulated demo overrides only for demo instruments.
+     * Resolve effective market price strictly respecting portfolio execution mode:
+     * - LIVE_MARKET_PAPER reads ONLY fresh genuine MarketQuote rows (never synthetic/demo overrides).
+     * - DEMO / HISTORICAL_REPLAY uses demo overrides when permitted or instrument.last_price.
      */
-    public function resolveMarketPrice(Instrument $instrument, ?int $userId = null): float
-    {
+    public function resolveMarketPrice(
+        Instrument $instrument,
+        ?int $userId = null,
+        ?PaperPortfolio $portfolio = null,
+    ): float {
+        if ($portfolio !== null && strtoupper((string) $portfolio->data_mode) === 'LIVE_MARKET_PAPER') {
+            if (! $instrument->provider_instrument_id) {
+                return 0.0;
+            }
+
+            $quote = MarketQuote::query()
+                ->where('instrument_id', $instrument->id)
+                ->where('is_demo', false)
+                ->latest('received_at')
+                ->first();
+
+            if ($quote === null || in_array($quote->freshness_status, ['STALE', 'DISCONNECTED', 'UNAVAILABLE'], true)) {
+                return 0.0;
+            }
+
+            $maxQuoteAgeSec = (int) config('trading.market_data.max_quote_age_seconds', 120);
+            if ($quote->received_at !== null && $quote->received_at->lt(Carbon::now()->subSeconds($maxQuoteAgeSec))) {
+                return 0.0;
+            }
+
+            return round((float) $quote->last_price, 4);
+        }
+
         if (
             $userId !== null
             && $instrument->is_demo_data
@@ -233,5 +269,84 @@ class VirtualPortfolioService
         }
 
         return round((float) ($instrument->last_price ?? 0.0), 4);
+    }
+
+    /**
+     * Safely switch portfolio execution mode without contaminating existing DEMO vs LIVE_MARKET_PAPER ledgers.
+     */
+    public function switchPortfolioDataMode(PaperPortfolio $portfolio, string $targetMode): PaperPortfolio
+    {
+        $target = strtoupper(trim($targetMode));
+        if (! in_array($target, ['DEMO', 'HISTORICAL_REPLAY', 'LIVE_MARKET_PAPER'], true)) {
+            throw new InvalidArgumentException(sprintf('Unsupported paper execution mode "%s".', $target));
+        }
+
+        $current = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        if ($current === $target) {
+            return $portfolio;
+        }
+
+        $hasHistory = PaperOrder::query()->where('portfolio_id', $portfolio->id)->exists()
+            || PaperTrade::query()->where('portfolio_id', $portfolio->id)->exists();
+
+        if ($hasHistory && ($current === 'LIVE_MARKET_PAPER' || $target === 'LIVE_MARKET_PAPER')) {
+            throw new InvalidArgumentException(
+                'Cannot switch between DEMO/REPLAY and LIVE_MARKET_PAPER on a portfolio with existing orders or trades. Create or use a dedicated portfolio to preserve provenance.'
+            );
+        }
+
+        if ($target === 'LIVE_MARKET_PAPER') {
+            $portfolio->automation_paused = true;
+            $portfolio->automation_pause_reason = 'Switched to LIVE_MARKET_PAPER; verify provider connection before enabling automation.';
+        }
+
+        $portfolio->data_mode = $target;
+        $portfolio->save();
+
+        return $portfolio->fresh();
+    }
+
+    /**
+     * Get or create an isolated LIVE_MARKET_PAPER portfolio for genuine-data paper trading.
+     */
+    public function getOrCreateLiveMarketPaperPortfolio(User $user): PaperPortfolio
+    {
+        return DB::transaction(function () use ($user): PaperPortfolio {
+            $existing = PaperPortfolio::query()
+                ->where('user_id', $user->id)
+                ->where('data_mode', 'LIVE_MARKET_PAPER')
+                ->where('is_paper_only', true)
+                ->lockForUpdate()
+                ->first();
+
+            if ($existing !== null) {
+                return $existing;
+            }
+
+            $initialCapital = (float) config('trading.initial_capital', 1000.00);
+            $todayIst = Carbon::now(config('trading.timezone', 'Asia/Kolkata'))->toDateString();
+
+            return PaperPortfolio::query()->create([
+                'user_id' => $user->id,
+                'name' => 'NSE Live-Data Paper Portfolio',
+                'currency' => (string) config('trading.currency', 'INR'),
+                'starting_capital' => $initialCapital,
+                'virtual_balance' => $initialCapital,
+                'available_cash' => $initialCapital,
+                'reserved_cash' => 0.0000,
+                'invested_capital' => 0.0000,
+                'realised_pnl' => 0.0000,
+                'unrealised_pnl' => 0.0000,
+                'total_charges' => 0.0000,
+                'daily_start_equity' => $initialCapital,
+                'daily_realised_pnl' => 0.0000,
+                'daily_loss_date' => $todayIst,
+                'risk_per_trade_pct' => (float) config('trading.risk_per_trade_pct', 1.00),
+                'max_daily_loss_pct' => (float) config('trading.max_daily_loss_pct', 3.00),
+                'is_paper_only' => true,
+                'data_mode' => 'LIVE_MARKET_PAPER',
+                'is_active' => true,
+            ]);
+        });
     }
 }

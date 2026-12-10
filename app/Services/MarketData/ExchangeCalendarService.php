@@ -186,6 +186,87 @@ class ExchangeCalendarService
         return true;
     }
 
+    /**
+     * Confirm whether the exchange day's completed daily candle is post-close + delay ready.
+     */
+    public function isDailySessionCompleted(?Carbon $at = null): bool
+    {
+        $ist = $this->nowIst($at);
+        if (! $this->isTradingDay($ist)) {
+            return false;
+        }
+
+        $dateKey = $ist->format('Y-m-d');
+        $exceptional = (array) config('trading.nse_calendar.exceptional_sessions', []);
+        $defaultClose = (string) config('trading.nse_calendar.close_time', '15:30');
+        $closeTime = (string) ($exceptional[$dateKey]['close'] ?? $defaultClose);
+        [$closeHour, $closeMinute] = array_map('intval', explode(':', $closeTime));
+
+        $delayMinutes = max(0, (int) config('trading.nse_calendar.post_close_delay_minutes', 10));
+        $readyAt = $ist->copy()->setTime($closeHour, $closeMinute, 0)->addMinutes($delayMinutes);
+
+        return $ist->greaterThanOrEqualTo($readyAt);
+    }
+
+    /**
+     * Determine whether an OHLC candle has completed cleanly relative to the evaluation timestamp.
+     */
+    public function isCandleCompleted(
+        Carbon $candleTime,
+        string $timeframe,
+        ?Carbon $asOf = null,
+        ?Carbon $candleEndTime = null,
+        bool $isDemo = true,
+    ): bool {
+        $istAsOf = $this->nowIst($asOf);
+        $tz = $this->timezone();
+        $barOpen = Carbon::createFromFormat('Y-m-d H:i:s', $candleTime->format('Y-m-d H:i:s'), $tz);
+
+        if ($candleEndTime !== null) {
+            $barEnd = Carbon::createFromFormat('Y-m-d H:i:s', $candleEndTime->format('Y-m-d H:i:s'), $tz);
+
+            return $barEnd->lessThanOrEqualTo($istAsOf);
+        }
+
+        if ($isDemo) {
+            return $barOpen->lessThanOrEqualTo($istAsOf);
+        }
+
+        if ($timeframe === '1d') {
+            if ($barOpen->format('Y-m-d') === $istAsOf->format('Y-m-d')) {
+                return $this->isDailySessionCompleted($istAsOf);
+            }
+
+            return $barOpen->startOfDay()->lt($istAsOf->copy()->startOfDay());
+        }
+
+        $durationMinutes = match ($timeframe) {
+            '1m' => 1,
+            '5m' => 5,
+            '15m' => 15,
+            '1h' => 60,
+            default => 15,
+        };
+
+        return $barOpen->copy()->addMinutes($durationMinutes)->lessThanOrEqualTo($istAsOf);
+    }
+
+    /**
+     * Find the closing timestamp of the next valid NSE trading session (for next-session signal expiry).
+     */
+    public function nextTradingSessionClose(?Carbon $from = null): Carbon
+    {
+        $ist = $this->nowIst($from);
+        $nextOpen = $this->findNextOpenAt($ist);
+        $dateKey = $nextOpen->format('Y-m-d');
+        $exceptional = (array) config('trading.nse_calendar.exceptional_sessions', []);
+        $defaultClose = (string) config('trading.nse_calendar.close_time', '15:30');
+        $closeTime = (string) ($exceptional[$dateKey]['close'] ?? $defaultClose);
+        [$hour, $minute] = array_map('intval', explode(':', $closeTime));
+
+        return $nextOpen->copy()->setTime($hour, $minute, 0);
+    }
+
     private function findNextOpenAt(Carbon $ist): Carbon
     {
         $defaultOpen = (string) config('trading.nse_calendar.open_time', '09:15');

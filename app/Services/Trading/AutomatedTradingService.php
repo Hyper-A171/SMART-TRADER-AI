@@ -16,9 +16,11 @@ use App\Models\ModelVersion;
 use App\Models\PaperOrder;
 use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
+use App\Models\QueuedStrategySignal;
 use App\Models\TradingStrategy;
 use App\Models\UserStrategySetting;
 use App\Services\MarketData\ExchangeCalendarService;
+use App\Services\MarketData\MarketDataHealthService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Strategy\StrategySignalEvaluator;
 use Carbon\Carbon;
@@ -36,6 +38,7 @@ class AutomatedTradingService
         private readonly VirtualPortfolioService $portfolioService,
         private readonly ExchangeCalendarService $calendarService,
         private readonly AutomationControlService $controlService,
+        private readonly MarketDataHealthService $healthService,
     ) {}
 
     /**
@@ -201,6 +204,40 @@ class AutomatedTradingService
 
         $style = $this->resolveEffectiveTradingStyle($strategy, $userSetting);
 
+        $queueNextSessionOnPostClose = false;
+
+        if ($dataMode === 'LIVE_MARKET_PAPER') {
+            $health = $this->healthService->getHealthSnapshot();
+            if (! ($health['is_usable'] ?? false)) {
+                $reason = sprintf('Market data provider unavailable (%s); new LIVE_MARKET_PAPER entries auto-paused.', (string) ($health['connection_status'] ?? 'NOT_CONNECTED'));
+                $this->controlService->autoPausePortfolio($portfolio, $reason, 'PROVIDER_DISCONNECTED');
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $health['provider_code'] ?? null,
+                    timeframe: $timeframe,
+                    candleTime: null,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'NO_TRADE',
+                    rejectionCode: 'PROVIDER_DISCONNECTED',
+                    reason: $reason,
+                );
+
+                return [
+                    'status' => 'BLOCKED',
+                    'action' => 'HOLD',
+                    'order_id' => null,
+                    'message' => $reason,
+                    'rejection_code' => 'PROVIDER_DISCONNECTED',
+                ];
+            }
+        }
+
         if ($enforceScheduleGates) {
             if (! $portfolio->automation_enabled) {
                 return [
@@ -214,30 +251,35 @@ class AutomatedTradingService
 
             $session = $this->calendarService->sessionDetails($clock);
             if (! $session['is_open']) {
-                $this->logDecision(
-                    runUuid: $runUuid,
-                    portfolio: $portfolio,
-                    strategy: $strategy,
-                    instrument: $instrument,
-                    orderId: null,
-                    strategyVersion: $strategyVersion,
-                    executionMode: $dataMode,
-                    dataSource: null,
-                    timeframe: $timeframe,
-                    candleTime: null,
-                    durationMs: $this->elapsedMs($startedAt),
-                    decision: 'NO_TRADE',
-                    rejectionCode: 'MARKET_CLOSED',
-                    reason: $session['reason'],
-                );
+                $allowDailyPostCloseQueue = $timeframe === '1d' && $this->calendarService->isDailySessionCompleted($clock);
+                if (! $allowDailyPostCloseQueue) {
+                    $this->logDecision(
+                        runUuid: $runUuid,
+                        portfolio: $portfolio,
+                        strategy: $strategy,
+                        instrument: $instrument,
+                        orderId: null,
+                        strategyVersion: $strategyVersion,
+                        executionMode: $dataMode,
+                        dataSource: null,
+                        timeframe: $timeframe,
+                        candleTime: null,
+                        durationMs: $this->elapsedMs($startedAt),
+                        decision: 'NO_TRADE',
+                        rejectionCode: 'MARKET_CLOSED',
+                        reason: $session['reason'],
+                    );
 
-                return [
-                    'status' => 'SKIPPED',
-                    'action' => 'HOLD',
-                    'order_id' => null,
-                    'message' => $session['reason'],
-                    'rejection_code' => 'MARKET_CLOSED',
-                ];
+                    return [
+                        'status' => 'SKIPPED',
+                        'action' => 'HOLD',
+                        'order_id' => null,
+                        'message' => $session['reason'],
+                        'rejection_code' => 'MARKET_CLOSED',
+                    ];
+                }
+
+                $queueNextSessionOnPostClose = true;
             }
         }
 
@@ -453,9 +495,61 @@ class AutomatedTradingService
                 ];
             }
 
+            if ($queueNextSessionOnPostClose && $latestCandleTime !== null) {
+                $expiresAt = $this->calendarService->nextTradingSessionClose($clock);
+                $marketRef = (float) ($feed['latest_price'] ?? $instrument->last_price ?? 0.0);
+
+                QueuedStrategySignal::query()->updateOrCreate(
+                    [
+                        'portfolio_id' => $portfolio->id,
+                        'strategy_id' => $strategy->id,
+                        'instrument_id' => $instrument->id,
+                        'timeframe' => $timeframe,
+                        'signal_candle_time' => $latestCandleTime->format('Y-m-d H:i:s'),
+                    ],
+                    [
+                        'user_id' => $portfolio->user_id,
+                        'action' => 'BUY',
+                        'signal_close_price' => $marketRef,
+                        'stop_loss_price' => $signal['stop_loss_price'],
+                        'target_price' => $signal['target_price'],
+                        'data_source' => $feed['data_source'],
+                        'execution_mode' => $dataMode,
+                        'status' => 'QUEUED',
+                        'expires_at' => $expiresAt->format('Y-m-d H:i:s'),
+                        'reason' => 'Post-close daily candle BUY queued for next-session validation: '.implode('; ', $signal['reasons']),
+                    ]
+                );
+
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'QUEUED_NEXT_SESSION',
+                    rejectionCode: null,
+                    reason: 'Daily signal queued after close for next NSE open revalidation.',
+                    indicators: $indicatorPayload,
+                );
+
+                return [
+                    'status' => 'QUEUED',
+                    'action' => 'BUY',
+                    'order_id' => null,
+                    'message' => sprintf('Post-close daily BUY on %s queued for next trading session open.', $instrument->symbol),
+                ];
+            }
+
             $marketPrice = $dataMode === 'HISTORICAL_REPLAY' && $feed['latest_price'] !== null
                 ? (float) $feed['latest_price']
-                : $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id);
+                : $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id, $portfolio);
             $stopLoss = (float) ($signal['stop_loss_price'] ?? 0.0);
             $targetPrice = $signal['target_price'] !== null ? (float) $signal['target_price'] : null;
 
@@ -620,6 +714,56 @@ class AutomatedTradingService
         }
 
         if ($signal['action'] === 'SELL' && $openPosition !== null && ($openPosition->strategy_id === $strategy->id || $openPosition->strategy_id === null)) {
+            if ($queueNextSessionOnPostClose && $latestCandleTime !== null) {
+                $expiresAt = $this->calendarService->nextTradingSessionClose($clock);
+                QueuedStrategySignal::query()->updateOrCreate(
+                    [
+                        'portfolio_id' => $portfolio->id,
+                        'strategy_id' => $strategy->id,
+                        'instrument_id' => $instrument->id,
+                        'timeframe' => $timeframe,
+                        'signal_candle_time' => $latestCandleTime->format('Y-m-d H:i:s'),
+                    ],
+                    [
+                        'user_id' => $portfolio->user_id,
+                        'action' => 'SELL',
+                        'signal_close_price' => (float) ($feed['latest_price'] ?? $instrument->last_price ?? 0.0),
+                        'stop_loss_price' => null,
+                        'target_price' => null,
+                        'data_source' => $feed['data_source'],
+                        'execution_mode' => $dataMode,
+                        'status' => 'QUEUED',
+                        'expires_at' => $expiresAt->format('Y-m-d H:i:s'),
+                        'reason' => 'Post-close daily candle SELL queued for next-session exit: '.implode('; ', $signal['reasons']),
+                    ]
+                );
+
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'QUEUED_NEXT_SESSION',
+                    rejectionCode: null,
+                    reason: 'Daily SELL exit queued after close for next NSE open revalidation.',
+                    indicators: $indicatorPayload,
+                );
+
+                return [
+                    'status' => 'QUEUED',
+                    'action' => 'SELL',
+                    'order_id' => null,
+                    'message' => sprintf('Post-close daily SELL exit on %s queued for next trading session open.', $instrument->symbol),
+                ];
+            }
+
             $idempotencyKey = sprintf('auto:%d:%d:%d:%s:SELL', $portfolio->id, $strategy->id, $instrument->id, $candleKey);
 
             // Release any pending SELL limit reservations before automatic strategy exit.
@@ -1079,7 +1223,8 @@ class AutomatedTradingService
         $clock = $this->resolveSimulationClock($portfolio, $asOf);
 
         $monitorStats = $this->monitorOpenPositionsAndLimitOrders($portfolio, $clock, $runUuid);
-        $squareOffStats = $this->squareOffIntradayPositions($portfolio, $clock, $runUuid);
+        $queuedStats = $this->processQueuedNextSessionSignals($portfolio->fresh(), $clock, $runUuid);
+        $squareOffStats = $this->squareOffIntradayPositions($portfolio->fresh(), $clock, $runUuid);
 
         $strategies = TradingStrategy::query()
             ->where('status', 'ACTIVE')
@@ -1133,8 +1278,148 @@ class AutomatedTradingService
             'rejected' => $rejected,
             'hold' => $hold,
             'monitor' => $monitorStats,
+            'queued' => $queuedStats,
             'square_off' => $squareOffStats,
         ];
+    }
+
+    /**
+     * Expire stale post-close daily signals and execute valid queued next-session signals
+     * once the NSE session opens and fresh market price + risk checks succeed.
+     *
+     * @return array{executed: int, expired: int, rejected: int}
+     */
+    public function processQueuedNextSessionSignals(
+        PaperPortfolio $portfolio,
+        ?Carbon $asOf = null,
+        ?string $runUuid = null,
+    ): array {
+        $clock = $this->resolveSimulationClock($portfolio, $asOf);
+        $istNow = $this->calendarService->nowIst($clock);
+        $runUuid ??= (string) Str::uuid();
+
+        $expired = QueuedStrategySignal::query()
+            ->where('portfolio_id', $portfolio->id)
+            ->where('status', 'QUEUED')
+            ->where('expires_at', '<=', $istNow->format('Y-m-d H:i:s'))
+            ->update([
+                'status' => 'EXPIRED',
+                'reason' => 'Next-session signal expired unexecuted at session close.',
+            ]);
+
+        $session = $this->calendarService->sessionDetails($istNow);
+        if (
+            ! $session['is_open']
+            || $portfolio->emergency_stop_active
+            || $portfolio->automation_paused
+            || ! $portfolio->automation_enabled
+            || $this->controlService->isGlobalEmergencyStopped()
+        ) {
+            return ['executed' => 0, 'expired' => $expired, 'rejected' => 0];
+        }
+
+        $queued = QueuedStrategySignal::query()
+            ->with(['strategy', 'instrument'])
+            ->where('portfolio_id', $portfolio->id)
+            ->where('status', 'QUEUED')
+            ->orderBy('id')
+            ->get();
+
+        $executed = 0;
+        $rejected = 0;
+
+        foreach ($queued as $sig) {
+            if ($sig->strategy === null || $sig->instrument === null || $sig->strategy->status !== 'ACTIVE' || $sig->strategy->is_experimental) {
+                $sig->update(['status' => 'REJECTED', 'reason' => 'Strategy no longer active/eligible at session open.']);
+                $rejected++;
+
+                continue;
+            }
+
+            $marketPrice = $this->portfolioService->resolveMarketPrice($sig->instrument, $portfolio->user_id, $portfolio);
+            if ($marketPrice <= 0.0) {
+                continue;
+            }
+
+            if ($sig->action === 'BUY') {
+                $sl = (float) ($sig->stop_loss_price ?? 0.0);
+                if ($sl <= 0.0 || $sl >= $marketPrice) {
+                    $sig->update(['status' => 'REJECTED', 'reason' => sprintf('Gap or open price ₹%.2f invalidated stop-loss ₹%.2f.', $marketPrice, $sl)]);
+                    $rejected++;
+
+                    continue;
+                }
+
+                $qty = $this->riskService->calculateSafeOrderQuantity(
+                    portfolio: $portfolio->fresh(),
+                    instrument: $sig->instrument,
+                    style: $sig->strategy->trading_style,
+                    orderType: OrderType::Market,
+                    referencePrice: $marketPrice,
+                    stopLossPrice: $sl,
+                );
+                if ($qty < 1) {
+                    $sig->update(['status' => 'REJECTED', 'reason' => 'Revalidated open risk/capital sizing yielded quantity 0.']);
+                    $rejected++;
+
+                    continue;
+                }
+
+                try {
+                    $order = $this->engine->placeOrder($portfolio->fresh(), [
+                        'instrument_id' => $sig->instrument_id,
+                        'strategy_id' => $sig->strategy_id,
+                        'side' => OrderSide::Buy->value,
+                        'order_type' => OrderType::Market->value,
+                        'trading_style' => $sig->strategy->trading_style->value,
+                        'quantity' => $qty,
+                        'stop_loss_price' => $sl,
+                        'target_price' => $sig->target_price,
+                        'idempotency_key' => sprintf('qsig:%d:BUY', $sig->id),
+                        'notes' => 'Next-session execution of queued daily BUY signal #'.$sig->id,
+                    ]);
+                    $sig->update(['status' => 'EXECUTED', 'order_id' => $order->id]);
+                    $executed++;
+                } catch (PaperOrderRejectedException $e) {
+                    $sig->update(['status' => 'REJECTED', 'reason' => $e->getMessage()]);
+                    $rejected++;
+                }
+            } elseif ($sig->action === 'SELL') {
+                $openPos = PaperPosition::query()
+                    ->where('portfolio_id', $portfolio->id)
+                    ->where('instrument_id', $sig->instrument_id)
+                    ->where('trading_style', $sig->strategy->trading_style->value)
+                    ->where('status', PositionStatus::Open->value)
+                    ->first();
+
+                if ($openPos === null) {
+                    $sig->update(['status' => 'CANCELLED', 'reason' => 'Position already closed before next session open.']);
+
+                    continue;
+                }
+
+                try {
+                    $order = $this->engine->placeOrder($portfolio->fresh(), [
+                        'instrument_id' => $sig->instrument_id,
+                        'strategy_id' => $sig->strategy_id,
+                        'side' => OrderSide::Sell->value,
+                        'order_type' => OrderType::Market->value,
+                        'trading_style' => $sig->strategy->trading_style->value,
+                        'quantity' => $openPos->quantity,
+                        'idempotency_key' => sprintf('qsig:%d:SELL', $sig->id),
+                        'exit_reason' => 'STRATEGY_EXIT',
+                        'notes' => 'Next-session execution of queued daily SELL signal #'.$sig->id,
+                    ]);
+                    $sig->update(['status' => 'EXECUTED', 'order_id' => $order->id]);
+                    $executed++;
+                } catch (PaperOrderRejectedException $e) {
+                    $sig->update(['status' => 'REJECTED', 'reason' => $e->getMessage()]);
+                    $rejected++;
+                }
+            }
+        }
+
+        return ['executed' => $executed, 'expired' => $expired, 'rejected' => $rejected];
     }
 
     private function resolveSimulationClock(PaperPortfolio $portfolio, ?Carbon $asOf = null): ?Carbon
@@ -1189,7 +1474,7 @@ class AutomatedTradingService
             return $bar !== null && (float) $bar->close > 0.0 ? (float) $bar->close : 0.0;
         }
 
-        return $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id);
+        return $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id, $portfolio);
     }
 
     /**
@@ -1267,8 +1552,20 @@ class AutomatedTradingService
             ];
         }
 
-        $ltp = $this->portfolioService->resolveMarketPrice($position->instrument, $portfolio->user_id);
+        $ltp = $this->portfolioService->resolveMarketPrice($position->instrument, $portfolio->user_id, $portfolio);
         if ($ltp <= 0.0) {
+            if (strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'LIVE_MARKET_PAPER') {
+                LearningAlert::query()->create([
+                    'user_id' => $portfolio->user_id,
+                    'strategy_id' => $position->strategy_id,
+                    'alert_type' => 'PROVIDER_DATA_UNAVAILABLE',
+                    'severity' => 'HIGH',
+                    'title' => sprintf('Unmonitored Position (%s): Real-Time Quote Unavailable', $position->instrument->symbol),
+                    'message' => 'Fresh authorized market quote unavailable; open paper position preserved without fabricating protective exits.',
+                    'is_read' => false,
+                ]);
+            }
+
             return [
                 'stale' => true,
                 'exit_reason' => null,

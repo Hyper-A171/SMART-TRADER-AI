@@ -18,6 +18,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'parent_order_id',
     'idempotency_key',
     'execution_mode',
+    'data_mode',
+    'data_source',
     'side',
     'order_type',
     'trading_style',
