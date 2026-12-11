@@ -2,9 +2,11 @@
 
 namespace App\Services\Learning;
 
+use App\Models\BacktestResult;
 use App\Models\Instrument;
 use App\Models\LearningAlert;
 use App\Models\LearningExperiment;
+use App\Models\MarketCandle;
 use App\Models\ModelVersion;
 use App\Models\TradingStrategy;
 use App\Models\UserStrategySetting;
@@ -294,8 +296,8 @@ class ExperimentValidationService
      *     passed: bool,
      *     min_trades_required: int,
      *     rejection_reasons: array<int, string>,
-     *     baseline_result: \App\Models\BacktestResult,
-     *     candidate_result: \App\Models\BacktestResult,
+     *     baseline_result: BacktestResult,
+     *     candidate_result: BacktestResult,
      *     summary_json: array<string, mixed>
      * }
      */
@@ -493,7 +495,7 @@ class ExperimentValidationService
         $netPnlDelta = 0.0;
 
         foreach ($instruments as $inst) {
-            $totalBars = \App\Models\MarketCandle::query()
+            $totalBars = MarketCandle::query()
                 ->where('instrument_id', $inst->id)
                 ->where('timeframe', $timeframe)
                 ->count();

@@ -2,8 +2,10 @@
 
 namespace App\Console\Commands;
 
+use App\Models\AutomationHeartbeat;
 use App\Models\Instrument;
 use App\Models\LearningAlert;
+use App\Models\MarketCandle;
 use App\Models\MarketDataProviderConnection;
 use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\MarketData\MarketDataHealthService;
@@ -82,6 +84,9 @@ class SyncMarketDataCommand extends Command
             return self::SUCCESS;
         }
 
+        $started = microtime(true);
+        $startedCarbon = Carbon::now();
+
         try {
             $watchlist = Instrument::query()
                 ->active()
@@ -91,6 +96,7 @@ class SyncMarketDataCommand extends Command
 
             if ($watchlist->isEmpty()) {
                 $this->warn('No NSE watchlist instruments have provider_instrument_id mappings.');
+                $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, 'SKIPPED', ['reason' => 'No mapped watchlist instruments']);
 
                 return self::SUCCESS;
             }
@@ -98,13 +104,18 @@ class SyncMarketDataCommand extends Command
             $istNow = $calendarService->nowIst();
             if ($mode === 'quotes') {
                 if (! $this->option('force') && ! $calendarService->isMarketOpen($istNow)) {
-                    $this->info('NSE session closed; quote polling skipped.');
+                    $this->info('NSE session closed; quote polling skipped cleanly (no fabricated quotes).');
+                    $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, 'COMPLETED', ['skipped_closed' => true, 'session_time_ist' => $istNow->format('d M Y, H:i:s \I\S\T')]);
 
                     return self::SUCCESS;
                 }
 
                 $run = $ingestionService->syncMarketQuotes($connection, $watchlist);
                 $this->handleRateLimitCooldown($connection, $run->status);
+                $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, $run->status, [
+                    'upserted' => $run->records_upserted,
+                    'rejected' => $run->records_rejected,
+                ]);
                 $this->info(sprintf('Batched quote sync (%s): upserted %d, rejected %d.', $run->status, $run->records_upserted, $run->records_rejected));
 
                 return self::SUCCESS;
@@ -112,19 +123,53 @@ class SyncMarketDataCommand extends Command
 
             if ($mode === 'candles') {
                 $to = $istNow->copy();
-                $from = $timeframe === '1d' ? $istNow->copy()->subDays(10) : $istNow->copy()->subDays(3);
+                if ($timeframe === '1d' && ! $this->option('force') && $calendarService->isTradingDay($istNow) && ! $calendarService->isDailySessionCompleted($istNow)) {
+                    // During open session prior to confirmed daily close + delay, sync only up to previous day cleanly.
+                    $to = $istNow->copy()->subDay()->endOfDay();
+                }
+
                 $upsertedTotal = 0;
+                $rejectedTotal = 0;
+                $backfilledSymbols = 0;
 
                 foreach ($watchlist as $inst) {
+                    $completedCount = MarketCandle::query()
+                        ->where('instrument_id', $inst->id)
+                        ->where('timeframe', $timeframe)
+                        ->where('is_demo', false)
+                        ->where('is_completed', true)
+                        ->count();
+
+                    // Automatic initial historical backfill for newly mapped/missing watchlist instruments.
+                    $lookbackDays = $completedCount < 35
+                        ? ($timeframe === '1d' ? 90 : (int) config("trading.market_data.history_lookback_days.{$timeframe}", 30))
+                        : ($timeframe === '1d' ? 10 : 3);
+                    if ($completedCount < 35) {
+                        $backfilledSymbols++;
+                    }
+
+                    $from = $to->copy()->subDays(max(1, $lookbackDays));
                     $run = $ingestionService->syncHistoricalCandles($connection->fresh(), $inst, $timeframe, $from, $to);
                     $upsertedTotal += $run->records_upserted;
+                    $rejectedTotal += $run->records_rejected;
+
                     if ($run->status === 'RATE_LIMITED') {
                         $this->handleRateLimitCooldown($connection, $run->status);
+                        $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, 'RATE_LIMITED', [
+                            'upserted' => $upsertedTotal,
+                            'rejected' => $rejectedTotal,
+                        ]);
                         $this->warn('Rate limit reached during incremental candle sync; backing off cleanly.');
                         break;
                     }
                 }
 
+                $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, 'COMPLETED', [
+                    'upserted' => $upsertedTotal,
+                    'rejected' => $rejectedTotal,
+                    'initial_backfills' => $backfilledSymbols,
+                    'instruments' => $watchlist->count(),
+                ]);
                 $this->info(sprintf('Incremental %s candle sync completed: %d candle(s) upserted across %d stock(s).', $timeframe, $upsertedTotal, $watchlist->count()));
 
                 return self::SUCCESS;
@@ -136,12 +181,40 @@ class SyncMarketDataCommand extends Command
         } catch (Throwable $e) {
             $connection->increment('api_error_count');
             $connection->update(['last_error' => $e->getMessage()]);
+            $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, 'ERROR', [], $e->getMessage());
             $this->error('Market data sync failed: '.$e->getMessage());
 
             return self::FAILURE;
         } finally {
             $lock->release();
         }
+    }
+
+    /**
+     * @param  array<string, mixed>  $summary
+     */
+    private function recordSyncHeartbeat(
+        string $mode,
+        string $timeframe,
+        float $started,
+        Carbon $startedCarbon,
+        string $status,
+        array $summary,
+        ?string $error = null,
+    ): void {
+        $nextMinutes = $mode === 'quotes' ? 1 : ($timeframe === '1d' ? 1440 : 15);
+        AutomationHeartbeat::query()->updateOrCreate(
+            ['runner_key' => 'market_data_sync'],
+            [
+                'status' => $status,
+                'last_started_at' => $startedCarbon,
+                'last_finished_at' => Carbon::now(),
+                'next_due_at' => Carbon::now()->addMinutes($nextMinutes),
+                'last_duration_ms' => max(1, (int) round((microtime(true) - $started) * 1000.0)),
+                'last_summary_json' => array_merge(['mode' => $mode, 'timeframe' => $timeframe], $summary),
+                'last_error' => $error,
+            ]
+        );
     }
 
     private function handleRateLimitCooldown(MarketDataProviderConnection $connection, string $status): void

@@ -40,10 +40,19 @@
 {{-- Backend-Enforced Production Readiness Scorecard --}}
 <div class="card border-0 shadow-sm rounded-3 mb-4">
     <div class="card-header bg-white border-bottom py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
-        <div class="d-flex align-items-center gap-2">
+        <div class="d-flex flex-wrap align-items-center gap-2">
             <h5 class="mb-0 fw-bold">Production Readiness Gate</h5>
             <span class="badge {{ $readiness['is_ready'] ? 'bg-success' : 'bg-warning text-dark' }}">
                 {{ $readiness['passed_count'] }} / {{ $readiness['total_required'] }} Required Gates Passed
+            </span>
+            <span class="badge bg-primary">
+                Technical: {{ $readiness['technical_passed_count'] ?? 0 }} / {{ $readiness['technical_total'] ?? 9 }}
+            </span>
+            <span class="badge {{ ($readiness['owner_activated'] ?? false) ? 'bg-success' : 'bg-secondary' }}">
+                Owner Activation: {{ ($readiness['owner_activated'] ?? false) ? 'ENABLED' : 'PENDING STANDBY' }}
+            </span>
+            <span class="badge bg-light text-dark border">
+                DB: {{ strtoupper($dbDriver ?? 'sqlite') }} &bull; NSE: {{ $readiness['market_session']['status'] ?? 'UNKNOWN' }}
             </span>
         </div>
         <div class="d-flex flex-wrap gap-2">
@@ -51,10 +60,15 @@
                 @csrf
                 <button type="submit" class="btn btn-outline-primary btn-sm">Run Safe Diagnostics</button>
             </form>
+            <form method="POST" action="{{ route('settings.integrations.queue-diagnostic') }}" class="m-0">
+                @csrf
+                <button type="submit" class="btn btn-outline-dark btn-sm">Dispatch Queue Diagnostic</button>
+            </form>
             <form method="POST" action="{{ route('settings.integrations.test-scanner') }}" class="m-0">
                 @csrf
                 <button type="submit" class="btn btn-outline-success btn-sm">Test Internal Scanner (Dry-Run)</button>
             </form>
+            <a href="#detailedErrorsPanel" class="btn btn-outline-danger btn-sm">View Detailed Errors ({{ $qualityLogs->count() }})</a>
         </div>
     </div>
     <div class="card-body">
@@ -151,8 +165,9 @@
 
                     <div class="row g-2 mb-2">
                         <div class="col-md-6">
-                            <label class="form-label fw-semibold">Token Expiry Date (Defaults to +1 Year)</label>
+                            <label class="form-label fw-semibold">Token Expiry Date (IST — JWT exp / Upstox Console)</label>
                             <input type="date" name="token_expires_at" value="{{ $connection?->token_expires_at?->timezone('Asia/Kolkata')->format('Y-m-d') }}" class="form-control form-control-sm">
+                            <div class="form-text">Leave blank when pasting a JWT Analytics Token to read its exact <code>exp</code> claim, or enter your Upstox Console expiry date in IST.</div>
                         </div>
                         <div class="col-md-6 d-flex align-items-end">
                             <div class="form-check mb-1">
@@ -187,8 +202,14 @@
 
                 <hr>
                 <div class="row g-2 small mono text-muted">
-                    <div class="col-6">Last Sync: <strong>{{ $health['last_synced_at'] ? \Carbon\Carbon::parse($health['last_synced_at'])->timezone('Asia/Kolkata')->format('d M H:i IST') : 'Never' }}</strong></div>
-                    <div class="col-6">Last Quote: <strong>{{ $health['last_quote_at'] ? \Carbon\Carbon::parse($health['last_quote_at'])->timezone('Asia/Kolkata')->format('d M H:i:s IST') : 'Never' }}</strong></div>
+                    <div class="col-6">Token Expiry: <strong>{{ $health['token_expires_at'] ? \Carbon\Carbon::parse($health['token_expires_at'])->timezone('Asia/Kolkata')->format('d M Y, H:i:s \I\S\T') : 'Not Set' }}</strong></div>
+                    <div class="col-6">Auto Market Sync: <strong>{{ ($autoSyncEnabled ?? false) ? 'ENABLED' : 'MANUAL / OFF' }}</strong></div>
+                    <div class="col-6">Last Sync: <strong>{{ $health['last_synced_at'] ? \Carbon\Carbon::parse($health['last_synced_at'])->timezone('Asia/Kolkata')->format('d M Y, H:i:s \I\S\T') : 'Never' }}</strong></div>
+                    <div class="col-6">Last Quote: <strong>{{ $health['last_quote_at'] ? \Carbon\Carbon::parse($health['last_quote_at'])->timezone('Asia/Kolkata')->format('d M Y, H:i:s \I\S\T') : 'Never' }}</strong></div>
+                    <div class="col-6">Last Completed Candle: <strong>{{ $health['last_completed_candle_at'] ? \Carbon\Carbon::parse($health['last_completed_candle_at'])->timezone('Asia/Kolkata')->format('d M Y, H:i:s \I\S\T') : 'None' }}</strong></div>
+                    <div class="col-6">Next Scheduled Sync: <strong>{{ $syncBeat?->next_due_at ? $syncBeat->next_due_at->timezone('Asia/Kolkata')->format('d M Y, H:i:s \I\S\T') : 'Scheduler Inactive' }}</strong></div>
+                    <div class="col-6">Scheduler Heartbeat: <strong>{{ $schedBeat?->last_finished_at ? $schedBeat->last_finished_at->timezone('Asia/Kolkata')->format('d M Y, H:i:s \I\S\T') : 'None' }}</strong></div>
+                    <div class="col-6">Queue Worker Health: <strong>{{ $readiness['queue_health']['last_worker_completed_at'] ?? 'Not Verified' }}</strong> (P:{{ $readiness['queue_health']['pending_jobs'] ?? 0 }} / F:{{ $readiness['queue_health']['failed_jobs'] ?? 0 }})</div>
                     <div class="col-6">Latency: <strong>{{ $health['last_latency_ms'] !== null ? $health['last_latency_ms'].' ms' : '—' }}</strong></div>
                     <div class="col-6">Errors / Mode: <strong>{{ $health['api_error_count'] }} / {{ $health['feed_mode'] }}</strong></div>
                 </div>
@@ -272,8 +293,39 @@
                             <input type="number" name="lookback_days" value="30" min="1" max="365" class="form-control form-control-sm" required>
                         </div>
                     </div>
-                    <button type="submit" class="btn btn-success btn-sm w-100">Download Historical Candles</button>
+                    <button type="submit" class="btn btn-success btn-sm w-100 mb-2">Download Selected Instrument</button>
                 </form>
+
+                <hr class="my-2">
+                <form method="POST" action="{{ route('market-data.connections.backfill-all') }}">
+                    @csrf
+                    <div class="fw-semibold mb-1">Queued Batch Watchlist Backfill</div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <select name="timeframe" class="form-select form-select-sm">
+                                <option value="15m" selected>15m (30d)</option>
+                                <option value="1d">1d (90d)</option>
+                            </select>
+                        </div>
+                        <div class="col-6">
+                            <input type="number" name="lookback_days" value="30" min="1" max="365" class="form-control form-control-sm" title="Lookback days (recommended: 30 for 15m, 90 for 1d)">
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm w-100">Backfill All Watchlist Instruments</button>
+                </form>
+
+                @if (! empty($batchStatus))
+                    <div class="alert alert-light border py-2 px-2 mt-2 mb-0 mono">
+                        <div>Batch: <strong>{{ $batchStatus['status'] ?? 'QUEUED' }}</strong> ({{ $batchStatus['timeframe'] ?? '15m' }} / {{ $batchStatus['lookback_days'] ?? 30 }}d)</div>
+                        <div>Progress: <strong>{{ $batchStatus['completed_instruments'] ?? 0 }} / {{ $batchStatus['total_instruments'] ?? 0 }}</strong> &bull; Upserted: <strong>{{ $batchStatus['candles_upserted'] ?? 0 }}</strong> &bull; Rejected: <strong>{{ $batchStatus['candles_rejected'] ?? 0 }}</strong></div>
+                        @if (! empty($batchStatus['failed_instruments']))
+                            <form method="POST" action="{{ route('market-data.connections.retry-failed-backfill') }}" class="mt-2">
+                                @csrf
+                                <button type="submit" class="btn btn-outline-warning btn-sm w-100">Retry Failed Instruments ({{ count($batchStatus['failed_instruments']) }})</button>
+                            </form>
+                        @endif
+                    </div>
+                @endif
             </div>
         </div>
     </div>
@@ -301,6 +353,74 @@
                 <p class="mb-2"><strong>TradingView External Webhooks:</strong> {{ ($tvConnection?->is_enabled ?? config('trading.webhook.enabled', false)) ? 'Enabled' : 'Disabled by Default' }} &bull; Shadow Mode: <strong>{{ config('trading.webhook.shadow_mode', true) ? 'ON' : 'OFF' }}</strong></p>
                 <p class="mb-3 text-muted">Requires a paid TradingView plan only if you choose to send external Pine Script webhooks. Core Free-First paper trading works completely without it.</p>
                 <a href="{{ route('tradingview.index') }}" class="btn btn-outline-secondary btn-sm">Open Optional TradingView Settings</a>
+            </div>
+        </div>
+    </div>
+</div>
+
+{{-- Historical Readiness Per-Instrument Matrix & Detailed Error Logs --}}
+<div class="row g-4 mb-4">
+    <div class="col-lg-7">
+        <div class="card border-0 shadow-sm rounded-3 h-100">
+            <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
+                <h5 class="mb-0 fw-bold">Watchlist Historical Data Readiness</h5>
+                <span class="badge bg-light text-dark border mono">
+                    Ready: {{ $readiness['history_summary']['ready_instruments'] ?? 0 }} / {{ $readiness['history_summary']['total_watchlist'] ?? 0 }} &bull; Genuine Completed: {{ $readiness['history_summary']['completed_genuine_candles'] ?? 0 }}
+                </span>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-sm align-middle mb-0 small mono">
+                    <thead class="table-light">
+                    <tr>
+                        <th>Symbol</th>
+                        <th>15m Genuine</th>
+                        <th>1d Genuine</th>
+                        <th>Status</th>
+                        <th>Blocking Reason</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    @foreach (($readiness['history_matrix'] ?? []) as $hm)
+                        <tr>
+                            <td class="fw-semibold">{{ $hm['symbol'] }}</td>
+                            <td>{{ $hm['completed_15m'] }} / {{ $hm['required_bars'] }}</td>
+                            <td>{{ $hm['completed_1d'] }} / {{ $hm['required_bars'] }}</td>
+                            <td><span class="badge {{ $hm['is_ready'] ? 'bg-success' : 'bg-warning text-dark' }}">{{ $hm['is_ready'] ? 'READY' : 'BLOCKED' }}</span></td>
+                            <td class="text-muted">{{ $hm['blocking_reason'] }}</td>
+                        </tr>
+                    @endforeach
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    <div class="col-lg-5" id="detailedErrorsPanel">
+        <div class="card border-0 shadow-sm rounded-3 h-100">
+            <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
+                <h5 class="mb-0 fw-bold">Detailed Errors &amp; Rejected Candles</h5>
+                <span class="badge bg-light text-dark border">{{ $qualityLogs->count() }} recent</span>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-sm align-middle mb-0 small mono">
+                    <thead class="table-light">
+                    <tr>
+                        <th>Time (IST)</th>
+                        <th>Symbol/TF</th>
+                        <th>Code / Reason</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    @forelse ($qualityLogs as $ql)
+                        <tr>
+                            <td class="text-muted">{{ $ql->detected_at?->timezone('Asia/Kolkata')->format('d M Y, H:i:s \I\S\T') }}</td>
+                            <td>{{ $ql->instrument?->symbol ?? 'NSE' }} ({{ $ql->timeframe }})</td>
+                            <td><span class="badge bg-warning text-dark">{{ $ql->rejection_code }}</span> {{ $ql->reason }}</td>
+                        </tr>
+                    @empty
+                        <tr><td colspan="3" class="text-muted text-center py-3">No candle rejection or quality errors recorded.</td></tr>
+                    @endforelse
+                    </tbody>
+                </table>
             </div>
         </div>
     </div>

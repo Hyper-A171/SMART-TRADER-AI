@@ -64,12 +64,15 @@ class MarketDataHealthService
             ? MarketDataQualityLog::query()->where('detected_at', '>=', Carbon::now()->startOfDay())->count()
             : 0;
 
+        $rawAuthMode = strtolower((string) ($conn?->auth_mode ?? config('trading.market_data.default_auth_mode', 'analytics_token')));
+        $safeAuthMode = in_array($rawAuthMode, ['analytics_token', 'oauth2', 'token'], true) ? $rawAuthMode : 'analytics_token';
+
         return [
             'provider_code' => $code,
             'display_name' => $conn?->display_name ?? 'Upstox Analytics Token / Market Data (NSE Read-Only)',
             'connection_status' => $status,
             'is_usable' => ($conn?->isConnectedAndUsable() ?? false) && ! $inCooldown,
-            'auth_mode' => $conn?->auth_mode ?? (string) config('trading.market_data.default_auth_mode', 'analytics_token'),
+            'auth_mode' => $safeAuthMode,
             'access_mode' => $this->accessService->accessMode(),
             'owner_user_id' => $conn?->owner_user_id ?? $conn?->updated_by,
             'token_expires_at' => $conn?->token_expires_at?->toIso8601String(),

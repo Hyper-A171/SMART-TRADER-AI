@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Models\AutomationLog;
 use App\Models\Instrument;
 use App\Models\PaperPortfolio;
 use App\Models\TradingStrategy;
@@ -90,7 +91,7 @@ class RunAutomatedStrategyJob implements ShouldBeUnique, ShouldQueue
 
     public function failed(Throwable $exception): void
     {
-        \App\Models\AutomationLog::query()->create([
+        AutomationLog::query()->create([
             'run_uuid' => $this->runUuid ?? 'queue-fail',
             'portfolio_id' => $this->portfolioId,
             'user_id' => PaperPortfolio::query()->whereKey($this->portfolioId)->value('user_id') ?? 1,

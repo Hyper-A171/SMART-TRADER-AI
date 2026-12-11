@@ -5,11 +5,13 @@ namespace App\Services\Trading;
 use App\Models\AutomationHeartbeat;
 use App\Models\Instrument;
 use App\Models\MarketCandle;
-use App\Models\MarketDataProviderConnection;
 use App\Models\MarketQuote;
 use App\Models\PaperPortfolio;
+use App\Models\TradingStrategy;
+use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\MarketData\MarketDataAccessService;
 use App\Services\MarketData\MarketDataHealthService;
+use App\Services\Strategy\StrategySignalEvaluator;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -25,6 +27,8 @@ class ProductionReadinessService
         private readonly MarketDataHealthService $healthService,
         private readonly MarketDataAccessService $accessService,
         private readonly AutomationControlService $controlService,
+        private readonly ExchangeCalendarService $calendarService,
+        private readonly StrategySignalEvaluator $signalEvaluator,
     ) {}
 
     /**
@@ -68,37 +72,136 @@ class ProductionReadinessService
             ? 'OWNER_ONLY access isolation active; personal token data restricted to authorized owner.'
             : 'Assign/save provider connection as the authorized owner with MARKET_DATA_ACCESS_MODE=OWNER_ONLY.';
 
-        // 3. Watchlist mapping & fresh non-demo quotes
-        $mappedCount = Instrument::query()->active()->watchlist()->whereNotNull('provider_instrument_id')->count();
+        // 3. Watchlist mapping & fresh non-demo quotes (respecting NSE market session state without fabricating quotes)
+        $mappedWatchlist = Instrument::query()->active()->watchlist()->whereNotNull('provider_instrument_id')->orderBy('symbol')->get();
+        $mappedCount = $mappedWatchlist->count();
         $latestQuote = Schema::hasTable('market_quotes')
             ? MarketQuote::query()->where('is_demo', false)->latest('received_at')->first()
             : null;
         $maxAge = (int) config('trading.market_data.max_quote_age_seconds', 120);
-        $quoteFresh = $latestQuote !== null
-            && ! in_array($latestQuote->freshness_status, ['STALE', 'UNAVAILABLE', 'DISCONNECTED'], true)
-            && $latestQuote->received_at !== null
-            && $latestQuote->received_at->gte(Carbon::now()->subSeconds($maxAge));
+        $istNow = $this->calendarService->nowIst();
+        $marketSession = $this->calendarService->sessionDetails($istNow);
+        $isMarketOpen = (bool) ($marketSession['is_open'] ?? false);
+
+        if ($isMarketOpen) {
+            $quoteFresh = $latestQuote !== null
+                && ! in_array($latestQuote->freshness_status, ['STALE', 'UNAVAILABLE', 'DISCONNECTED'], true)
+                && $latestQuote->received_at !== null
+                && $latestQuote->received_at->gte(Carbon::now()->subSeconds($maxAge));
+        } else {
+            // Outside NSE hours: require genuine non-demo quote stored within the most recent 24h/trading window without fabricating live ticks.
+            $latestWindowStart = $istNow->copy()->subDays(4)->startOfDay();
+            $quoteFresh = $latestQuote !== null
+                && ! in_array($latestQuote->freshness_status, ['UNAVAILABLE', 'DISCONNECTED'], true)
+                && $latestQuote->received_at !== null
+                && $latestQuote->received_at->timezone($tz)->gte($latestWindowStart);
+        }
+
         $quotesOk = $mappedCount > 0 && $quoteFresh;
+        $quoteTimeStr = $latestQuote?->received_at?->timezone($tz)->format('d M Y, H:i:s \I\S\T') ?? 'Never';
         $quotesDetail = $mappedCount === 0
-            ? 'No NSE watchlist instruments mapped to provider instrument keys yet (run Sync Instruments).'
+            ? 'No NSE watchlist instruments mapped to provider instrument keys yet (run Sync NSE Instruments).'
             : ($latestQuote === null
                 ? sprintf('%d watchlist instrument(s) mapped, but zero genuine quotes fetched yet.', $mappedCount)
-                : sprintf('Mapped: %d | Latest quote: %s (%s).', $mappedCount, $latestQuote->freshness_status, $latestQuote->received_at?->timezone($tz)->format('d M H:i:s')));
+                : ($isMarketOpen
+                    ? sprintf('Mapped: %d | Session: OPEN | Latest genuine quote: %s (%s).', $mappedCount, $latestQuote->freshness_status, $quoteTimeStr)
+                    : sprintf('Mapped: %d | Session: %s | Last genuine quote: %s (%s).', $mappedCount, $marketSession['status'], $latestQuote->freshness_status, $quoteTimeStr)));
 
-        // 4. Indicator history depth (minimum 35 completed non-demo bars on at least 1 mapped stock)
-        $historyCount = 0;
-        $firstMapped = Instrument::query()->active()->watchlist()->whereNotNull('provider_instrument_id')->first();
-        if ($firstMapped !== null) {
-            $historyCount = MarketCandle::query()
-                ->where('instrument_id', $firstMapped->id)
-                ->where('is_demo', false)
-                ->where('is_completed', true)
-                ->count();
+        // 4. Indicator history depth across mapped watchlist instruments, required timeframes (15m & 1d), and active strategy warmups
+        $activeStrategies = Schema::hasTable('trading_strategies')
+            ? TradingStrategy::query()->where('status', 'ACTIVE')->where('is_experimental', false)->get()
+            : collect();
+        $requiredBars = 35;
+        foreach ($activeStrategies as $strat) {
+            $warmup = $this->signalEvaluator->warmupBarsRequired($strat);
+            if ($warmup > $requiredBars) {
+                $requiredBars = $warmup;
+            }
         }
-        $historyOk = $historyCount >= 35;
-        $historyDetail = $historyOk
-            ? sprintf('%s has %d completed non-demo candle(s) ready for strategy warmup.', $firstMapped?->symbol ?? 'NSE', $historyCount)
-            : sprintf('Only %d completed non-demo candle(s) stored (need >= 35; run Historical Backfill).', $historyCount);
+
+        $allWatchlist = Instrument::query()->active()->watchlist()->orderBy('symbol')->get();
+        $historyMatrix = [];
+        $readySymbols = [];
+        $blockedSymbols = [];
+        $totalGenuine = 0;
+        $totalCompletedGenuine = 0;
+
+        foreach ($allWatchlist as $inst) {
+            $row15m = $this->countInstrumentTimeframeHistory($inst->id, '15m', $requiredBars);
+            $row1d = $this->countInstrumentTimeframeHistory($inst->id, '1d', $requiredBars);
+
+            $totalGenuine += $row15m['total_genuine'] + $row1d['total_genuine'];
+            $totalCompletedGenuine += $row15m['completed_valid'] + $row1d['completed_valid'];
+
+            $missingReasons = [];
+            if (empty($inst->provider_instrument_id)) {
+                $missingReasons[] = 'Missing Upstox mapping';
+            }
+            if ($row15m['completed_valid'] < $requiredBars) {
+                $missingReasons[] = sprintf('15m: %d/%d', $row15m['completed_valid'], $requiredBars);
+            }
+            if ($row1d['completed_valid'] < $requiredBars) {
+                $missingReasons[] = sprintf('1d: %d/%d', $row1d['completed_valid'], $requiredBars);
+            }
+
+            $instReady = empty($inst->provider_instrument_id) === false
+                && $row15m['completed_valid'] >= $requiredBars
+                && $row1d['completed_valid'] >= $requiredBars;
+
+            if ($instReady) {
+                $readySymbols[] = $inst->symbol;
+            } else {
+                $blockedSymbols[] = sprintf('%s (%s)', $inst->symbol, implode(', ', $missingReasons));
+            }
+
+            $historyMatrix[] = [
+                'instrument_id' => $inst->id,
+                'symbol' => $inst->symbol,
+                'mapped' => ! empty($inst->provider_instrument_id),
+                'total_genuine_15m' => $row15m['total_genuine'],
+                'completed_15m' => $row15m['completed_valid'],
+                'last_15m' => $row15m['last_completed_at'],
+                'total_genuine_1d' => $row1d['total_genuine'],
+                'completed_1d' => $row1d['completed_valid'],
+                'last_1d' => $row1d['last_completed_at'],
+                'required_bars' => $requiredBars,
+                'is_ready' => $instReady,
+                'blocking_reason' => $instReady ? 'READY' : implode('; ', $missingReasons),
+            ];
+        }
+
+        $totalWatchlistCount = $allWatchlist->count();
+        $readyCount = count($readySymbols);
+        $historyOk = $totalWatchlistCount > 0 && $readyCount === $totalWatchlistCount;
+        $historyStatus = match (true) {
+            $historyOk => 'PASS',
+            $readyCount > 0 => 'PARTIAL',
+            default => 'ACTION_REQUIRED',
+        };
+        $historyDetail = match (true) {
+            $historyOk => sprintf(
+                'All %d/%d watchlist instruments ready (required >= %d bars; %d total completed genuine candles stored).',
+                $readyCount,
+                $totalWatchlistCount,
+                $requiredBars,
+                $totalCompletedGenuine
+            ),
+            $readyCount > 0 => sprintf(
+                '%d/%d instrument(s) ready [%s] (%d completed genuine candles stored); %d blocked awaiting backfill (%s).',
+                $readyCount,
+                $totalWatchlistCount,
+                implode(', ', $readySymbols),
+                $totalCompletedGenuine,
+                count($blockedSymbols),
+                implode('; ', array_slice($blockedSymbols, 0, 3)).(count($blockedSymbols) > 3 ? '…' : '')
+            ),
+            default => sprintf(
+                '0/%d watchlist instruments meet >= %d completed non-demo 15m+1d bars (%d genuine candles stored).',
+                $totalWatchlistCount,
+                $requiredBars,
+                $totalCompletedGenuine
+            ),
+        };
 
         // 5. MySQL database verification
         $mysqlRecorded = Cache::get('readiness:mysql_verified_at');
@@ -108,13 +211,47 @@ class ProductionReadinessService
             ? sprintf('Running MySQL driver.%s', $mysqlRecorded ? ' Verified at '.$mysqlRecorded.'.' : ' Run php artisan test --group=mysql-concurrency on smart_trader_ai_test.')
             : sprintf('Current driver is "%s"; production readiness requires MySQL 8.x/InnoDB + concurrency test pass.', $driver);
 
-        // 6. Scheduler & Queue worker heartbeats
+        // 6. Scheduler & Real Queue Worker Health
         $monitorBeat = Schema::hasTable('automation_heartbeats')
             ? AutomationHeartbeat::query()->where('runner_key', 'monitor')->first()
             : null;
         $schedOk = $monitorBeat !== null && $monitorBeat->last_finished_at !== null && $monitorBeat->last_finished_at->gte(Carbon::now()->subMinutes(5));
+
         $failedJobs = Schema::hasTable('failed_jobs') ? DB::table('failed_jobs')->count() : 0;
-        $queueOk = $failedJobs === 0 && config('queue.default') !== null;
+        $pendingJobs = Schema::hasTable('jobs') ? DB::table('jobs')->count() : 0;
+        $oldestCreatedAt = Schema::hasTable('jobs') ? DB::table('jobs')->min('created_at') : null;
+        $oldestPendingAgeSec = $oldestCreatedAt !== null ? max(0, time() - (int) $oldestCreatedAt) : 0;
+
+        $workerBeat = Schema::hasTable('automation_heartbeats')
+            ? AutomationHeartbeat::query()->where('runner_key', 'queue_worker')->first()
+            : null;
+        $staleMinutes = max(5, (int) config('trading.market_data.queue_worker_stale_minutes', 15));
+        $workerFresh = $workerBeat !== null
+            && $workerBeat->last_finished_at !== null
+            && $workerBeat->last_finished_at->gte(Carbon::now()->subMinutes($staleMinutes));
+        $queueStalled = $pendingJobs > 0 && $oldestPendingAgeSec > 120;
+        $queueOk = $failedJobs === 0 && ! $queueStalled && $workerFresh;
+
+        $queueSummary = is_array($workerBeat?->last_summary_json) ? $workerBeat->last_summary_json : [];
+        $queueDetail = match (true) {
+            $failedJobs > 0 => sprintf('Connection: %s | Failed jobs: %d (inspect & fix before continuing).', (string) config('queue.default'), $failedJobs),
+            $queueStalled => sprintf('Connection: %s | STALLED: %d pending job(s), oldest %ds old; start queue:work.', (string) config('queue.default'), $pendingJobs, $oldestPendingAgeSec),
+            ! $workerFresh => sprintf(
+                'Connection: %s | Pending: %d | Failed: %d | Last verified worker job: %s (run queue:work & dispatch diagnostic).',
+                (string) config('queue.default'),
+                $pendingJobs,
+                $failedJobs,
+                $workerBeat?->last_finished_at?->timezone($tz)->format('d M Y, H:i:s \I\S\T') ?? 'Never'
+            ),
+            default => sprintf(
+                'Connection: %s | Worker executed %s (ID: %s) | Pending: %d | Failed: %d.',
+                (string) config('queue.default'),
+                $workerBeat->last_finished_at->timezone($tz)->format('d M Y, H:i:s \I\S\T'),
+                (string) ($queueSummary['diagnostic_id'] ?? 'verified'),
+                $pendingJobs,
+                $failedJobs
+            ),
+        };
 
         // 7. Risk & Paper-only safety
         $riskOk = config('trading.paper_only', true) === true
@@ -161,11 +298,11 @@ class ProductionReadinessService
             ],
             [
                 'key' => 'indicator_history',
-                'label' => 'Indicator Historical Candles (>= 35 bars)',
-                'status' => $historyOk ? 'PASS' : 'ACTION_REQUIRED',
+                'label' => sprintf('Indicator Historical Candles (>= %d bars per watchlist stock)', $requiredBars),
+                'status' => $historyStatus,
                 'required' => true,
                 'detail' => $historyDetail,
-                'action' => 'Backfill 15m and 1d historical candles from /settings/integrations.',
+                'action' => 'Run Backfill All Watchlist Instruments (15m=30d, 1d=90d) from /settings/integrations.',
             ],
             [
                 'key' => 'mysql_concurrency',
@@ -181,17 +318,17 @@ class ProductionReadinessService
                 'status' => $schedOk ? 'PASS' : 'ACTION_REQUIRED',
                 'required' => true,
                 'detail' => $schedOk
-                    ? 'Last monitor beat: '.$monitorBeat->last_finished_at->timezone($tz)->format('d M H:i:s IST')
-                    : 'No recent 5-minute scheduler heartbeat recorded; configure Hostinger 1-minute cron.',
-                'action' => 'Configure * * * * * php artisan schedule:run on Hostinger.',
+                    ? 'Last monitor beat: '.$monitorBeat->last_finished_at->timezone($tz)->format('d M Y, H:i:s \I\S\T')
+                    : 'No recent 5-minute scheduler heartbeat recorded; run schedule:work locally or 1-min cron on Hostinger.',
+                'action' => 'Run php artisan schedule:work (local) or * * * * * php artisan schedule:run (Hostinger).',
             ],
             [
                 'key' => 'queue_worker',
                 'label' => 'Laravel Queue Worker Health',
                 'status' => $queueOk ? 'PASS' : 'ACTION_REQUIRED',
                 'required' => true,
-                'detail' => sprintf('Connection: %s | Failed jobs: %d.', (string) config('queue.default'), $failedJobs),
-                'action' => 'Run php artisan queue:work --stop-when-empty via cron/worker and clear failed jobs.',
+                'detail' => $queueDetail,
+                'action' => 'Start queue:work (or Hostinger cron queue:work --stop-when-empty) and click Dispatch Queue Diagnostic.',
             ],
             [
                 'key' => 'risk_paper_safety',
@@ -240,12 +377,67 @@ class ProductionReadinessService
             array_filter($required, fn (array $c): bool => $c['status'] !== 'PASS')
         ));
 
+        $technicalRequired = array_filter($required, fn (array $c): bool => $c['key'] !== 'owner_activation');
+        $technicalPassed = array_filter($technicalRequired, fn (array $c): bool => $c['status'] === 'PASS');
+
         return [
             'is_ready' => count($passed) === count($required),
             'passed_count' => count($passed),
             'total_required' => count($required),
+            'technical_passed_count' => count($technicalPassed),
+            'technical_total' => count($technicalRequired),
+            'owner_activated' => $activationOk,
+            'market_session' => $marketSession,
+            'history_summary' => [
+                'total_genuine_candles' => $totalGenuine,
+                'completed_genuine_candles' => $totalCompletedGenuine,
+                'ready_instruments' => $readyCount,
+                'total_watchlist' => $totalWatchlistCount,
+                'required_bars' => $requiredBars,
+            ],
+            'history_matrix' => $historyMatrix,
+            'queue_health' => [
+                'connection' => (string) config('queue.default'),
+                'pending_jobs' => $pendingJobs,
+                'oldest_pending_age_seconds' => $oldestPendingAgeSec,
+                'failed_jobs' => $failedJobs,
+                'worker_fresh' => $workerFresh,
+                'last_worker_completed_at' => $workerBeat?->last_finished_at?->timezone($tz)->format('d M Y, H:i:s \I\S\T'),
+                'diagnostic_id' => $queueSummary['diagnostic_id'] ?? null,
+            ],
             'blockers' => $blockers,
             'checks' => $checks,
+        ];
+    }
+
+    /**
+     * @return array{total_genuine: int, completed_valid: int, missing_bars: int, last_completed_at: ?string}
+     */
+    private function countInstrumentTimeframeHistory(int $instrumentId, string $timeframe, int $requiredBars): array
+    {
+        $totalGenuine = MarketCandle::query()
+            ->where('instrument_id', $instrumentId)
+            ->where('timeframe', $timeframe)
+            ->where('is_demo', false)
+            ->count();
+
+        $completedQuery = MarketCandle::query()
+            ->where('instrument_id', $instrumentId)
+            ->where('timeframe', $timeframe)
+            ->where('is_demo', false)
+            ->where('is_completed', true)
+            ->where(function ($q): void {
+                $q->whereNull('quality_status')->orWhere('quality_status', 'VALID');
+            });
+
+        $completedValid = (clone $completedQuery)->count();
+        $lastTime = (clone $completedQuery)->max('candle_time');
+
+        return [
+            'total_genuine' => $totalGenuine,
+            'completed_valid' => $completedValid,
+            'missing_bars' => max(0, $requiredBars - $completedValid),
+            'last_completed_at' => $lastTime ? (string) $lastTime : null,
         ];
     }
 }

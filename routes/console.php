@@ -51,3 +51,9 @@ Schedule::command('trading:prune-automation-logs')
     ->timezone($timezone)
     ->withoutOverlapping(10)
     ->name('nse-paper-prune-logs');
+
+Schedule::command('trading:queue-diagnostic')
+    ->everyFiveMinutes()
+    ->timezone($timezone)
+    ->withoutOverlapping(2)
+    ->name('queue-worker-heartbeat-diagnostic');

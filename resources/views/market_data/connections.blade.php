@@ -59,7 +59,7 @@
                 <div class="text-muted">Auth Mode / Token Expiry</div>
                 <div class="fw-semibold">{{ strtoupper($health['auth_mode']) }}</div>
                 <div class="{{ $health['token_expired'] ? 'text-danger fw-bold' : 'text-muted' }}">
-                    Expires: {{ $health['token_expires_at'] ? \Carbon\Carbon::parse($health['token_expires_at'])->timezone('Asia/Kolkata')->format('d M Y H:i IST') : 'Not Connected' }}
+                    Expires: {{ $health['token_expires_at'] ? \Carbon\Carbon::parse($health['token_expires_at'])->timezone('Asia/Kolkata')->format('d M Y, H:i \I\S\T') : 'Not Connected' }}
                 </div>
             </div>
             <div class="col-md-3">
@@ -69,8 +69,8 @@
             </div>
             <div class="col-md-3">
                 <div class="text-muted">Sync &amp; Candle Freshness</div>
-                <div>Last Sync: {{ $health['last_synced_at'] ? \Carbon\Carbon::parse($health['last_synced_at'])->format('d M H:i') : 'Never' }}</div>
-                <div>Last Quote: {{ $health['last_quote_at'] ? \Carbon\Carbon::parse($health['last_quote_at'])->format('d M H:i:s') : 'Never' }}</div>
+                <div>Last Sync: {{ $health['last_synced_at'] ? \Carbon\Carbon::parse($health['last_synced_at'])->timezone('Asia/Kolkata')->format('d M Y, H:i \I\S\T') : 'Never' }}</div>
+                <div>Last Quote: {{ $health['last_quote_at'] ? \Carbon\Carbon::parse($health['last_quote_at'])->timezone('Asia/Kolkata')->format('d M Y, H:i:s \I\S\T') : 'Never' }}</div>
             </div>
             <div class="col-md-3">
                 <div class="text-muted">API Errors / Rate Limit / Latency</div>

@@ -9,6 +9,7 @@ use App\Models\MarketDataSyncRun;
 use App\Models\MarketQuote;
 use App\Models\User;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 
@@ -30,96 +31,136 @@ class MarketDataIngestionService
     ): MarketDataSyncRun {
         $started = microtime(true);
         $startedAt = Carbon::now();
-        $provider = $this->providerManager->provider($connection->provider_code);
-        $res = $provider->getInstrumentMaster($connection, 'NSE');
+        $lock = Cache::lock('trading:lock:sync_instruments:'.$connection->provider_code, 120);
 
-        if (! $res['ok']) {
-            $connection->increment('api_error_count');
-            $connection->last_error = $res['error'];
-            $connection->save();
-
+        if (! $lock->get()) {
             return MarketDataSyncRun::query()->create([
                 'provider_code' => $connection->provider_code,
                 'sync_type' => 'INSTRUMENTS',
-                'status' => 'FAILED',
+                'status' => 'SKIPPED',
                 'records_fetched' => 0,
                 'records_upserted' => 0,
                 'records_rejected' => 0,
                 'duration_ms' => (int) round((microtime(true) - $started) * 1000.0),
-                'error_message' => $res['error'],
+                'error_message' => 'Instrument master sync lock already active; concurrent duplicate sync skipped.',
                 'triggered_by' => $actor?->id,
                 'started_at' => $startedAt,
                 'finished_at' => Carbon::now(),
             ]);
         }
 
-        $fetched = count($res['instruments']);
-        $upserted = 0;
-        $now = Carbon::now();
-        $existingBySymbol = Instrument::query()
-            ->where('exchange', 'NSE')
-            ->get()
-            ->keyBy(fn (Instrument $i): string => strtoupper($i->symbol));
+        try {
+            $provider = $this->providerManager->provider($connection->provider_code);
+            $res = $provider->getInstrumentMaster($connection, 'NSE');
 
-        DB::transaction(function () use ($res, $connection, $seedWatchlistOnly, $existingBySymbol, $now, &$upserted): void {
+            if (! $res['ok']) {
+                $connection->increment('api_error_count');
+                $connection->last_error = $res['error'];
+                $connection->save();
+
+                return MarketDataSyncRun::query()->create([
+                    'provider_code' => $connection->provider_code,
+                    'sync_type' => 'INSTRUMENTS',
+                    'status' => 'FAILED',
+                    'records_fetched' => 0,
+                    'records_upserted' => 0,
+                    'records_rejected' => 0,
+                    'duration_ms' => (int) round((microtime(true) - $started) * 1000.0),
+                    'error_message' => $res['error'],
+                    'triggered_by' => $actor?->id,
+                    'started_at' => $startedAt,
+                    'finished_at' => Carbon::now(),
+                ]);
+            }
+
+            $deduped = [];
             foreach ($res['instruments'] as $item) {
-                $symbol = strtoupper((string) $item['symbol']);
-                $existing = $existingBySymbol->get($symbol);
-
-                if ($seedWatchlistOnly && $existing === null) {
+                $sym = strtoupper((string) ($item['symbol'] ?? ''));
+                if ($sym === '') {
                     continue;
                 }
-
-                if ($existing !== null) {
-                    $existing->update([
-                        'provider_code' => $connection->provider_code,
-                        'provider_instrument_id' => $item['provider_instrument_id'],
-                        'isin' => $item['isin'] ?: $existing->isin,
-                        'instrument_type' => $item['instrument_type'] ?? 'EQ',
-                        'tick_size' => $item['tick_size'] ?? $existing->tick_size,
-                        'lot_size' => $item['lot_size'] ?? $existing->lot_size,
-                        'last_synced_at' => $now,
-                    ]);
-                    $upserted++;
-                } else {
-                    Instrument::query()->create([
-                        'symbol' => $symbol,
-                        'exchange' => 'NSE',
-                        'provider_code' => $connection->provider_code,
-                        'provider_instrument_id' => $item['provider_instrument_id'],
-                        'name' => $item['name'],
-                        'isin' => $item['isin'],
-                        'series' => 'EQ',
-                        'instrument_type' => $item['instrument_type'] ?? 'EQ',
-                        'lot_size' => max(1, (int) ($item['lot_size'] ?? 1)),
-                        'tick_size' => max(0.01, (float) ($item['tick_size'] ?? 0.05)),
-                        'is_watchlist' => false,
-                        'is_active' => true,
-                        'is_demo_data' => false,
-                        'data_source' => $connection->provider_code,
-                        'last_synced_at' => $now,
-                    ]);
-                    $upserted++;
-                }
+                $deduped[$sym] = $item;
             }
-        });
+            unset($res['instruments']);
 
-        $connection->last_synced_at = $now;
-        $connection->save();
+            $fetched = count($deduped);
+            $upserted = 0;
+            $now = Carbon::now();
+            $batchSize = max(50, (int) config('trading.market_data.sync_batch_size', 250));
+            $existingBySymbol = Instrument::query()
+                ->where('exchange', 'NSE')
+                ->get()
+                ->keyBy(fn (Instrument $i): string => strtoupper($i->symbol));
 
-        return MarketDataSyncRun::query()->create([
-            'provider_code' => $connection->provider_code,
-            'sync_type' => 'INSTRUMENTS',
-            'status' => 'OK',
-            'records_fetched' => $fetched,
-            'records_upserted' => $upserted,
-            'records_rejected' => 0,
-            'duration_ms' => (int) round((microtime(true) - $started) * 1000.0),
-            'summary_json' => ['mapped_existing_only' => $seedWatchlistOnly],
-            'triggered_by' => $actor?->id,
-            'started_at' => $startedAt,
-            'finished_at' => Carbon::now(),
-        ]);
+            foreach (array_chunk(array_values($deduped), $batchSize) as $chunk) {
+                DB::transaction(function () use ($chunk, $connection, $seedWatchlistOnly, $existingBySymbol, $now, &$upserted): void {
+                    foreach ($chunk as $item) {
+                        $symbol = strtoupper((string) $item['symbol']);
+                        $existing = $existingBySymbol->get($symbol);
+
+                        if ($seedWatchlistOnly && $existing === null) {
+                            continue;
+                        }
+
+                        if ($existing !== null) {
+                            $existing->update([
+                                'provider_code' => $connection->provider_code,
+                                'provider_instrument_id' => $item['provider_instrument_id'],
+                                'isin' => $item['isin'] ?: $existing->isin,
+                                'instrument_type' => $item['instrument_type'] ?? 'EQ',
+                                'tick_size' => $item['tick_size'] ?? $existing->tick_size,
+                                'lot_size' => $item['lot_size'] ?? $existing->lot_size,
+                                'last_synced_at' => $now,
+                            ]);
+                            $upserted++;
+                        } else {
+                            $created = Instrument::query()->create([
+                                'symbol' => $symbol,
+                                'exchange' => 'NSE',
+                                'provider_code' => $connection->provider_code,
+                                'provider_instrument_id' => $item['provider_instrument_id'],
+                                'name' => $item['name'],
+                                'isin' => $item['isin'],
+                                'series' => 'EQ',
+                                'instrument_type' => $item['instrument_type'] ?? 'EQ',
+                                'lot_size' => max(1, (int) ($item['lot_size'] ?? 1)),
+                                'tick_size' => max(0.01, (float) ($item['tick_size'] ?? 0.05)),
+                                'is_watchlist' => false,
+                                'is_active' => true,
+                                'is_demo_data' => false,
+                                'data_source' => $connection->provider_code,
+                                'last_synced_at' => $now,
+                            ]);
+                            $existingBySymbol->put($symbol, $created);
+                            $upserted++;
+                        }
+                    }
+                });
+            }
+
+            $connection->last_synced_at = $now;
+            $connection->save();
+
+            return MarketDataSyncRun::query()->create([
+                'provider_code' => $connection->provider_code,
+                'sync_type' => 'INSTRUMENTS',
+                'status' => 'OK',
+                'records_fetched' => $fetched,
+                'records_upserted' => $upserted,
+                'records_rejected' => 0,
+                'duration_ms' => (int) round((microtime(true) - $started) * 1000.0),
+                'summary_json' => [
+                    'mapped_existing_only' => $seedWatchlistOnly,
+                    'batch_size' => $batchSize,
+                    'peak_memory_bytes' => memory_get_peak_usage(false),
+                ],
+                'triggered_by' => $actor?->id,
+                'started_at' => $startedAt,
+                'finished_at' => Carbon::now(),
+            ]);
+        } finally {
+            $lock->release();
+        }
     }
 
     /**

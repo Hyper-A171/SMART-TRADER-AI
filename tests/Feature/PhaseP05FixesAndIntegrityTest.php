@@ -25,7 +25,6 @@ use App\Services\Learning\PostTradeInvestigationService;
 use App\Services\Strategy\StrategySignalEvaluator;
 use App\Services\Trading\AutomatedTradingService;
 use App\Services\Trading\ManualPaperTradingEngine;
-use App\Services\Trading\RiskManagementService;
 use App\Services\Trading\VirtualPortfolioService;
 use Carbon\Carbon;
 use Database\Seeders\TradingStrategySeeder;
@@ -138,7 +137,7 @@ class PhaseP05FixesAndIntegrityTest extends TestCase
             ]);
         }
 
-        $experiment = \App\Models\LearningExperiment::query()->create([
+        $experiment = LearningExperiment::query()->create([
             'user_id' => $this->userA->id,
             'strategy_id' => $strategy->id,
             'title' => 'Zero-trade Bollinger test',
@@ -187,7 +186,7 @@ class PhaseP05FixesAndIntegrityTest extends TestCase
             ]);
         }
 
-        $experiment = \App\Models\LearningExperiment::query()->create([
+        $experiment = LearningExperiment::query()->create([
             'user_id' => $this->userA->id,
             'strategy_id' => $strategy->id,
             'title' => 'Few-trades validation test',
@@ -385,7 +384,7 @@ class PhaseP05FixesAndIntegrityTest extends TestCase
             $investigator->investigate($trade);
         }
 
-        $exp = \App\Models\LearningExperiment::query()->where('strategy_id', $bollinger->id)->firstOrFail();
+        $exp = LearningExperiment::query()->where('strategy_id', $bollinger->id)->firstOrFail();
         $candidate = $exp->proposed_changes_json['candidate_parameters'];
 
         $this->assertArrayNotHasKey('adx_min', $candidate);

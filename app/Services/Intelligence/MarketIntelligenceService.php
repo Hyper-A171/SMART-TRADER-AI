@@ -47,6 +47,17 @@ class MarketIntelligenceService
         $isOwner = $this->accessService->isAuthorizedOwner($user);
         $dataMode = strtoupper((string) ($portfolio?->data_mode ?: 'DEMO'));
         $onlyDemo = ! $isOwner ? true : ($dataMode === 'LIVE_MARKET_PAPER' ? false : null);
+        if ($isOwner && $onlyDemo === null) {
+            $hasGenuine = MarketCandle::query()
+                ->where('instrument_id', $instrument->id)
+                ->where('timeframe', $timeframe)
+                ->where('is_demo', false)
+                ->where('is_completed', true)
+                ->exists();
+            if ($hasGenuine) {
+                $onlyDemo = false;
+            }
+        }
 
         $candles = $this->marketDataService->getCandles($instrument, $timeframe, $limit, null, $onlyDemo);
         if ($candles->isEmpty() && $onlyDemo !== false) {

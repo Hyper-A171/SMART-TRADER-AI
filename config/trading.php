@@ -116,6 +116,8 @@ return [
         'access_mode' => env('MARKET_DATA_ACCESS_MODE', 'OWNER_ONLY'),
         'auto_sync_enabled' => (bool) env('MARKET_DATA_AUTO_SYNC_ENABLED', false),
         'quote_poll_interval_seconds' => (int) env('MARKET_DATA_QUOTE_POLL_SECONDS', 60),
+        'sync_batch_size' => (int) env('MARKET_DATA_SYNC_BATCH_SIZE', 250),
+        'queue_worker_stale_minutes' => (int) env('QUEUE_WORKER_STALE_MINUTES', 15),
         'retry_attempts' => (int) env('MARKET_DATA_RETRY_ATTEMPTS', 2),
         'retry_backoff_ms' => (int) env('MARKET_DATA_RETRY_BACKOFF_MS', 400),
         'token_expiry_warning_days' => (int) env('MARKET_DATA_TOKEN_WARNING_DAYS', 14),

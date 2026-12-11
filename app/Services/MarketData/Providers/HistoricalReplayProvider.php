@@ -2,6 +2,7 @@
 
 namespace App\Services\MarketData\Providers;
 
+use App\Models\Instrument;
 use App\Models\MarketCandle;
 use App\Models\MarketDataProviderConnection;
 use Carbon\Carbon;
@@ -21,7 +22,7 @@ class HistoricalReplayProvider extends DemoMarketDataProvider
         Carbon $to,
     ): array {
         $symbol = preg_replace('/^(DEMO|NSE_EQ)\|/', '', $providerInstrumentId);
-        $inst = \App\Models\Instrument::query()->where('symbol', $symbol)->first();
+        $inst = Instrument::query()->where('symbol', $symbol)->first();
         if ($inst === null) {
             return ['ok' => false, 'rejection_code' => 'SYMBOL_MAPPING_MISSING', 'error' => 'Instrument missing.', 'candles' => []];
         }

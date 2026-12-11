@@ -2,13 +2,9 @@
 
 namespace Tests\Feature;
 
-use App\Enums\OrderSide;
 use App\Enums\OrderStatus;
-use App\Enums\OrderType;
 use App\Enums\PositionStatus;
-use App\Enums\TradingStyle;
 use App\Jobs\InvestigateCompletedTradeJob;
-use App\Jobs\MonitorPaperPositionsJob;
 use App\Jobs\RunAutomatedStrategyJob;
 use App\Models\AutomationHeartbeat;
 use App\Models\AutomationLog;
@@ -16,7 +12,6 @@ use App\Models\Instrument;
 use App\Models\LearningAlert;
 use App\Models\MarketCandle;
 use App\Models\PaperOrder;
-use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
 use App\Models\PaperTrade;
 use App\Models\TradeErrorReport;

@@ -48,7 +48,20 @@ class MarketDataController extends Controller
             // Force strict DEMO-only view for non-owner accounts so personal Upstox data never leaks.
             $onlyDemo = true;
         } else {
-            $onlyDemo = $portfolio?->data_mode === 'LIVE_MARKET_PAPER' ? false : null;
+            if ($portfolio?->data_mode === 'LIVE_MARKET_PAPER' || $request->boolean('only_live')) {
+                $onlyDemo = false;
+            } elseif ($request->boolean('only_demo')) {
+                $onlyDemo = true;
+            } else {
+                // Authorized owner sees verified genuine completed candles when stored for this instrument/timeframe, without mixing demo bars.
+                $hasGenuine = MarketCandle::query()
+                    ->where('instrument_id', $instrument->id)
+                    ->where('timeframe', $timeframe)
+                    ->where('is_demo', false)
+                    ->where('is_completed', true)
+                    ->exists();
+                $onlyDemo = $hasGenuine ? false : null;
+            }
         }
 
         return response()->json(

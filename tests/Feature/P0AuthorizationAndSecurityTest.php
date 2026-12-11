@@ -7,6 +7,7 @@ use App\Models\BacktestResult;
 use App\Models\Instrument;
 use App\Models\LearningAlert;
 use App\Models\LearningExperiment;
+use App\Models\MarketCandle;
 use App\Models\PaperOrder;
 use App\Models\PaperTrade;
 use App\Models\TradeErrorReport;
@@ -14,6 +15,7 @@ use App\Models\TradingStrategy;
 use App\Models\User;
 use App\Models\UserDemoQuote;
 use App\Models\UserStrategySetting;
+use App\Services\Learning\ExperimentValidationService;
 use App\Services\Trading\VirtualPortfolioService;
 use Carbon\Carbon;
 use Database\Seeders\TradingStrategySeeder;
@@ -135,7 +137,7 @@ class P0AuthorizationAndSecurityTest extends TestCase
             };
             $price = round($price + $delta, 2);
             $open = round($price - ($delta * 0.4), 2);
-            \App\Models\MarketCandle::query()->create([
+            MarketCandle::query()->create([
                 'instrument_id' => $this->demoStock->id,
                 'timeframe' => '15m',
                 'candle_time' => $t0->copy()->addMinutes($i * 15),
@@ -149,7 +151,7 @@ class P0AuthorizationAndSecurityTest extends TestCase
             ]);
         }
 
-        $experimentB = app(\App\Services\Learning\ExperimentValidationService::class)
+        $experimentB = app(ExperimentValidationService::class)
             ->validateOnUnseenData($experimentB, $this->demoStock, '15m');
         $this->assertSame('VALIDATED', $experimentB->status);
 

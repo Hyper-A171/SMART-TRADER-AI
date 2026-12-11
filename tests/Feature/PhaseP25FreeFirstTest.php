@@ -2,8 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Enums\OrderSide;
-use App\Enums\OrderType;
 use App\Enums\TradingStyle;
 use App\Models\AutomationHeartbeat;
 use App\Models\Instrument;
@@ -16,17 +14,14 @@ use App\Models\PaperTrade;
 use App\Models\TradingStrategy;
 use App\Models\User;
 use App\Services\MarketData\MarketDataProviderManager;
-use App\Services\MarketData\MarketDataService;
 use App\Services\Trading\AutomatedTradingService;
 use App\Services\Trading\AutomationControlService;
 use App\Services\Trading\DecimalMath;
-use App\Services\Trading\ManualPaperTradingEngine;
 use App\Services\Trading\ProductionReadinessService;
 use App\Services\Trading\VirtualPortfolioService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;

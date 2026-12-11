@@ -118,6 +118,7 @@ Route::middleware('auth')->group(function (): void {
     Route::get('/settings/integrations', [MarketDataConnectionController::class, 'integrations'])->name('settings.integrations');
     Route::post('/settings/integrations/test-scanner', [MarketDataConnectionController::class, 'testScanner'])->name('settings.integrations.test-scanner');
     Route::post('/settings/integrations/diagnostics', [MarketDataConnectionController::class, 'runDiagnostics'])->name('settings.integrations.diagnostics');
+    Route::post('/settings/integrations/queue-diagnostic', [MarketDataConnectionController::class, 'dispatchQueueDiagnostic'])->name('settings.integrations.queue-diagnostic');
     Route::get('/market-data/connections', [MarketDataConnectionController::class, 'index'])->name('market-data.connections');
     Route::post('/market-data/connections/save', [MarketDataConnectionController::class, 'saveSettings'])->name('market-data.connections.save');
     Route::get('/market-data/oauth/redirect', [MarketDataConnectionController::class, 'redirectOAuth'])->name('market-data.oauth.redirect');
@@ -126,6 +127,8 @@ Route::middleware('auth')->group(function (): void {
     Route::post('/market-data/connections/test', [MarketDataConnectionController::class, 'testConnection'])->name('market-data.connections.test');
     Route::post('/market-data/connections/sync-instruments', [MarketDataConnectionController::class, 'syncInstruments'])->name('market-data.connections.sync-instruments');
     Route::post('/market-data/connections/backfill', [MarketDataConnectionController::class, 'backfill'])->name('market-data.connections.backfill');
+    Route::post('/market-data/connections/backfill-all', [MarketDataConnectionController::class, 'backfillAll'])->name('market-data.connections.backfill-all');
+    Route::post('/market-data/connections/retry-failed-backfill', [MarketDataConnectionController::class, 'retryFailedBackfill'])->name('market-data.connections.retry-failed-backfill');
     Route::post('/market-data/connections/refresh-quotes', [MarketDataConnectionController::class, 'refreshQuotes'])->name('market-data.connections.refresh-quotes');
     Route::post('/market-data/watchlist/{instrument}/toggle', [MarketDataConnectionController::class, 'toggleWatchlist'])->name('market-data.watchlist.toggle');
 

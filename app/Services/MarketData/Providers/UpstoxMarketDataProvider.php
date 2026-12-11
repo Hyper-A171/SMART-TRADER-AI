@@ -6,6 +6,7 @@ use App\Contracts\MarketDataProviderInterface;
 use App\Models\MarketDataProviderConnection;
 use App\Services\MarketData\ExchangeCalendarService;
 use Carbon\Carbon;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use Throwable;
@@ -207,9 +208,26 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
         $url = (string) config('trading.market_data.upstox.instruments_url', 'https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz');
         $this->assertTrustedHost($url);
 
+        $tmpPath = tempnam(sys_get_temp_dir(), 'upstox_nse_master_');
+        if ($tmpPath === false) {
+            return [
+                'ok' => false,
+                'rejection_code' => 'PROVIDER_DISCONNECTED',
+                'error' => 'Unable to allocate temporary file for bounded-memory NSE instrument master streaming.',
+                'instruments' => [],
+            ];
+        }
+
+        $gzHandle = null;
+        $rawHandle = null;
+
         try {
+            $retryAttempts = max(1, (int) config('trading.market_data.retry_attempts', 2));
+            $retryDelayMs = max(100, (int) config('trading.market_data.retry_backoff_ms', 400));
+
             $resp = Http::timeout(max(30, $this->timeoutSeconds()))
-                ->withOptions(['stream' => true])
+                ->retry($retryAttempts, $retryDelayMs, throw: false)
+                ->withOptions(['sink' => $tmpPath])
                 ->get($url);
 
             if (! $resp->successful()) {
@@ -221,10 +239,25 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
                 ];
             }
 
-            $stream = $resp->toPsrResponse()->getBody();
-            if ($stream->isSeekable()) {
-                $stream->rewind();
+            if (@filesize($tmpPath) === 0 || ! is_file($tmpPath)) {
+                $body = $resp->body();
+                if ($body !== '') {
+                    file_put_contents($tmpPath, $body);
+                    unset($body);
+                }
             }
+
+            if (@filesize($tmpPath) === 0) {
+                return [
+                    'ok' => false,
+                    'rejection_code' => 'INVALID_MARKET_DATA',
+                    'error' => 'Empty payload received from NSE instrument master.',
+                    'instruments' => [],
+                ];
+            }
+
+            $magic = (string) @file_get_contents($tmpPath, false, null, 0, 2);
+            $isGzip = $magic === "\x1f\x8b" || (str_ends_with(strtolower($url), '.gz') && $magic === "\x1f\x8b");
 
             $normalized = [];
             $buffer = '';
@@ -232,37 +265,52 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
             $inString = false;
             $escaped = false;
             $sawObject = false;
-            $isGzip = null;
-            $inflateCtx = null;
 
-            while (! $stream->eof()) {
-                $rawChunk = $stream->read(65536);
-                if ($rawChunk === '') {
-                    continue;
+            if ($isGzip) {
+                $gzHandle = @gzopen($tmpPath, 'rb');
+                if ($gzHandle === false) {
+                    return [
+                        'ok' => false,
+                        'rejection_code' => 'INVALID_MARKET_DATA',
+                        'error' => 'Unable to open gzipped NSE instrument master temp stream.',
+                        'instruments' => [],
+                    ];
                 }
 
-                if ($isGzip === null) {
-                    $isGzip = str_starts_with($rawChunk, "\x1f\x8b") || str_ends_with(strtolower($url), '.gz');
-                    if ($isGzip && str_starts_with($rawChunk, "\x1f\x8b")) {
-                        $inflateCtx = inflate_init(ZLIB_ENCODING_GZIP);
-                    } else {
-                        $isGzip = false;
+                while (! gzeof($gzHandle)) {
+                    $chunk = @gzread($gzHandle, 65536);
+                    if (! is_string($chunk) || $chunk === '') {
+                        if ($chunk === false) {
+                            break;
+                        }
+
+                        continue;
                     }
+
+                    $this->consumeInstrumentJsonChunk($chunk, $buffer, $depth, $inString, $escaped, $sawObject, $normalized);
+                }
+            } else {
+                $rawHandle = @fopen($tmpPath, 'rb');
+                if ($rawHandle === false) {
+                    return [
+                        'ok' => false,
+                        'rejection_code' => 'INVALID_MARKET_DATA',
+                        'error' => 'Unable to open NSE instrument master temp stream.',
+                        'instruments' => [],
+                    ];
                 }
 
-                $decodedChunk = $isGzip && $inflateCtx !== null
-                    ? (string) @inflate_add($inflateCtx, $rawChunk, ZLIB_NO_FLUSH)
-                    : $rawChunk;
+                while (! feof($rawHandle)) {
+                    $chunk = @fread($rawHandle, 65536);
+                    if (! is_string($chunk) || $chunk === '') {
+                        if ($chunk === false) {
+                            break;
+                        }
 
-                if ($decodedChunk !== '') {
-                    $this->consumeInstrumentJsonChunk($decodedChunk, $buffer, $depth, $inString, $escaped, $sawObject, $normalized);
-                }
-            }
+                        continue;
+                    }
 
-            if ($isGzip && $inflateCtx !== null) {
-                $tail = (string) @inflate_add($inflateCtx, '', ZLIB_FINISH);
-                if ($tail !== '') {
-                    $this->consumeInstrumentJsonChunk($tail, $buffer, $depth, $inString, $escaped, $sawObject, $normalized);
+                    $this->consumeInstrumentJsonChunk($chunk, $buffer, $depth, $inString, $escaped, $sawObject, $normalized);
                 }
             }
 
@@ -283,6 +331,16 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
                 'error' => 'Instrument master fetch failed: '.$e->getMessage(),
                 'instruments' => [],
             ];
+        } finally {
+            if (is_resource($gzHandle)) {
+                @gzclose($gzHandle);
+            }
+            if (is_resource($rawHandle)) {
+                @fclose($rawHandle);
+            }
+            if (is_string($tmpPath) && file_exists($tmpPath)) {
+                @unlink($tmpPath);
+            }
         }
     }
 
@@ -778,7 +836,7 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
         return Http::timeout($this->timeoutSeconds())
             ->retry($attempts, fn (int $attempt): int => $backoffMs * $attempt, function (Throwable $e): bool {
                 // Only retry connection timeouts/exceptions cleanly; handle HTTP status explicitly via mapHttpFailure.
-                return ! ($e instanceof \Illuminate\Http\Client\RequestException);
+                return ! ($e instanceof RequestException);
             }, throw: false)
             ->withToken($token)
             ->withHeaders(['Accept' => 'application/json', 'Api-Version' => '2.0'])
