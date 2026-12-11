@@ -332,38 +332,44 @@ class P0AuthorizationAndSecurityTest extends TestCase
 
     public function test_rate_limiting_enforces_429_on_auth_and_trading_routes(): void
     {
-        for ($i = 0; $i < 5; $i++) {
+        // Freeze time so remote DB network latency across 30+ sequential HTTP requests cannot
+        // expire the 60-second Limiter::perMinute window mid-loop.
+        $this->freezeTime(function (): void {
+            for ($i = 0; $i < 5; $i++) {
+                $this->post('/login', [
+                    'email' => 'victim@example.com',
+                    'password' => 'wrong-password',
+                ])->assertStatus(302);
+            }
+
             $this->post('/login', [
                 'email' => 'victim@example.com',
                 'password' => 'wrong-password',
-            ])->assertStatus(302);
-        }
+            ])->assertStatus(429);
 
-        $this->post('/login', [
-            'email' => 'victim@example.com',
-            'password' => 'wrong-password',
-        ])->assertStatus(429);
+            $this->actingAs($this->userA);
+            for ($i = 0; $i < 30; $i++) {
+                $this->post('/paper-orders', [
+                    'instrument_id' => $this->demoStock->id,
+                    'side' => 'BUY',
+                    'order_type' => 'MARKET',
+                    'trading_style' => 'INTRADAY',
+                    'quantity' => 1,
+                    'stop_loss_price' => 88.00, // valid LONG stop-loss below ₹90.05 entry
+                    'target_price' => 94.00,
+                ])->assertStatus(302);
+            }
 
-        $this->actingAs($this->userA);
-        for ($i = 0; $i < 30; $i++) {
             $this->post('/paper-orders', [
                 'instrument_id' => $this->demoStock->id,
                 'side' => 'BUY',
                 'order_type' => 'MARKET',
                 'trading_style' => 'INTRADAY',
                 'quantity' => 1,
-                'stop_loss_price' => 95.00, // invalid SL so rejected quickly without changing cash
-            ]);
-        }
-
-        $this->post('/paper-orders', [
-            'instrument_id' => $this->demoStock->id,
-            'side' => 'BUY',
-            'order_type' => 'MARKET',
-            'trading_style' => 'INTRADAY',
-            'quantity' => 1,
-            'stop_loss_price' => 95.00,
-        ])->assertStatus(429);
+                'stop_loss_price' => 88.00,
+                'target_price' => 94.00,
+            ])->assertStatus(429);
+        });
     }
 
     public function test_webhook_security_middleware_validates_signature_timestamp_and_replay(): void

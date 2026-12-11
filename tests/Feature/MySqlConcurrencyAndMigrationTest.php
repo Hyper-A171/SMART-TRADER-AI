@@ -197,7 +197,7 @@ class MySqlConcurrencyAndMigrationTest extends TestCase
             'order_type' => OrderType::Market->value,
             'trading_style' => TradingStyle::Intraday->value,
             'quantity' => 5,
-            'stop_loss_price' => 84.80,
+            'stop_loss_price' => 85.20,
             'target_price' => 90.50,
             'idempotency_key' => 'mysql-buy-1',
         ]);
