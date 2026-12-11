@@ -208,7 +208,10 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
         $this->assertTrustedHost($url);
 
         try {
-            $resp = Http::timeout(max(20, $this->timeoutSeconds()))->get($url);
+            $resp = Http::timeout(max(30, $this->timeoutSeconds()))
+                ->withOptions(['stream' => true])
+                ->get($url);
+
             if (! $resp->successful()) {
                 return [
                     'ok' => false,
@@ -218,50 +221,57 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
                 ];
             }
 
-            $body = $resp->body();
-            if (str_ends_with(strtolower($url), '.gz')) {
-                $decoded = @gzdecode($body);
-                $body = $decoded !== false ? $decoded : $body;
+            $stream = $resp->toPsrResponse()->getBody();
+            if ($stream->isSeekable()) {
+                $stream->rewind();
             }
 
-            $rows = json_decode($body, true);
-            if (! is_array($rows)) {
+            $normalized = [];
+            $buffer = '';
+            $depth = 0;
+            $inString = false;
+            $escaped = false;
+            $sawObject = false;
+            $isGzip = null;
+            $inflateCtx = null;
+
+            while (! $stream->eof()) {
+                $rawChunk = $stream->read(65536);
+                if ($rawChunk === '') {
+                    continue;
+                }
+
+                if ($isGzip === null) {
+                    $isGzip = str_starts_with($rawChunk, "\x1f\x8b") || str_ends_with(strtolower($url), '.gz');
+                    if ($isGzip && str_starts_with($rawChunk, "\x1f\x8b")) {
+                        $inflateCtx = inflate_init(ZLIB_ENCODING_GZIP);
+                    } else {
+                        $isGzip = false;
+                    }
+                }
+
+                $decodedChunk = $isGzip && $inflateCtx !== null
+                    ? (string) @inflate_add($inflateCtx, $rawChunk, ZLIB_NO_FLUSH)
+                    : $rawChunk;
+
+                if ($decodedChunk !== '') {
+                    $this->consumeInstrumentJsonChunk($decodedChunk, $buffer, $depth, $inString, $escaped, $sawObject, $normalized);
+                }
+            }
+
+            if ($isGzip && $inflateCtx !== null) {
+                $tail = (string) @inflate_add($inflateCtx, '', ZLIB_FINISH);
+                if ($tail !== '') {
+                    $this->consumeInstrumentJsonChunk($tail, $buffer, $depth, $inString, $escaped, $sawObject, $normalized);
+                }
+            }
+
+            if (! $sawObject) {
                 return [
                     'ok' => false,
                     'rejection_code' => 'INVALID_MARKET_DATA',
                     'error' => 'Malformed JSON payload received from NSE instrument master.',
                     'instruments' => [],
-                ];
-            }
-
-            $normalized = [];
-            foreach ($rows as $row) {
-                if (! is_array($row)) {
-                    continue;
-                }
-                if (strtoupper((string) ($row['segment'] ?? '')) !== 'NSE_EQ') {
-                    continue;
-                }
-                if (strtoupper((string) ($row['instrument_type'] ?? 'EQ')) !== 'EQ') {
-                    continue;
-                }
-
-                $symbol = strtoupper(trim((string) ($row['trading_symbol'] ?? '')));
-                $key = trim((string) ($row['instrument_key'] ?? ''));
-                if ($symbol === '' || $key === '') {
-                    continue;
-                }
-
-                $normalized[] = [
-                    'exchange' => 'NSE',
-                    'symbol' => $symbol,
-                    'name' => trim((string) ($row['name'] ?? $row['short_name'] ?? $symbol)),
-                    'provider_instrument_id' => $key,
-                    'isin' => isset($row['isin']) ? trim((string) $row['isin']) : null,
-                    'instrument_type' => 'EQ',
-                    'tick_size' => max(0.01, (float) ($row['tick_size'] ?? 0.05)),
-                    'lot_size' => max(1, (int) ($row['lot_size'] ?? 1)),
-                    'is_active' => true,
                 ];
             }
 
@@ -274,6 +284,129 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
                 'instruments' => [],
             ];
         }
+    }
+
+    /**
+     * Incrementally extract and filter top-level JSON objects from a streamed JSON array
+     * without materializing ~100k non-equity Upstox records in PHP memory.
+     *
+     * @param  array<int, array<string, mixed>>  $normalized
+     */
+    private function consumeInstrumentJsonChunk(
+        string $chunk,
+        string &$buffer,
+        int &$depth,
+        bool &$inString,
+        bool &$escaped,
+        bool &$sawObject,
+        array &$normalized,
+    ): void {
+        $len = strlen($chunk);
+        $pos = 0;
+
+        while ($pos < $len) {
+            if ($depth === 0) {
+                $openPos = strpos($chunk, '{', $pos);
+                if ($openPos === false) {
+                    return;
+                }
+                $buffer = '{';
+                $depth = 1;
+                $inString = false;
+                $escaped = false;
+                $pos = $openPos + 1;
+
+                continue;
+            }
+
+            if ($inString) {
+                if ($escaped) {
+                    $buffer .= $chunk[$pos];
+                    $escaped = false;
+                    $pos++;
+
+                    continue;
+                }
+
+                $span = strcspn($chunk, '"\\', $pos);
+                if ($span > 0) {
+                    $buffer .= substr($chunk, $pos, $span);
+                    $pos += $span;
+                }
+
+                if ($pos < $len) {
+                    $ch = $chunk[$pos];
+                    $buffer .= $ch;
+                    if ($ch === '\\') {
+                        $escaped = true;
+                    } elseif ($ch === '"') {
+                        $inString = false;
+                    }
+                    $pos++;
+                }
+
+                continue;
+            }
+
+            $span = strcspn($chunk, '{}"', $pos);
+            if ($span > 0) {
+                $buffer .= substr($chunk, $pos, $span);
+                $pos += $span;
+            }
+
+            if ($pos < $len) {
+                $ch = $chunk[$pos];
+                $buffer .= $ch;
+                if ($ch === '"') {
+                    $inString = true;
+                } elseif ($ch === '{') {
+                    $depth++;
+                } elseif ($ch === '}') {
+                    $depth--;
+                    if ($depth === 0) {
+                        $row = json_decode($buffer, true);
+                        $buffer = '';
+                        if (is_array($row)) {
+                            $sawObject = true;
+                            $this->appendNormalizedNseEqRow($row, $normalized);
+                        }
+                    }
+                }
+                $pos++;
+            }
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     * @param  array<int, array<string, mixed>>  $normalized
+     */
+    private function appendNormalizedNseEqRow(array $row, array &$normalized): void
+    {
+        if (strtoupper((string) ($row['segment'] ?? '')) !== 'NSE_EQ') {
+            return;
+        }
+        if (strtoupper((string) ($row['instrument_type'] ?? 'EQ')) !== 'EQ') {
+            return;
+        }
+
+        $symbol = strtoupper(trim((string) ($row['trading_symbol'] ?? '')));
+        $key = trim((string) ($row['instrument_key'] ?? ''));
+        if ($symbol === '' || $key === '') {
+            return;
+        }
+
+        $normalized[] = [
+            'exchange' => 'NSE',
+            'symbol' => $symbol,
+            'name' => trim((string) ($row['name'] ?? $row['short_name'] ?? $symbol)),
+            'provider_instrument_id' => $key,
+            'isin' => isset($row['isin']) ? trim((string) $row['isin']) : null,
+            'instrument_type' => 'EQ',
+            'tick_size' => max(0.01, (float) ($row['tick_size'] ?? 0.05)),
+            'lot_size' => max(1, (int) ($row['lot_size'] ?? 1)),
+            'is_active' => true,
+        ];
     }
 
     public function getInstrumentDetails(MarketDataProviderConnection $connection, string $providerInstrumentId): array

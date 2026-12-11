@@ -503,4 +503,52 @@ class PhaseP25FreeFirstTest extends TestCase
         $runner = collect($readiness['checks'])->firstWhere('key', 'owner_activation');
         $this->assertSame('ACTION_REQUIRED', $runner['status']); // TRADING_AUTOMATION_RUNNER_ENABLED stays false
     }
+
+    public function test_streaming_instrument_master_filters_non_equity_across_chunk_boundaries(): void
+    {
+        $rows = [];
+        // Generate > 500 NSE_FO / non-EQ records (~150KB+ JSON) with embedded braces/quotes to span multiple 64KB chunks
+        for ($i = 0; $i < 800; $i++) {
+            $rows[] = [
+                'segment' => 'NSE_FO',
+                'instrument_type' => 'OPTIDX',
+                'trading_symbol' => 'NIFTY26DEC24000CE_'.$i,
+                'instrument_key' => 'NSE_FO|OPT'.$i,
+                'name' => 'Option \"Test\" {Braces} '.$i,
+            ];
+        }
+        $rows[] = [
+            'segment' => 'NSE_EQ',
+            'instrument_type' => 'EQ',
+            'trading_symbol' => 'TCS',
+            'instrument_key' => 'NSE_EQ|INE467B01029',
+            'name' => 'Tata Consultancy Services "TCS" {NSE}',
+            'isin' => 'INE467B01029',
+            'lot_size' => 1,
+            'tick_size' => 0.05,
+        ];
+
+        $gz = gzencode(json_encode($rows, JSON_THROW_ON_ERROR));
+
+        Http::fake([
+            'https://assets.upstox.com/*' => Http::response($gz, 200),
+        ]);
+
+        $conn = MarketDataProviderConnection::query()->create([
+            'provider_code' => 'upstox',
+            'display_name' => 'Upstox Analytics Token',
+            'auth_mode' => 'analytics_token',
+            'connection_status' => 'CONNECTED',
+            'encrypted_credentials_json' => ['analytics_token' => 'mock-token'],
+            'token_expires_at' => Carbon::now()->addYear(),
+            'is_enabled' => true,
+            'owner_user_id' => $this->ownerAdmin->id,
+        ]);
+
+        $res = app(MarketDataProviderManager::class)->provider('upstox')->getInstrumentMaster($conn, 'NSE');
+        $this->assertTrue($res['ok']);
+        $this->assertCount(1, $res['instruments']);
+        $this->assertSame('TCS', $res['instruments'][0]['symbol']);
+        $this->assertSame('NSE_EQ|INE467B01029', $res['instruments'][0]['provider_instrument_id']);
+    }
 }
