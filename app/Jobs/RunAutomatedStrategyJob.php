@@ -13,6 +13,7 @@ use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 class RunAutomatedStrategyJob implements ShouldBeUnique, ShouldQueue
@@ -91,12 +92,28 @@ class RunAutomatedStrategyJob implements ShouldBeUnique, ShouldQueue
 
     public function failed(Throwable $exception): void
     {
+        $portfolio = PaperPortfolio::query()->find($this->portfolioId);
+        if ($portfolio === null) {
+            Log::error('Queued strategy job failed without existing portfolio.', [
+                'run_uuid' => $this->runUuid ?? 'queue-fail',
+                'portfolio_id' => $this->portfolioId,
+                'strategy_id' => $this->strategyId,
+                'instrument_id' => $this->instrumentId,
+                'error' => $exception->getMessage(),
+            ]);
+
+            return;
+        }
+
+        $strategyId = TradingStrategy::query()->whereKey($this->strategyId)->exists() ? $this->strategyId : null;
+        $instrumentId = Instrument::query()->whereKey($this->instrumentId)->exists() ? $this->instrumentId : null;
+
         AutomationLog::query()->create([
             'run_uuid' => $this->runUuid ?? 'queue-fail',
-            'portfolio_id' => $this->portfolioId,
-            'user_id' => PaperPortfolio::query()->whereKey($this->portfolioId)->value('user_id') ?? 1,
-            'strategy_id' => $this->strategyId,
-            'instrument_id' => $this->instrumentId,
+            'portfolio_id' => $portfolio->id,
+            'user_id' => $portfolio->user_id,
+            'strategy_id' => $strategyId,
+            'instrument_id' => $instrumentId,
             'execution_mode' => 'QUEUE_WORKER',
             'timeframe' => $this->timeframe,
             'decision' => 'ERROR',

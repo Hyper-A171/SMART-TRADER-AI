@@ -94,16 +94,34 @@ return new class extends Migration
                 ->delete();
         }
 
-        Schema::table('trade_error_reports', function (Blueprint $table): void {
-            $table->unique('trade_id', 'trade_error_reports_trade_unique');
-        });
+        if (! Schema::hasIndex('trade_error_reports', 'trade_error_reports_trade_unique')) {
+            Schema::table('trade_error_reports', function (Blueprint $table): void {
+                $table->unique('trade_id', 'trade_error_reports_trade_unique');
+            });
+        }
+
+        if (Schema::hasIndex('trade_error_reports', 'trade_error_reports_trade_id_idx')) {
+            Schema::table('trade_error_reports', function (Blueprint $table): void {
+                $table->dropIndex('trade_error_reports_trade_id_idx');
+            });
+        }
     }
 
     public function down(): void
     {
-        Schema::table('trade_error_reports', function (Blueprint $table): void {
-            $table->dropUnique('trade_error_reports_trade_unique');
-        });
+        // Create replacement index supporting `trade_id` FK BEFORE dropping `trade_error_reports_trade_unique`
+        // so MariaDB/MySQL InnoDB never throws Error 1553.
+        if (! Schema::hasIndex('trade_error_reports', 'trade_error_reports_trade_id_idx')) {
+            Schema::table('trade_error_reports', function (Blueprint $table): void {
+                $table->index('trade_id', 'trade_error_reports_trade_id_idx');
+            });
+        }
+
+        if (Schema::hasIndex('trade_error_reports', 'trade_error_reports_trade_unique')) {
+            Schema::table('trade_error_reports', function (Blueprint $table): void {
+                $table->dropUnique('trade_error_reports_trade_unique');
+            });
+        }
 
         Schema::dropIfExists('automation_logs');
         Schema::dropIfExists('automation_heartbeats');

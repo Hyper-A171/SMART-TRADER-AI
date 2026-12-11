@@ -27,6 +27,7 @@ use Carbon\Carbon;
 use Database\Seeders\TradingStrategySeeder;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -576,13 +577,25 @@ class PhaseP1AutonomousTradingTest extends TestCase
         $this->assertNull(AutomationHeartbeat::query()->where('runner_key', 'scanner_15m')->first());
         $lock->release();
 
-        // Queue job failed() handler persists structured error without throwing.
-        $job = new RunAutomatedStrategyJob($portfolioA->id, 1, $this->demoStock->id, '15m', true, null, 'test-run');
+        // Queue job failed() handler persists structured error without throwing (including unknown/stale strategy IDs).
+        $momentumStrategyId = TradingStrategy::query()->where('code', 'EMA_RSI_MOMENTUM')->value('id');
+        $job = new RunAutomatedStrategyJob($portfolioA->id, (int) $momentumStrategyId, $this->demoStock->id, '15m', true, null, 'test-run');
         $job->failed(new RuntimeException('Simulated queue failure'));
         $this->assertDatabaseHas('automation_logs', [
             'portfolio_id' => $portfolioA->id,
+            'strategy_id' => $momentumStrategyId,
             'decision' => 'ERROR',
             'error_message' => 'Queued strategy job failed: Simulated queue failure',
+        ]);
+
+        // Defensive check: deleted/missing strategy ID logs safely with null strategy_id instead of Error 1452 FK violation.
+        $orphanJob = new RunAutomatedStrategyJob($portfolioA->id, 999999999, $this->demoStock->id, '15m', true, null, 'test-orphan-run');
+        $orphanJob->failed(new RuntimeException('Orphan strategy failure'));
+        $this->assertDatabaseHas('automation_logs', [
+            'run_uuid' => 'test-orphan-run',
+            'portfolio_id' => $portfolioA->id,
+            'strategy_id' => null,
+            'decision' => 'ERROR',
         ]);
 
         // Logs and /automation/status are strictly isolated per user; non-admin cannot inspect ?scope=all.
@@ -621,19 +634,38 @@ class PhaseP1AutonomousTradingTest extends TestCase
     public function test_phase_p1_migration_rollback_and_forward_compatibility_on_isolated_db(): void
     {
         $migration = require base_path('database/migrations/2026_01_04_000001_phase_p1_autonomous_trading_foundation.php');
-        $migration->down();
+        try {
+            $migration->down();
 
-        $this->assertFalse(Schema::hasTable('automation_logs'));
-        $this->assertFalse(Schema::hasTable('automation_heartbeats'));
-        $this->assertFalse(Schema::hasColumn('paper_portfolios', 'emergency_stop_active'));
-        $this->assertFalse(Schema::hasColumn('user_strategy_settings', 'allowed_timeframes'));
+            $this->assertFalse(Schema::hasTable('automation_logs'));
+            $this->assertFalse(Schema::hasTable('automation_heartbeats'));
+            $this->assertFalse(Schema::hasColumn('paper_portfolios', 'emergency_stop_active'));
+            $this->assertFalse(Schema::hasColumn('user_strategy_settings', 'allowed_timeframes'));
 
-        $migration->up();
+            $migration->up();
 
-        $this->assertTrue(Schema::hasTable('automation_logs'));
-        $this->assertTrue(Schema::hasTable('automation_heartbeats'));
-        $this->assertTrue(Schema::hasColumn('paper_portfolios', 'emergency_stop_active'));
-        $this->assertTrue(Schema::hasColumn('user_strategy_settings', 'allowed_timeframes'));
+            $this->assertTrue(Schema::hasTable('automation_logs'));
+            $this->assertTrue(Schema::hasTable('automation_heartbeats'));
+            $this->assertTrue(Schema::hasColumn('paper_portfolios', 'emergency_stop_active'));
+            $this->assertTrue(Schema::hasColumn('user_strategy_settings', 'allowed_timeframes'));
+        } finally {
+            // DDL statements in MariaDB/MySQL cause an implicit COMMIT of RefreshDatabase's outer transaction.
+            // Clean committed fixtures and mark state unmigrated so subsequent tests refresh cleanly on u223765582_sta_test.
+            if (DB::connection()->getDriverName() !== 'sqlite') {
+                Instrument::query()->whereIn('id', [
+                    $this->demoStock->id,
+                    $this->highPriceStock->id,
+                    $this->realStock->id,
+                ])->delete();
+                User::query()->whereIn('id', [
+                    $this->userA->id,
+                    $this->userB->id,
+                    $this->admin->id,
+                ])->delete();
+                TradingStrategy::query()->delete();
+                RefreshDatabaseState::$migrated = false;
+            }
+        }
     }
 
     private function seedUptrendEndingAt(

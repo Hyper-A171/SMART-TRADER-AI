@@ -35,18 +35,21 @@ return new class extends Migration
         });
 
         Schema::table('trade_error_reports', function (Blueprint $table) {
+            $table->dropForeign(['user_id']);
             $table->dropIndex('error_reports_user_inv_idx');
-            $table->dropConstrainedForeignId('user_id');
+            $table->dropColumn('user_id');
         });
 
         Schema::table('learning_experiments', function (Blueprint $table) {
+            $table->dropForeign(['user_id']);
             $table->dropIndex('learning_exp_user_status_idx');
-            $table->dropConstrainedForeignId('user_id');
+            $table->dropColumn('user_id');
         });
 
         Schema::table('backtest_results', function (Blueprint $table) {
+            $table->dropForeign(['user_id']);
             $table->dropIndex('backtest_user_created_idx');
-            $table->dropConstrainedForeignId('user_id');
+            $table->dropColumn('user_id');
         });
     }
 };
