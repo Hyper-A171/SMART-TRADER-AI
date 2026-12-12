@@ -16,6 +16,7 @@ use App\Models\PaperPosition;
 use App\Models\PaperTrade;
 use App\Models\TradeDecisionLog;
 use Carbon\Carbon;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
@@ -82,176 +83,199 @@ class ManualPaperTradingEngine
         $rejectedOrder = null;
         $rejectionMessage = null;
 
-        $resultOrder = DB::transaction(function () use (
-            $portfolio,
-            $payload,
-            $side,
-            $orderType,
-            $style,
-            $quantity,
-            $limitPrice,
-            $stopLossPrice,
-            $targetPrice,
-            $idempotencyKey,
-            $strategyId,
-            $notes,
-            $exitReason,
-            &$rejectedOrder,
-            &$rejectionMessage
-        ): ?PaperOrder {
-            $lockedPortfolio = PaperPortfolio::query()
-                ->whereKey($portfolio->id)
-                ->lockForUpdate()
-                ->firstOrFail();
+        try {
+            $resultOrder = DB::transaction(function () use (
+                $portfolio,
+                $payload,
+                $side,
+                $orderType,
+                $style,
+                $quantity,
+                $limitPrice,
+                $stopLossPrice,
+                $targetPrice,
+                $idempotencyKey,
+                $strategyId,
+                $notes,
+                $exitReason,
+                &$rejectedOrder,
+                &$rejectionMessage
+            ): ?PaperOrder {
+                $rejectedOrder = null;
+                $rejectionMessage = null;
 
-            $this->portfolioService->resetDailyLossTrackingIfNewDay($lockedPortfolio);
+                $lockedPortfolio = PaperPortfolio::query()
+                    ->whereKey($portfolio->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
 
-            // Prevent duplicate execution within the same portfolio for identical idempotency keys.
-            $existingOrder = PaperOrder::query()
-                ->where('portfolio_id', $lockedPortfolio->id)
-                ->where('idempotency_key', $idempotencyKey)
-                ->lockForUpdate()
-                ->first();
+                $this->portfolioService->resetDailyLossTrackingIfNewDay($lockedPortfolio);
 
-            if ($existingOrder !== null) {
-                return $existingOrder;
-            }
+                // Prevent duplicate execution within the same portfolio for identical idempotency keys.
+                $existingOrder = PaperOrder::query()
+                    ->where('portfolio_id', $lockedPortfolio->id)
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->lockForUpdate()
+                    ->first();
 
-            $instrument = Instrument::query()
-                ->whereKey((int) $payload['instrument_id'])
-                ->lockForUpdate()
-                ->firstOrFail();
+                if ($existingOrder !== null) {
+                    return $existingOrder;
+                }
 
-            $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id, $lockedPortfolio);
-            $requestedPrice = $orderType === OrderType::Limit && $limitPrice !== null
-                ? $limitPrice
-                : $marketPrice;
+                $instrument = Instrument::query()
+                    ->whereKey((int) $payload['instrument_id'])
+                    ->lockForUpdate()
+                    ->firstOrFail();
 
-            $openPosition = PaperPosition::query()
-                ->where('portfolio_id', $lockedPortfolio->id)
-                ->where('instrument_id', $instrument->id)
-                ->where('trading_style', $style->value)
-                ->where('status', PositionStatus::Open->value)
-                ->lockForUpdate()
-                ->first();
+                $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id, $lockedPortfolio);
+                $requestedPrice = $orderType === OrderType::Limit && $limitPrice !== null
+                    ? $limitPrice
+                    : $marketPrice;
 
-            $execSim = $this->chargesService->simulateExecutionPrice(
-                side: $side,
-                orderType: $orderType,
-                marketPrice: $marketPrice,
-                quantity: max(1, $quantity),
-                limitPrice: $limitPrice,
-            );
+                $openPosition = PaperPosition::query()
+                    ->where('portfolio_id', $lockedPortfolio->id)
+                    ->where('instrument_id', $instrument->id)
+                    ->where('trading_style', $style->value)
+                    ->where('status', PositionStatus::Open->value)
+                    ->lockForUpdate()
+                    ->first();
 
-            $chargesPreview = $this->chargesService->calculateCharges(
-                side: $side,
-                style: $style,
-                executedPrice: $execSim['executed_price'],
-                quantity: max(1, $quantity),
-            );
+                $execSim = $this->chargesService->simulateExecutionPrice(
+                    side: $side,
+                    orderType: $orderType,
+                    marketPrice: $marketPrice,
+                    quantity: max(1, $quantity),
+                    limitPrice: $limitPrice,
+                );
 
-            $riskResult = $this->riskService->validateOrder(
-                portfolio: $lockedPortfolio,
-                instrument: $instrument,
-                side: $side,
-                orderType: $orderType,
-                style: $style,
-                quantity: $quantity,
-                referencePrice: $marketPrice,
-                limitPrice: $limitPrice,
-                stopLossPrice: $stopLossPrice,
-                targetPrice: $targetPrice,
-                requiredNetCash: $chargesPreview['net_value'],
-                openPosition: $openPosition,
-                estimatedEntryCharges: $chargesPreview['total_charges'],
-                estimatedEntrySlippage: $execSim['slippage_amount'],
-            );
+                $chargesPreview = $this->chargesService->calculateCharges(
+                    side: $side,
+                    style: $style,
+                    executedPrice: $execSim['executed_price'],
+                    quantity: max(1, $quantity),
+                );
 
-            $now = Carbon::now();
-
-            if (! $riskResult['passed']) {
-                $rejectedOrder = PaperOrder::query()->create([
-                    'portfolio_id' => $lockedPortfolio->id,
-                    'instrument_id' => $instrument->id,
-                    'strategy_id' => $strategyId,
-                    'idempotency_key' => $idempotencyKey,
-                    'execution_mode' => 'PAPER',
-                    'data_mode' => $lockedPortfolio->data_mode ?: 'DEMO',
-                    'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
-                    'side' => $side->value,
-                    'order_type' => $orderType->value,
-                    'trading_style' => $style->value,
-                    'quantity' => max(1, $quantity),
-                    'filled_quantity' => 0,
-                    'limit_price' => $limitPrice,
-                    'stop_loss_price' => $stopLossPrice,
-                    'target_price' => $targetPrice,
-                    'requested_price' => $requestedPrice,
-                    'status' => OrderStatus::Rejected->value,
-                    'rejection_reason' => $riskResult['reason'],
-                    'notes' => $notes,
-                    'placed_at' => $now,
-                ]);
-
-                TradeDecisionLog::query()->create([
-                    'portfolio_id' => $lockedPortfolio->id,
-                    'instrument_id' => $instrument->id,
-                    'order_id' => $rejectedOrder->id,
-                    'position_id' => $openPosition?->id,
-                    'strategy_id' => $strategyId,
-                    'event_type' => 'RISK_CHECK_FAILED',
-                    'decision' => 'REJECTED',
-                    'reason' => $riskResult['reason'],
-                    'risk_snapshot' => $riskResult['snapshot'],
-                    'charges_snapshot' => $chargesPreview,
-                    'market_snapshot' => [
-                        'symbol' => $instrument->symbol,
-                        'last_price' => $marketPrice,
-                        'is_demo_data' => (bool) $instrument->is_demo_data,
-                    ],
-                    'logged_at' => $now,
-                ]);
-
-                $rejectionMessage = $riskResult['reason'] ?? 'Order rejected by risk management.';
-
-                return null;
-            }
-
-            $isImmediatelyMarketable = $orderType === OrderType::Market
-                || ($side === OrderSide::Buy && $limitPrice !== null && $limitPrice >= $marketPrice)
-                || ($side === OrderSide::Sell && $limitPrice !== null && $limitPrice <= $marketPrice);
-
-            if (! $isImmediatelyMarketable) {
-                return $this->createOpenLimitOrder(
+                $riskResult = $this->riskService->validateOrder(
                     portfolio: $lockedPortfolio,
                     instrument: $instrument,
                     side: $side,
+                    orderType: $orderType,
                     style: $style,
                     quantity: $quantity,
-                    limitPrice: (float) $limitPrice,
+                    referencePrice: $marketPrice,
+                    limitPrice: $limitPrice,
                     stopLossPrice: $stopLossPrice,
                     targetPrice: $targetPrice,
-                    marketPrice: $marketPrice,
-                    chargesPreview: $chargesPreview,
-                    riskSnapshot: $riskResult['snapshot'],
+                    requiredNetCash: $chargesPreview['net_value'],
                     openPosition: $openPosition,
-                    idempotencyKey: $idempotencyKey,
-                    strategyId: $strategyId,
-                    notes: $notes,
-                    now: $now,
+                    estimatedEntryCharges: $chargesPreview['total_charges'],
+                    estimatedEntrySlippage: $execSim['slippage_amount'],
                 );
-            }
 
-            if ($side === OrderSide::Buy) {
-                return $this->executeBuyFill(
+                $now = Carbon::now();
+
+                if (! $riskResult['passed']) {
+                    $rejectedOrder = PaperOrder::query()->create([
+                        'portfolio_id' => $lockedPortfolio->id,
+                        'instrument_id' => $instrument->id,
+                        'strategy_id' => $strategyId,
+                        'idempotency_key' => $idempotencyKey,
+                        'execution_mode' => 'PAPER',
+                        'data_mode' => $lockedPortfolio->data_mode ?: 'DEMO',
+                        'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
+                        'side' => $side->value,
+                        'order_type' => $orderType->value,
+                        'trading_style' => $style->value,
+                        'quantity' => max(1, $quantity),
+                        'filled_quantity' => 0,
+                        'limit_price' => $limitPrice,
+                        'stop_loss_price' => $stopLossPrice,
+                        'target_price' => $targetPrice,
+                        'requested_price' => $requestedPrice,
+                        'status' => OrderStatus::Rejected->value,
+                        'rejection_reason' => $riskResult['reason'],
+                        'notes' => $notes,
+                        'placed_at' => $now,
+                    ]);
+
+                    TradeDecisionLog::query()->create([
+                        'portfolio_id' => $lockedPortfolio->id,
+                        'instrument_id' => $instrument->id,
+                        'order_id' => $rejectedOrder->id,
+                        'position_id' => $openPosition?->id,
+                        'strategy_id' => $strategyId,
+                        'event_type' => 'RISK_CHECK_FAILED',
+                        'decision' => 'REJECTED',
+                        'reason' => $riskResult['reason'],
+                        'risk_snapshot' => $riskResult['snapshot'],
+                        'charges_snapshot' => $chargesPreview,
+                        'market_snapshot' => [
+                            'symbol' => $instrument->symbol,
+                            'last_price' => $marketPrice,
+                            'is_demo_data' => (bool) $instrument->is_demo_data,
+                        ],
+                        'logged_at' => $now,
+                    ]);
+
+                    $rejectionMessage = $riskResult['reason'] ?? 'Order rejected by risk management.';
+
+                    return null;
+                }
+
+                $isImmediatelyMarketable = $orderType === OrderType::Market
+                    || ($side === OrderSide::Buy && $limitPrice !== null && $limitPrice >= $marketPrice)
+                    || ($side === OrderSide::Sell && $limitPrice !== null && $limitPrice <= $marketPrice);
+
+                if (! $isImmediatelyMarketable) {
+                    return $this->createOpenLimitOrder(
+                        portfolio: $lockedPortfolio,
+                        instrument: $instrument,
+                        side: $side,
+                        style: $style,
+                        quantity: $quantity,
+                        limitPrice: (float) $limitPrice,
+                        stopLossPrice: $stopLossPrice,
+                        targetPrice: $targetPrice,
+                        marketPrice: $marketPrice,
+                        chargesPreview: $chargesPreview,
+                        riskSnapshot: $riskResult['snapshot'],
+                        openPosition: $openPosition,
+                        idempotencyKey: $idempotencyKey,
+                        strategyId: $strategyId,
+                        notes: $notes,
+                        now: $now,
+                    );
+                }
+
+                if ($side === OrderSide::Buy) {
+                    return $this->executeBuyFill(
+                        portfolio: $lockedPortfolio,
+                        instrument: $instrument,
+                        orderType: $orderType,
+                        style: $style,
+                        quantity: $quantity,
+                        limitPrice: $limitPrice,
+                        stopLossPrice: (float) $stopLossPrice,
+                        targetPrice: $targetPrice,
+                        requestedPrice: $requestedPrice,
+                        execSim: $execSim,
+                        charges: $chargesPreview,
+                        riskSnapshot: $riskResult['snapshot'],
+                        openPosition: $openPosition,
+                        idempotencyKey: $idempotencyKey,
+                        strategyId: $strategyId,
+                        notes: $notes,
+                        now: $now,
+                    );
+                }
+
+                return $this->executeSellFill(
                     portfolio: $lockedPortfolio,
                     instrument: $instrument,
                     orderType: $orderType,
                     style: $style,
                     quantity: $quantity,
                     limitPrice: $limitPrice,
-                    stopLossPrice: (float) $stopLossPrice,
-                    targetPrice: $targetPrice,
                     requestedPrice: $requestedPrice,
                     execSim: $execSim,
                     charges: $chargesPreview,
@@ -260,29 +284,22 @@ class ManualPaperTradingEngine
                     idempotencyKey: $idempotencyKey,
                     strategyId: $strategyId,
                     notes: $notes,
+                    exitReason: $exitReason,
                     now: $now,
                 );
+            }, 5);
+        } catch (UniqueConstraintViolationException $e) {
+            $existingWinner = PaperOrder::query()
+                ->where('portfolio_id', $portfolio->id)
+                ->where('idempotency_key', $idempotencyKey)
+                ->first();
+
+            if ($existingWinner !== null) {
+                return $existingWinner;
             }
 
-            return $this->executeSellFill(
-                portfolio: $lockedPortfolio,
-                instrument: $instrument,
-                orderType: $orderType,
-                style: $style,
-                quantity: $quantity,
-                limitPrice: $limitPrice,
-                requestedPrice: $requestedPrice,
-                execSim: $execSim,
-                charges: $chargesPreview,
-                riskSnapshot: $riskResult['snapshot'],
-                openPosition: $openPosition,
-                idempotencyKey: $idempotencyKey,
-                strategyId: $strategyId,
-                notes: $notes,
-                exitReason: $exitReason,
-                now: $now,
-            );
-        });
+            throw $e;
+        }
 
         if ($rejectedOrder !== null) {
             throw new PaperOrderRejectedException((string) $rejectionMessage, $rejectedOrder);
@@ -297,19 +314,21 @@ class ManualPaperTradingEngine
     public function cancelOrder(PaperOrder $order, string $reason = 'Manual order cancellation by user.'): PaperOrder
     {
         return DB::transaction(function () use ($order, $reason): PaperOrder {
+            // Consistent lock ordering: PaperPortfolio FIRST -> PaperOrder -> PaperPosition (prevents ABBA deadlocks).
+            $lockedPortfolio = PaperPortfolio::query()
+                ->whereKey($order->portfolio_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
             $lockedOrder = PaperOrder::query()
                 ->whereKey($order->id)
+                ->where('portfolio_id', $lockedPortfolio->id)
                 ->lockForUpdate()
                 ->firstOrFail();
 
             if ($lockedOrder->status !== OrderStatus::Open) {
                 throw new InvalidArgumentException('Only OPEN orders can be cancelled.');
             }
-
-            $lockedPortfolio = PaperPortfolio::query()
-                ->whereKey($lockedOrder->portfolio_id)
-                ->lockForUpdate()
-                ->firstOrFail();
 
             if ($lockedOrder->side === OrderSide::Buy) {
                 $orderReserved = (float) ($lockedOrder->reserved_cash_amount ?? 0.0);
@@ -354,7 +373,7 @@ class ManualPaperTradingEngine
             ]);
 
             return $lockedOrder->fresh();
-        });
+        }, 5);
     }
 
     /**
@@ -366,8 +385,15 @@ class ManualPaperTradingEngine
         ?int $fillQuantity = null,
     ): PaperOrder {
         return DB::transaction(function () use ($order, $overrideMarketPrice, $fillQuantity): PaperOrder {
+            // Consistent lock ordering: PaperPortfolio FIRST -> PaperOrder -> Instrument -> PaperPosition.
+            $lockedPortfolio = PaperPortfolio::query()
+                ->whereKey($order->portfolio_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
             $lockedOrder = PaperOrder::query()
                 ->whereKey($order->id)
+                ->where('portfolio_id', $lockedPortfolio->id)
                 ->lockForUpdate()
                 ->firstOrFail();
 
@@ -386,11 +412,6 @@ class ManualPaperTradingEngine
                     sprintf('Fill quantity %d must be between 1 and %d.', $execQty, $remainingOrderQty)
                 );
             }
-
-            $lockedPortfolio = PaperPortfolio::query()
-                ->whereKey($lockedOrder->portfolio_id)
-                ->lockForUpdate()
-                ->firstOrFail();
 
             $this->portfolioService->resetDailyLossTrackingIfNewDay($lockedPortfolio);
 
@@ -515,7 +536,7 @@ class ManualPaperTradingEngine
                 exitReason: 'LIMIT_SELL',
                 now: $now,
             );
-        });
+        }, 5);
     }
 
     /**
