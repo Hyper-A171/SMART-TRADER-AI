@@ -101,7 +101,10 @@
                     @endphp
                     <tr>
                         <td class="fw-semibold">{{ $chk['label'] }}</td>
-                        <td><span class="badge {{ $gateClass }}">{{ $chk['status'] }}</span></td>
+                        <td>
+                            <span class="badge {{ $gateClass }}">{{ $chk['status'] }}</span>
+                            <div class="text-muted mt-1" style="font-size: 0.72rem;">Health: <code>{{ $chk['health_status'] ?? 'UNKNOWN' }}</code></div>
+                        </td>
                         <td>{{ $chk['detail'] }}</td>
                         <td class="text-muted">{{ $chk['action'] }}</td>
                     </tr>

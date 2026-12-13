@@ -4,9 +4,13 @@ namespace App\Services\Trading;
 
 use App\Models\AutomationHeartbeat;
 use App\Models\Instrument;
+use App\Models\LearningExperiment;
+use App\Models\LearningHypothesis;
 use App\Models\MarketCandle;
 use App\Models\MarketQuote;
 use App\Models\PaperPortfolio;
+use App\Models\PaperTrade;
+use App\Models\TradeInvestigation;
 use App\Models\TradingStrategy;
 use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\MarketData\MarketDataAccessService;
@@ -15,7 +19,9 @@ use App\Services\Strategy\StrategySignalEvaluator;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Schema;
+use Throwable;
 
 /**
  * Backend-enforced Production Readiness Gate for Phase P2.5 Free-First NSE paper trading.
@@ -203,13 +209,43 @@ class ProductionReadinessService
             ),
         };
 
-        // 5. MySQL database verification
+        // 5. Database connectivity, migration state, and MySQL/InnoDB concurrency verification
+        $dbConnected = false;
+        $pendingMigrations = [];
+        try {
+            DB::connection()->getPdo();
+            $dbConnected = true;
+            if (Schema::hasTable('migrations')) {
+                $ran = DB::table('migrations')->pluck('migration')->all();
+                $diskMigrations = collect(File::glob(database_path('migrations/*.php')))
+                    ->map(fn (string $path): string => pathinfo($path, PATHINFO_FILENAME))
+                    ->values()
+                    ->all();
+                $pendingMigrations = array_values(array_diff($diskMigrations, $ran));
+            }
+        } catch (Throwable) {
+            $dbConnected = false;
+        }
+
+        $pendingCount = count($pendingMigrations);
+        $migrationsOk = $dbConnected && $pendingCount === 0;
+        $migrationsHealth = ! $dbConnected ? 'FAILED' : ($pendingCount > 0 ? 'FAILED' : 'HEALTHY');
+        $migrationsStatus = $migrationsOk ? 'PASS' : 'ACTION_REQUIRED';
+        $migrationsDetail = ! $dbConnected
+            ? sprintf('Database connection failed for driver "%s".', $driver)
+            : ($pendingCount > 0
+                ? sprintf('%d pending migration(s) detected on "%s": %s.', $pendingCount, $driver, implode(', ', array_slice($pendingMigrations, 0, 3)).($pendingCount > 3 ? '…' : ''))
+                : sprintf('Connected cleanly (%s); all schema migrations applied.', $driver));
+
         $mysqlRecorded = Cache::get('readiness:mysql_verified_at');
-        $mysqlOk = $driver === 'mysql' && ($mysqlRecorded !== null || Schema::hasTable('market_data_provider_connections'));
+        $mysqlOk = $driver === 'mysql' && $migrationsOk && $mysqlRecorded !== null;
+        $mysqlHealth = $driver !== 'mysql'
+            ? 'NOT_VERIFIED'
+            : ($mysqlRecorded !== null ? 'HEALTHY' : 'NOT_VERIFIED');
         $mysqlStatus = $driver === 'mysql' ? ($mysqlRecorded !== null ? 'PASS' : 'PARTIAL') : 'ACTION_REQUIRED';
         $mysqlDetail = $driver === 'mysql'
-            ? sprintf('Running MySQL driver.%s', $mysqlRecorded ? ' Verified at '.$mysqlRecorded.'.' : ' Run php artisan test --group=mysql-concurrency on smart_trader_ai_test.')
-            : sprintf('Current driver is "%s"; production readiness requires MySQL 8.x/InnoDB + concurrency test pass.', $driver);
+            ? sprintf('Running MySQL driver.%s', $mysqlRecorded ? ' Verified at '.$mysqlRecorded.'.' : ' Concurrency suite NOT YET VERIFIED (run php artisan test --group=mysql-concurrency on isolated u223765582_sta_test).')
+            : sprintf('Current driver is "%s"; MariaDB/MySQL concurrency remains NOT_VERIFIED.', $driver);
 
         // 6. Scheduler & Real Queue Worker Health
         $monitorBeat = Schema::hasTable('automation_heartbeats')
@@ -217,6 +253,7 @@ class ProductionReadinessService
             : null;
         $schedOk = $monitorBeat !== null && $monitorBeat->last_finished_at !== null && $monitorBeat->last_finished_at->gte(Carbon::now()->subMinutes(5));
 
+        $queueTablesReady = Schema::hasTable('jobs') && Schema::hasTable('failed_jobs');
         $failedJobs = Schema::hasTable('failed_jobs') ? DB::table('failed_jobs')->count() : 0;
         $pendingJobs = Schema::hasTable('jobs') ? DB::table('jobs')->count() : 0;
         $oldestCreatedAt = Schema::hasTable('jobs') ? DB::table('jobs')->min('created_at') : null;
@@ -230,14 +267,20 @@ class ProductionReadinessService
             && $workerBeat->last_finished_at !== null
             && $workerBeat->last_finished_at->gte(Carbon::now()->subMinutes($staleMinutes));
         $queueStalled = $pendingJobs > 0 && $oldestPendingAgeSec > 120;
-        $queueOk = $failedJobs === 0 && ! $queueStalled && $workerFresh;
+        $queueOk = $queueTablesReady && $failedJobs === 0 && ! $queueStalled && $workerFresh;
+        $queueHealth = match (true) {
+            ! $queueTablesReady || $failedJobs > 0 || $queueStalled => 'FAILED',
+            ! $workerFresh => 'NOT_VERIFIED',
+            default => 'HEALTHY',
+        };
 
         $queueSummary = is_array($workerBeat?->last_summary_json) ? $workerBeat->last_summary_json : [];
         $queueDetail = match (true) {
+            ! $queueTablesReady => 'Queue tables (jobs / failed_jobs) are missing; run database migrations.',
             $failedJobs > 0 => sprintf('Connection: %s | Failed jobs: %d (inspect & fix before continuing).', (string) config('queue.default'), $failedJobs),
             $queueStalled => sprintf('Connection: %s | STALLED: %d pending job(s), oldest %ds old; start queue:work.', (string) config('queue.default'), $pendingJobs, $oldestPendingAgeSec),
             ! $workerFresh => sprintf(
-                'Connection: %s | Pending: %d | Failed: %d | Last verified worker job: %s (run queue:work & dispatch diagnostic).',
+                'Connection: %s | Pending: %d | Failed: %d | Last verified worker job: %s (queue connectivity alone does not prove worker execution; run queue:work & dispatch diagnostic).',
                 (string) config('queue.default'),
                 $pendingJobs,
                 $failedJobs,
@@ -252,6 +295,55 @@ class ProductionReadinessService
                 $failedJobs
             ),
         };
+
+        // 6b. Paper-trading, Post-Trade Investigation & Self-Learning Pipeline Health
+        $tradesCount = Schema::hasTable('paper_trades') ? PaperTrade::query()->count() : 0;
+        $recentTrades24h = Schema::hasTable('paper_trades')
+            ? PaperTrade::query()->where('exited_at', '>=', Carbon::now()->subDay())->count()
+            : 0;
+        $invTableReady = Schema::hasTable('trade_investigations');
+        $failedInvestigations = $invTableReady
+            ? TradeInvestigation::query()->where('status', 'FAILED')->count()
+            : 0;
+        $uninvestigatedTrades = ($invTableReady && Schema::hasTable('paper_trades'))
+            ? PaperTrade::query()->whereNotIn('id', TradeInvestigation::query()->select('trade_id'))->count()
+            : 0;
+
+        $invHealth = match (true) {
+            ! $invTableReady => 'NOT_CONFIGURED',
+            $failedInvestigations > 0 => 'FAILED',
+            $uninvestigatedTrades > 0 => 'WARNING',
+            default => 'HEALTHY',
+        };
+        $invStatus = match ($invHealth) {
+            'FAILED', 'NOT_CONFIGURED' => 'ACTION_REQUIRED',
+            'WARNING' => 'PARTIAL',
+            default => 'PASS',
+        };
+        $invDetail = ! $invTableReady
+            ? 'trade_investigations table not migrated yet (run Phase 2 migrations).'
+            : sprintf(
+                'Completed trades: %d (24h: %d) | Failed investigations: %d | Pending un-investigated: %d.',
+                $tradesCount,
+                $recentTrades24h,
+                $failedInvestigations,
+                $uninvestigatedTrades
+            );
+
+        $hypothesesTableReady = Schema::hasTable('learning_hypotheses') && Schema::hasTable('learning_experiments');
+        $openHypotheses = $hypothesesTableReady ? LearningHypothesis::query()->count() : 0;
+        $proposedExperiments = $hypothesesTableReady ? LearningExperiment::query()->where('status', 'PROPOSED')->count() : 0;
+        $validatedExperiments = $hypothesesTableReady ? LearningExperiment::query()->where('status', 'VALIDATED')->count() : 0;
+        $learningHealth = $hypothesesTableReady ? 'HEALTHY' : 'NOT_CONFIGURED';
+        $learningStatus = $hypothesesTableReady ? 'PASS' : 'ACTION_REQUIRED';
+        $learningDetail = ! $hypothesesTableReady
+            ? 'Self-learning hypothesis tables missing; run Phase 2 migrations.'
+            : sprintf(
+                'Hypotheses: %d | Proposed experiments: %d | Validated awaiting manual review: %d.',
+                $openHypotheses,
+                $proposedExperiments,
+                $validatedExperiments
+            );
 
         // 7. Risk & Paper-only safety
         $riskOk = config('trading.paper_only', true) === true
@@ -276,6 +368,7 @@ class ProductionReadinessService
                 'key' => 'provider_auth',
                 'label' => 'Upstox Analytics Token / Auth',
                 'status' => $authStatus,
+                'health_status' => $authOk ? 'HEALTHY' : (($health['connection_status'] ?? 'NOT_CONNECTED') === 'NOT_CONNECTED' ? 'NOT_CONFIGURED' : 'FAILED'),
                 'required' => true,
                 'detail' => $authDetail,
                 'action' => 'Save valid 1-year Analytics Token and click Test Connection.',
@@ -284,6 +377,7 @@ class ProductionReadinessService
                 'key' => 'owner_licensing',
                 'label' => 'Private OWNER_ONLY Data Licensing',
                 'status' => $ownerStatus,
+                'health_status' => $ownerOk ? 'HEALTHY' : 'NOT_CONFIGURED',
                 'required' => true,
                 'detail' => $ownerDetail,
                 'action' => 'Ensure MARKET_DATA_ACCESS_MODE=OWNER_ONLY and save token as owner.',
@@ -292,6 +386,7 @@ class ProductionReadinessService
                 'key' => 'fresh_quotes',
                 'label' => 'NSE Mapping & Fresh Quotes',
                 'status' => $quotesOk ? 'PASS' : 'ACTION_REQUIRED',
+                'health_status' => $quotesOk ? 'HEALTHY' : ($mappedCount === 0 ? 'NOT_CONFIGURED' : 'WARNING'),
                 'required' => true,
                 'detail' => $quotesDetail,
                 'action' => 'Run Sync NSE Instruments and Refresh Quotes during/after session.',
@@ -300,22 +395,34 @@ class ProductionReadinessService
                 'key' => 'indicator_history',
                 'label' => sprintf('Indicator Historical Candles (>= %d bars per watchlist stock)', $requiredBars),
                 'status' => $historyStatus,
+                'health_status' => $historyOk ? 'HEALTHY' : ($totalWatchlistCount === 0 ? 'NOT_CONFIGURED' : 'WARNING'),
                 'required' => true,
                 'detail' => $historyDetail,
                 'action' => 'Run Backfill All Watchlist Instruments (15m=30d, 1d=90d) from /settings/integrations.',
             ],
             [
+                'key' => 'database_migrations',
+                'label' => 'Database Connectivity & Migration State',
+                'status' => $migrationsStatus,
+                'health_status' => $migrationsHealth,
+                'required' => true,
+                'detail' => $migrationsDetail,
+                'action' => 'Verify database credentials and run php artisan migrate when ready.',
+            ],
+            [
                 'key' => 'mysql_concurrency',
-                'label' => 'MySQL 8.4 Migration & Concurrency',
+                'label' => 'MariaDB / MySQL Migration & Concurrency',
                 'status' => $mysqlStatus,
+                'health_status' => $mysqlHealth,
                 'required' => true,
                 'detail' => $mysqlDetail,
-                'action' => 'Run php artisan test --group=mysql-concurrency on isolated smart_trader_ai_test.',
+                'action' => 'Configure .env.testing for isolated u223765582_sta_test and run MySqlConcurrencyAndMigrationTest.',
             ],
             [
                 'key' => 'scheduler_heartbeat',
                 'label' => 'Scheduler Heartbeat (1m / 15m / 15:40 IST)',
                 'status' => $schedOk ? 'PASS' : 'ACTION_REQUIRED',
+                'health_status' => $schedOk ? 'HEALTHY' : 'NOT_VERIFIED',
                 'required' => true,
                 'detail' => $schedOk
                     ? 'Last monitor beat: '.$monitorBeat->last_finished_at->timezone($tz)->format('d M Y, H:i:s \I\S\T')
@@ -326,14 +433,34 @@ class ProductionReadinessService
                 'key' => 'queue_worker',
                 'label' => 'Laravel Queue Worker Health',
                 'status' => $queueOk ? 'PASS' : 'ACTION_REQUIRED',
+                'health_status' => $queueHealth,
                 'required' => true,
                 'detail' => $queueDetail,
                 'action' => 'Start queue:work (or Hostinger cron queue:work --stop-when-empty) and click Dispatch Queue Diagnostic.',
             ],
             [
+                'key' => 'investigation_health',
+                'label' => 'Post-Trade Investigation Processing Health',
+                'status' => $invStatus,
+                'health_status' => $invHealth,
+                'required' => true,
+                'detail' => $invDetail,
+                'action' => 'Investigate any pending or failed trades in /learning.',
+            ],
+            [
+                'key' => 'learning_pipeline',
+                'label' => 'Self-Learning Pipeline & Activity Health',
+                'status' => $learningStatus,
+                'health_status' => $learningHealth,
+                'required' => true,
+                'detail' => $learningDetail,
+                'action' => 'Ensure Phase 2 migrations are applied and validate any proposed experiments out-of-sample.',
+            ],
+            [
                 'key' => 'risk_paper_safety',
                 'label' => 'Paper-Only & Risk Bounds (₹1,000 / 1% / 3%)',
                 'status' => $riskOk ? 'PASS' : 'BLOCKED',
+                'health_status' => $riskOk ? 'HEALTHY' : 'FAILED',
                 'required' => true,
                 'detail' => $riskOk
                     ? 'TRADING_PAPER_ONLY=true, TRADING_REAL_ENABLED=false, Risk/Trade=1%, Max Loss=3%.'
@@ -344,6 +471,7 @@ class ProductionReadinessService
                 'key' => 'emergency_stop',
                 'label' => 'Emergency Stop Control',
                 'status' => $emergencyOk ? 'PASS' : 'BLOCKED',
+                'health_status' => $emergencyOk ? 'HEALTHY' : 'WARNING',
                 'required' => true,
                 'detail' => $emergencyOk ? 'Emergency stop clear and armed cleanly.' : 'An emergency stop is currently active.',
                 'action' => 'Clear emergency stop intentionally only after reviewing open positions.',
@@ -352,6 +480,7 @@ class ProductionReadinessService
                 'key' => 'owner_activation',
                 'label' => 'Explicit Owner Environment Activation',
                 'status' => $activationOk ? 'PASS' : 'ACTION_REQUIRED',
+                'health_status' => $activationOk ? 'HEALTHY' : 'NOT_CONFIGURED',
                 'required' => true,
                 'detail' => $runnerEnabled
                     ? 'TRADING_AUTOMATION_RUNNER_ENABLED=true.'
@@ -362,6 +491,7 @@ class ProductionReadinessService
                 'key' => 'tradingview_optional',
                 'label' => 'TradingView External Webhooks (Optional)',
                 'status' => 'OPTIONAL_NOT_REQUIRED',
+                'health_status' => $tvEnabled ? 'HEALTHY' : 'NOT_CONFIGURED',
                 'required' => false,
                 'detail' => $tvEnabled
                     ? 'Optional webhooks enabled (Shadow Mode: '.(config('trading.webhook.shadow_mode', true) ? 'ON' : 'OFF').').'
@@ -369,6 +499,11 @@ class ProductionReadinessService
                 'action' => 'No action required for Free-First operation.',
             ],
         ];
+
+        $componentStatuses = [];
+        foreach ($checks as $c) {
+            $componentStatuses[$c['key']] = $c['health_status'];
+        }
 
         $required = array_filter($checks, fn (array $c): bool => $c['required']);
         $passed = array_filter($required, fn (array $c): bool => $c['status'] === 'PASS');
@@ -387,6 +522,7 @@ class ProductionReadinessService
             'technical_passed_count' => count($technicalPassed),
             'technical_total' => count($technicalRequired),
             'owner_activated' => $activationOk,
+            'component_statuses' => $componentStatuses,
             'market_session' => $marketSession,
             'history_summary' => [
                 'total_genuine_candles' => $totalGenuine,
