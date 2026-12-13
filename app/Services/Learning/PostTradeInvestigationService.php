@@ -11,6 +11,7 @@ use App\Models\TradeDecisionLog;
 use App\Models\TradeErrorReport;
 use App\Models\TradeInvestigation;
 use App\Models\TradeLearningInsight;
+use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\Math\PerformanceMathService;
 use App\Services\Math\TechnicalIndicatorService;
 use App\Services\Strategy\StrategySignalEvaluator;
@@ -32,6 +33,7 @@ class PostTradeInvestigationService
         private readonly TechnicalIndicatorService $indicatorService,
         private readonly StrategySignalEvaluator $signalEvaluator,
         private readonly LearningPatternService $patternService,
+        private readonly ExchangeCalendarService $calendarService,
     ) {}
 
     /**
@@ -178,6 +180,7 @@ class PostTradeInvestigationService
         $priorSameCategoryCount = TradeErrorReport::query()
             ->when($userId !== null, fn ($q) => $q->where('user_id', $userId))
             ->when($trade->strategy_id !== null, fn ($q) => $q->where('strategy_id', $trade->strategy_id))
+            ->whereHas('trade', fn ($q) => $q->where('portfolio_id', $trade->portfolio_id))
             ->where('trade_id', '!=', $trade->id)
             ->where('root_cause_category', $rootCause)
             ->count();
@@ -791,11 +794,29 @@ class PostTradeInvestigationService
     private function analyzePointInTimeConditions(PaperTrade $trade, Carbon $asOf, string $phase): array
     {
         $timeframe = $trade->trading_style === TradingStyle::Intraday ? '15m' : '1d';
+        $dataMode = strtoupper((string) ($trade->data_mode ?: ($trade->portfolio?->data_mode ?: 'DEMO')));
+        $asOfUtc = $this->calendarService->toCanonicalUtc($asOf);
+        $asOfIst = $this->calendarService->nowIst($asOfUtc);
+        $istBoundaryStr = $this->calendarService->utcToCandleQueryString($asOfUtc);
 
-        $candles = MarketCandle::query()
+        $onlyDemo = match ($dataMode) {
+            'LIVE_MARKET_PAPER' => false,
+            'DEMO' => true,
+            'HISTORICAL_REPLAY' => (bool) ($trade->instrument?->is_demo_data ?? true),
+            default => (bool) ($trade->instrument?->is_demo_data ?? true),
+        };
+
+        $candleQuery = MarketCandle::query()
             ->where('instrument_id', $trade->instrument_id)
             ->where('timeframe', $timeframe)
-            ->where('candle_time', '<=', $asOf->format('Y-m-d H:i:s'))
+            ->where('is_demo', $onlyDemo)
+            ->where('candle_time', '<=', $istBoundaryStr);
+
+        if (! $onlyDemo) {
+            $candleQuery->where('is_completed', true);
+        }
+
+        $candles = $candleQuery
             ->orderByDesc('candle_time')
             ->limit(60)
             ->get()
@@ -805,7 +826,10 @@ class PostTradeInvestigationService
         if ($candles->count() < 20) {
             return [
                 'phase' => $phase,
-                'as_of' => $asOf->toIso8601String(),
+                'data_mode' => $dataMode,
+                'is_demo_filter' => $onlyDemo,
+                'as_of' => $asOfUtc->toIso8601String(),
+                'as_of_ist' => $asOfIst->format('Y-m-d H:i:s T'),
                 'timeframe' => $timeframe,
                 'candles_analyzed' => $candles->count(),
                 'insufficient' => true,
@@ -823,9 +847,11 @@ class PostTradeInvestigationService
             'volume' => (int) $c->volume,
         ])->values()->all();
 
-        $lastCandleAt = $candles->last()->candle_time;
+        $lastCandleModel = $candles->last();
+        $lastCandleAt = $lastCandleModel?->candle_time;
+        $lastCandleUtc = $lastCandleModel?->candleTimeUtc();
         $maxGapMinutes = $timeframe === '1d' ? 14400 : 1440;
-        $isStale = $lastCandleAt !== null && $lastCandleAt->diffInMinutes($asOf) > $maxGapMinutes;
+        $isStale = $lastCandleUtc !== null && abs($lastCandleUtc->diffInMinutes($asOfUtc, false)) > $maxGapMinutes;
 
         $closes = array_column($candleArray, 'close');
         $volumes = array_column($candleArray, 'volume');
@@ -877,8 +903,12 @@ class PostTradeInvestigationService
 
         return [
             'phase' => $phase,
-            'as_of' => $asOf->toIso8601String(),
+            'data_mode' => $dataMode,
+            'is_demo_filter' => $onlyDemo,
+            'as_of' => $asOfUtc->toIso8601String(),
+            'as_of_ist' => $asOfIst->format('Y-m-d H:i:s T'),
             'last_candle_time' => $lastCandleAt?->format('Y-m-d H:i:s'),
+            'last_candle_time_utc' => $lastCandleUtc?->toIso8601String(),
             'timeframe' => $timeframe,
             'candles_analyzed' => count($candleArray),
             'insufficient' => $isStale,
@@ -990,6 +1020,7 @@ class PostTradeInvestigationService
 
         $alreadyProposed = LearningExperiment::query()
             ->when($userId !== null, fn ($q) => $q->where('user_id', $userId))
+            ->where('portfolio_id', $trade->portfolio_id)
             ->where('strategy_id', $strategy->id)
             ->where('status', 'PROPOSED')
             ->exists();

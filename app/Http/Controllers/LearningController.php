@@ -122,7 +122,7 @@ class LearningController extends Controller
         $instrument = Instrument::query()->findOrFail((int) $validated['instrument_id']);
 
         try {
-            $updated = $validationService->validateOnUnseenData($experiment, $instrument, $validated['timeframe']);
+            $updated = $validationService->validateExperimentWithWalkForward($experiment, $instrument, $validated['timeframe']);
         } catch (InvalidArgumentException $e) {
             return back()->withErrors(['experiment' => $e->getMessage()]);
         }
@@ -130,7 +130,7 @@ class LearningController extends Controller
         return redirect()->route('learning.index')->with(
             'status',
             sprintf(
-                'Experiment #%d unseen validation %s.',
+                'Experiment #%d walk-forward validation %s.',
                 $updated->id,
                 $updated->passed_unseen_validation ? 'PASSED (awaiting manual approval)' : 'FAILED (blocked from promotion)'
             )

@@ -271,8 +271,9 @@ class MarketDataIngestionService
             }
 
             $latestBar = end($rows);
+            $latestBarUtc = Carbon::parse($latestBar['candle_time'], 'Asia/Kolkata')->utc();
             $connection->last_synced_at = $now;
-            $connection->last_completed_candle_at = Carbon::parse($latestBar['candle_time'], 'Asia/Kolkata');
+            $connection->last_completed_candle_at = $latestBarUtc;
             $connection->last_error = null;
             $connection->save();
 
@@ -280,7 +281,7 @@ class MarketDataIngestionService
                 $instrument->update([
                     'last_price' => $latestBar['close'],
                     'data_source' => $connection->provider_code,
-                    'price_updated_at' => Carbon::parse($latestBar['candle_time'], 'Asia/Kolkata'),
+                    'price_updated_at' => $latestBarUtc,
                 ]);
             }
         }

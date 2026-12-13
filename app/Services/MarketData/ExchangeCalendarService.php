@@ -11,6 +11,32 @@ class ExchangeCalendarService
         return (string) config('trading.timezone', 'Asia/Kolkata');
     }
 
+    public function toCanonicalUtc(?Carbon $at = null): Carbon
+    {
+        return $at !== null ? $at->copy()->utc() : Carbon::now('UTC');
+    }
+
+    /**
+     * Interpret a stored market_candles datetime (recorded in NSE Asia/Kolkata exchange time)
+     * and convert it explicitly into canonical UTC.
+     */
+    public function candleTimeToUtc(Carbon|string $candleTime, ?string $sourceTz = null): Carbon
+    {
+        $tz = $sourceTz ?? $this->timezone();
+        $naive = $candleTime instanceof Carbon ? $candleTime->format('Y-m-d H:i:s') : (string) $candleTime;
+
+        return Carbon::createFromFormat('Y-m-d H:i:s', $naive, $tz)->utc();
+    }
+
+    /**
+     * Convert any canonical UTC (or zoned) timestamp into the Asia/Kolkata formatted query boundary
+     * expected by market_candles.candle_time without modifying existing DB storage.
+     */
+    public function utcToCandleQueryString(Carbon $at): string
+    {
+        return $at->copy()->timezone($this->timezone())->format('Y-m-d H:i:s');
+    }
+
     public function nowIst(?Carbon $at = null): Carbon
     {
         $tz = $this->timezone();

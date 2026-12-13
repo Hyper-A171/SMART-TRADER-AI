@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -54,5 +55,29 @@ class MarketCandle extends Model
     public function instrument(): BelongsTo
     {
         return $this->belongsTo(Instrument::class);
+    }
+
+    /**
+     * Interpret the exchange-time candle_time in Asia/Kolkata and return canonical UTC.
+     */
+    public function candleTimeUtc(): Carbon
+    {
+        $tz = (string) config('trading.timezone', 'Asia/Kolkata');
+
+        return Carbon::createFromFormat('Y-m-d H:i:s', $this->candle_time->format('Y-m-d H:i:s'), $tz)->utc();
+    }
+
+    /**
+     * Interpret optional candle_end_time in Asia/Kolkata and return canonical UTC.
+     */
+    public function candleEndTimeUtc(): ?Carbon
+    {
+        if ($this->candle_end_time === null) {
+            return null;
+        }
+
+        $tz = (string) config('trading.timezone', 'Asia/Kolkata');
+
+        return Carbon::createFromFormat('Y-m-d H:i:s', $this->candle_end_time->format('Y-m-d H:i:s'), $tz)->utc();
     }
 }

@@ -482,6 +482,10 @@ class PhaseP2SelfLearningEngineTest extends TestCase
         $this->assertTrue(Schema::hasTable('strategy_performance_snapshots'));
 
         Artisan::call('migrate:rollback', ['--step' => 1]);
+        $this->assertFalse(Schema::hasColumn('learning_hypotheses', 'owner_scope_id'));
+        $this->assertFalse(Schema::hasColumn('learning_alerts', 'owner_scope_id'));
+
+        Artisan::call('migrate:rollback', ['--step' => 1]);
         $this->assertFalse(Schema::hasTable('trade_investigations'));
         $this->assertFalse(Schema::hasTable('trade_learning_insights'));
         $this->assertFalse(Schema::hasTable('learning_hypotheses'));
@@ -492,5 +496,7 @@ class PhaseP2SelfLearningEngineTest extends TestCase
         $this->assertTrue(Schema::hasTable('trade_learning_insights'));
         $this->assertTrue(Schema::hasTable('learning_hypotheses'));
         $this->assertTrue(Schema::hasTable('strategy_performance_snapshots'));
+        $this->assertTrue(Schema::hasColumn('learning_hypotheses', 'owner_scope_id'));
+        $this->assertTrue(Schema::hasColumn('learning_alerts', 'owner_scope_id'));
     }
 }

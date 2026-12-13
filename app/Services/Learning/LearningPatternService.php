@@ -18,7 +18,9 @@ use App\Models\TradingStrategy;
 use App\Models\User;
 use App\Services\Math\PerformanceMathService;
 use Carbon\Carbon;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Throwable;
 
 /**
@@ -41,10 +43,11 @@ class LearningPatternService
     public function createAlertOnce(array $attributes, string $dedupKey): ?LearningAlert
     {
         $userId = $attributes['user_id'] ?? null;
+        $ownerScopeId = (int) ($userId ?? 0);
         $alertType = (string) ($attributes['alert_type'] ?? 'INFO');
 
         $exists = LearningAlert::query()
-            ->where('user_id', $userId)
+            ->where('owner_scope_id', $ownerScopeId)
             ->where('alert_type', $alertType)
             ->where('dedup_key', $dedupKey)
             ->exists();
@@ -53,10 +56,15 @@ class LearningPatternService
             return null;
         }
 
+        $attributes['owner_scope_id'] = $ownerScopeId;
         $attributes['dedup_key'] = $dedupKey;
         $attributes['is_read'] = (bool) ($attributes['is_read'] ?? false);
 
-        return LearningAlert::query()->create($attributes);
+        try {
+            return DB::transaction(fn (): LearningAlert => LearningAlert::query()->create($attributes));
+        } catch (UniqueConstraintViolationException) {
+            return null;
+        }
     }
 
     /**
@@ -307,6 +315,7 @@ class LearningPatternService
             $supportCount = max(
                 TradeErrorReport::query()
                     ->when($userId !== null, fn ($q) => $q->where('user_id', $userId))
+                    ->whereHas('trade', fn ($q) => $q->where('portfolio_id', $trade->portfolio_id))
                     ->where('strategy_id', $strategy->id)
                     ->where('outcome_type', 'LOSS')
                     ->where('root_cause_category', $rootCause)
@@ -325,13 +334,34 @@ class LearningPatternService
             }
 
             $supportRatio = $totalRelevant > 0 ? round(min(1.0, $supportCount / $totalRelevant), 4) : 0.0;
+            $ownerScopeId = (int) ($userId ?? 0);
+            $hypDedupKey = sprintf('loss:%d:%d:%s', $trade->portfolio_id, $strategy->id, $patternCode);
 
-            $hypothesis = LearningHypothesis::query()->updateOrCreate(
+            $lossWindow = PaperTrade::query()
+                ->where('portfolio_id', $trade->portfolio_id)
+                ->where('strategy_id', $strategy->id)
+                ->where('net_pnl', '<', 0)
+                ->selectRaw('MIN(entered_at) as min_entered_at, MAX(exited_at) as max_exited_at')
+                ->first();
+
+            $windowStartUtc = $lossWindow?->min_entered_at
+                ? Carbon::parse((string) $lossWindow->min_entered_at, 'UTC')->utc()->toIso8601String()
+                : ($trade->entered_at?->copy()->utc()->toIso8601String() ?? Carbon::now('UTC')->toIso8601String());
+            $windowEndUtc = $lossWindow?->max_exited_at
+                ? Carbon::parse((string) $lossWindow->max_exited_at, 'UTC')->utc()->toIso8601String()
+                : ($trade->exited_at?->copy()->utc()->toIso8601String() ?? Carbon::now('UTC')->toIso8601String());
+
+            $hypothesisWindow = [
+                'start_utc' => $windowStartUtc,
+                'end_utc' => $windowEndUtc,
+                'instrument_id' => $trade->instrument_id,
+            ];
+
+            $hypothesis = $this->upsertHypothesisSafe(
+                $ownerScopeId,
+                $hypDedupKey,
                 [
                     'user_id' => $userId,
-                    'dedup_key' => sprintf('loss:%d:%d:%s', $trade->portfolio_id, $strategy->id, $patternCode),
-                ],
-                [
                     'portfolio_id' => $trade->portfolio_id,
                     'strategy_id' => $strategy->id,
                     'pattern_code' => $patternCode,
@@ -344,6 +374,7 @@ class LearningPatternService
                         'total_strategy_trades' => $totalRelevant,
                         'support_ratio' => $supportRatio,
                         'latest_regime' => $investigation->entry_regime,
+                        'hypothesis_window' => $hypothesisWindow,
                         'epistemic_note' => self::CORRELATION_DISCLAIMER,
                     ],
                     'proposed_adjustment_json' => [
@@ -353,7 +384,7 @@ class LearningPatternService
                     ],
                     'title' => sprintf('Recurring %s on %s (%d trades)', $patternCode, $strategy->code, $supportCount),
                     'statement' => sprintf(
-                        'Observed %d/%d completed trades showing %s under %s regime. Requires unseen out-of-sample backtest validation before any parameter change.',
+                        'Observed %d/%d completed trades showing %s under %s regime. Requires unseen out-of-sample walk-forward validation before any parameter change.',
                         $supportCount,
                         max(1, $totalRelevant),
                         $patternCode,
@@ -368,10 +399,14 @@ class LearningPatternService
 
             if ($experiment !== null) {
                 $baselineModel = $this->ensureBaselineModelVersion($strategy);
+                $proposedChanges = is_array($experiment->proposed_changes_json) ? $experiment->proposed_changes_json : [];
+                $proposedChanges['hypothesis_window'] = $hypothesisWindow;
+
                 $experiment->update([
                     'portfolio_id' => $trade->portfolio_id,
                     'hypothesis_id' => $hypothesis->id,
                     'baseline_model_version_id' => $experiment->baseline_model_version_id ?? $baselineModel->id,
+                    'proposed_changes_json' => $proposedChanges,
                 ]);
                 $hypothesis->update(['experiment_id' => $experiment->id]);
 
@@ -415,13 +450,14 @@ class LearningPatternService
                 }
 
                 $supportRatio = $totalRelevant > 0 ? round(min(1.0, $winCount / $totalRelevant), 4) : 0.0;
+                $ownerScopeId = (int) ($userId ?? 0);
+                $winDedupKey = sprintf('win:%d:%d:%s', $trade->portfolio_id, $strategy->id, $insight->category_code);
 
-                LearningHypothesis::query()->updateOrCreate(
+                $this->upsertHypothesisSafe(
+                    $ownerScopeId,
+                    $winDedupKey,
                     [
                         'user_id' => $userId,
-                        'dedup_key' => sprintf('win:%d:%d:%s', $trade->portfolio_id, $strategy->id, $insight->category_code),
-                    ],
-                    [
                         'portfolio_id' => $trade->portfolio_id,
                         'strategy_id' => $strategy->id,
                         'pattern_code' => $insight->category_code,
@@ -630,5 +666,32 @@ class LearningPatternService
     public function resolveDefaultStyleTimeframe(?TradingStyle $style): string
     {
         return $style === TradingStyle::Intraday ? '15m' : '1d';
+    }
+
+    /**
+     * Atomically insert or update a LearningHypothesis using non-null owner_scope_id
+     * so nullable user_id values never create duplicate rows under concurrent execution.
+     *
+     * @param  array<string, mixed>  $values
+     */
+    private function upsertHypothesisSafe(int $ownerScopeId, string $dedupKey, array $values): LearningHypothesis
+    {
+        $attributes = [
+            'owner_scope_id' => $ownerScopeId,
+            'dedup_key' => $dedupKey,
+        ];
+
+        try {
+            return DB::transaction(fn (): LearningHypothesis => LearningHypothesis::query()->updateOrCreate($attributes, $values));
+        } catch (UniqueConstraintViolationException) {
+            $existing = LearningHypothesis::query()
+                ->where('owner_scope_id', $ownerScopeId)
+                ->where('dedup_key', $dedupKey)
+                ->firstOrFail();
+
+            $existing->update($values);
+
+            return $existing->fresh();
+        }
     }
 }

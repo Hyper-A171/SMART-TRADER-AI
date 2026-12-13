@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 #[Fillable([
     'user_id',
+    'owner_scope_id',
     'strategy_id',
     'error_report_id',
     'experiment_id',
@@ -26,12 +27,20 @@ class LearningAlert extends Model
 {
     use HasFactory;
 
+    protected static function booted(): void
+    {
+        static::saving(function (self $model): void {
+            $model->owner_scope_id = (int) ($model->user_id ?? 0);
+        });
+    }
+
     /**
      * @return array<string, string>
      */
     protected function casts(): array
     {
         return [
+            'owner_scope_id' => 'integer',
             'context_json' => 'array',
             'is_read' => 'boolean',
             'read_at' => 'datetime',

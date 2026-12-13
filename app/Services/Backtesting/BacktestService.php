@@ -39,6 +39,8 @@ class BacktestService
         ?int $userId = null,
         ?int $evalStartOverride = null,
         ?int $evalEndOverride = null,
+        ?bool $onlyDemo = null,
+        ?string $dataMode = null,
     ): BacktestResult {
         $capitalStart = $initialCapital ?? (float) config('trading.initial_capital', 1000.00);
         if ($capitalStart <= 0.0) {
@@ -49,9 +51,27 @@ class BacktestService
         $resolvedParams = $this->signalEvaluator->validateAndResolveParameters($strategy);
         $warmupBars = $this->signalEvaluator->warmupBarsRequired($strategy);
 
-        $candleRows = MarketCandle::query()
+        $mode = $dataMode !== null ? strtoupper(trim($dataMode)) : null;
+        if ($onlyDemo === null) {
+            if ($mode === 'LIVE_MARKET_PAPER' || ! $instrument->is_demo_data) {
+                $onlyDemo = false;
+            } elseif ($mode === 'DEMO' || $instrument->is_demo_data) {
+                $onlyDemo = true;
+            }
+        }
+
+        $candleQuery = MarketCandle::query()
             ->where('instrument_id', $instrument->id)
-            ->where('timeframe', $timeframe)
+            ->where('timeframe', $timeframe);
+
+        if ($onlyDemo !== null) {
+            $candleQuery->where('is_demo', $onlyDemo);
+            if (! $onlyDemo) {
+                $candleQuery->where('is_completed', true);
+            }
+        }
+
+        $candleRows = $candleQuery
             ->orderBy('candle_time')
             ->get();
 

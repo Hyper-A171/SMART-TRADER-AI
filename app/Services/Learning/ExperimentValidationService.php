@@ -10,6 +10,7 @@ use App\Models\ModelVersion;
 use App\Models\TradingStrategy;
 use App\Models\UserStrategySetting;
 use App\Services\Backtesting\BacktestService;
+use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\Strategy\StrategySignalEvaluator;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -26,7 +27,21 @@ class ExperimentValidationService
         private readonly BacktestService $backtestService,
         private readonly StrategySignalEvaluator $signalEvaluator,
         private readonly LearningPatternService $patternService,
+        private readonly ExchangeCalendarService $calendarService,
     ) {}
+
+    /**
+     * Execute full chronological multi-fold Walk-Forward + unseen validation for an experiment
+     * before allowing manual approval (used by the HTTP validation endpoint).
+     */
+    public function validateExperimentWithWalkForward(
+        LearningExperiment $experiment,
+        Instrument $instrument,
+        string $timeframe = '1d',
+        int $windows = 3,
+    ): LearningExperiment {
+        return $this->runValidationWorkflow($experiment, $instrument, $timeframe, true, $windows);
+    }
 
     /**
      * Validate a proposed rule-parameter experiment against baseline on unseen out-of-sample candles.
@@ -35,6 +50,16 @@ class ExperimentValidationService
         LearningExperiment $experiment,
         Instrument $instrument,
         string $timeframe = '1d',
+    ): LearningExperiment {
+        return $this->runValidationWorkflow($experiment, $instrument, $timeframe, false, 3);
+    }
+
+    private function runValidationWorkflow(
+        LearningExperiment $experiment,
+        Instrument $instrument,
+        string $timeframe,
+        bool $enforceWalkForward,
+        int $windows,
     ): LearningExperiment {
         $strategy = $experiment->strategy()->firstOrFail();
         $changes = $experiment->proposed_changes_json ?? [];
@@ -53,6 +78,8 @@ class ExperimentValidationService
             $rawCandidateParams
         );
 
+        $onlyDemo = $this->resolveValidationOnlyDemo($experiment, $instrument);
+
         $eval = $this->evaluateCandidateAgainstBaseline(
             strategy: $strategy,
             baselineParams: $baselineParams,
@@ -60,7 +87,31 @@ class ExperimentValidationService
             instrument: $instrument,
             timeframe: $timeframe,
             userId: $experiment->user_id,
+            experiment: $experiment,
+            onlyDemo: $onlyDemo,
         );
+
+        $wfSummary = null;
+        if ($enforceWalkForward) {
+            $wfSummary = $this->validateWalkForward($experiment, [$instrument], $timeframe, $windows);
+            if (! $wfSummary['passed_walk_forward']) {
+                $wfReasons = $wfSummary['rejection_reasons'] ?? [];
+                $eval['rejection_reasons'] = array_values(array_unique(array_merge(
+                    $eval['rejection_reasons'],
+                    $wfReasons !== [] ? $wfReasons : [sprintf(
+                        'Multi-fold chronological walk-forward validation failed (%d/%d passing folds, %d candidate trades, net delta ₹%.2f).',
+                        (int) $wfSummary['passing_folds'],
+                        (int) $wfSummary['folds_evaluated'],
+                        (int) $wfSummary['total_candidate_trades'],
+                        (float) $wfSummary['net_pnl_delta']
+                    )]
+                )));
+                $eval['passed'] = false;
+                $eval['summary_json']['passed'] = false;
+                $eval['summary_json']['rejection_reasons'] = $eval['rejection_reasons'];
+            }
+            $eval['summary_json']['walk_forward'] = $wfSummary;
+        }
 
         $passed = $eval['passed'];
         $candidateResult = $eval['candidate_result'];
@@ -239,6 +290,8 @@ class ExperimentValidationService
             instrument: $instrument,
             timeframe: $timeframe,
             userId: $experiment->user_id,
+            experiment: $experiment,
+            onlyDemo: $this->resolveValidationOnlyDemo($experiment, $instrument),
         );
 
         if (! $recheck['passed']) {
@@ -339,6 +392,8 @@ class ExperimentValidationService
         Instrument $instrument,
         string $timeframe,
         ?int $userId,
+        ?LearningExperiment $experiment = null,
+        ?bool $onlyDemo = null,
     ): array {
         $baselineStrategy = $strategy->replicate();
         $baselineStrategy->id = $strategy->id;
@@ -356,12 +411,19 @@ class ExperimentValidationService
         ]);
         $candidateStrategy->id = $strategy->id;
 
+        $effectiveOnlyDemo = $onlyDemo ?? ($experiment !== null
+            ? $this->resolveValidationOnlyDemo($experiment, $instrument)
+            : (bool) $instrument->is_demo_data);
+        $dataMode = $experiment?->portfolio?->data_mode;
+
         $baselineResult = $this->backtestService->run(
             strategy: $baselineStrategy,
             instrument: $instrument,
             timeframe: $timeframe,
             outOfSampleOnly: true,
             userId: $userId,
+            onlyDemo: $effectiveOnlyDemo,
+            dataMode: $dataMode,
         );
 
         $candidateResult = $this->backtestService->run(
@@ -370,10 +432,20 @@ class ExperimentValidationService
             timeframe: $timeframe,
             outOfSampleOnly: true,
             userId: $userId,
+            onlyDemo: $effectiveOnlyDemo,
+            dataMode: $dataMode,
         );
 
         $minTrades = max(1, (int) config('trading.learning.min_validation_trades', 5));
         $rejectionReasons = [];
+
+        if ($experiment !== null && $this->hasHypothesisWindowOverlap($experiment, $instrument, $candidateResult->period_start, $candidateResult->period_end)) {
+            $rejectionReasons[] = sprintf(
+                'Out-of-sample period (%s to %s) overlaps the exact historical window used to generate the hypothesis.',
+                $candidateResult->period_start?->format('Y-m-d H:i') ?? '?',
+                $candidateResult->period_end?->format('Y-m-d H:i') ?? '?'
+            );
+        }
 
         $baseTrades = (int) $baselineResult->total_trades;
         $candTrades = (int) $candidateResult->total_trades;
@@ -521,15 +593,27 @@ class ExperimentValidationService
 
         $warmup = max(28, $this->signalEvaluator->warmupBarsRequired($candidateStrategy));
         $folds = [];
+        $evaluatedFolds = 0;
         $passingFolds = 0;
+        $excludedOverlapCount = 0;
         $totalCandTrades = 0;
+        $totalBaseTrades = 0;
         $netPnlDelta = 0.0;
+        $rejectionReasons = [];
 
         foreach ($instruments as $inst) {
-            $totalBars = MarketCandle::query()
+            $onlyDemo = $this->resolveValidationOnlyDemo($experiment, $inst);
+            $candleQuery = MarketCandle::query()
                 ->where('instrument_id', $inst->id)
                 ->where('timeframe', $timeframe)
-                ->count();
+                ->where('is_demo', $onlyDemo);
+
+            if (! $onlyDemo) {
+                $candleQuery->where('is_completed', true);
+            }
+
+            $candles = $candleQuery->orderBy('candle_time')->get()->values();
+            $totalBars = $candles->count();
 
             $usableBars = $totalBars - $warmup;
             if ($usableBars < ($windows * 10)) {
@@ -541,23 +625,56 @@ class ExperimentValidationService
                 $startIdx = $warmup + ($w * $foldLen);
                 $endIdx = ($w === $windows - 1) ? $totalBars : ($startIdx + $foldLen);
 
-                $baseRes = $this->backtestService->run($baselineStrategy, $inst, $timeframe, null, false, 0.30, $experiment->user_id, $startIdx, $endIdx);
-                $candRes = $this->backtestService->run($candidateStrategy, $inst, $timeframe, null, false, 0.30, $experiment->user_id, $startIdx, $endIdx);
+                $trainStart = $candles->get(0)?->candle_time;
+                $trainEnd = $candles->get($startIdx - 1)?->candle_time;
+                $valStart = $candles->get($startIdx)?->candle_time;
+                $valEnd = $candles->get($endIdx - 1)?->candle_time;
+
+                if ($this->hasHypothesisWindowOverlap($experiment, $inst, $valStart, $valEnd)) {
+                    $excludedOverlapCount++;
+                    $folds[] = [
+                        'symbol' => $inst->symbol,
+                        'fold' => $w + 1,
+                        'train_start' => $trainStart?->format('Y-m-d H:i:s'),
+                        'train_end' => $trainEnd?->format('Y-m-d H:i:s'),
+                        'train_bars' => $startIdx,
+                        'period_start' => $valStart?->format('Y-m-d H:i:s'),
+                        'period_end' => $valEnd?->format('Y-m-d H:i:s'),
+                        'baseline_trades' => 0,
+                        'candidate_trades' => 0,
+                        'baseline_net_pnl' => 0.0,
+                        'candidate_net_pnl' => 0.0,
+                        'delta_pnl' => 0.0,
+                        'candidate_sortino' => 0.0,
+                        'excluded_overlap' => true,
+                        'passed' => false,
+                    ];
+
+                    continue;
+                }
+
+                $baseRes = $this->backtestService->run($baselineStrategy, $inst, $timeframe, null, false, 0.30, $experiment->user_id, $startIdx, $endIdx, $onlyDemo, $experiment->portfolio?->data_mode);
+                $candRes = $this->backtestService->run($candidateStrategy, $inst, $timeframe, null, false, 0.30, $experiment->user_id, $startIdx, $endIdx, $onlyDemo, $experiment->portfolio?->data_mode);
 
                 $basePnl = (float) $baseRes->final_capital - (float) $baseRes->initial_capital;
                 $candPnl = (float) $candRes->final_capital - (float) $candRes->initial_capital;
                 $delta = round($candPnl - $basePnl, 4);
                 $foldPassed = ((int) $candRes->total_trades >= 1) && ($candPnl >= $basePnl) && ((float) $candRes->max_drawdown_pct <= (float) $baseRes->max_drawdown_pct + 0.50);
 
+                $evaluatedFolds++;
                 if ($foldPassed) {
                     $passingFolds++;
                 }
+                $totalBaseTrades += (int) $baseRes->total_trades;
                 $totalCandTrades += (int) $candRes->total_trades;
                 $netPnlDelta += $delta;
 
                 $folds[] = [
                     'symbol' => $inst->symbol,
                     'fold' => $w + 1,
+                    'train_start' => $trainStart?->format('Y-m-d H:i:s'),
+                    'train_end' => $trainEnd?->format('Y-m-d H:i:s'),
+                    'train_bars' => $startIdx,
                     'period_start' => $candRes->period_start?->format('Y-m-d H:i:s'),
                     'period_end' => $candRes->period_end?->format('Y-m-d H:i:s'),
                     'baseline_trades' => (int) $baseRes->total_trades,
@@ -566,27 +683,101 @@ class ExperimentValidationService
                     'candidate_net_pnl' => round($candPnl, 4),
                     'delta_pnl' => $delta,
                     'candidate_sortino' => (float) ($candRes->metrics_json['annualized_sortino'] ?? 0.0),
+                    'excluded_overlap' => false,
                     'passed' => $foldPassed,
                 ];
             }
         }
 
-        $foldsCount = count($folds);
         $minTrades = max(1, (int) config('trading.learning.min_validation_trades', 5));
-        $passedWf = $foldsCount >= 2 && $totalCandTrades >= $minTrades && $netPnlDelta > 0.0 && $passingFolds >= (int) ceil($foldsCount / 2);
+
+        if ($excludedOverlapCount > 0 && $evaluatedFolds === 0) {
+            $rejectionReasons[] = 'All chronological walk-forward folds overlapped the historical hypothesis generation window; supply newer unseen candles or another instrument.';
+        } elseif ($evaluatedFolds < 2) {
+            $rejectionReasons[] = sprintf('Walk-forward validation requires at least 2 non-overlapping folds (evaluated: %d).', $evaluatedFolds);
+        }
+
+        if ($totalCandTrades < $minTrades || $totalBaseTrades < 1) {
+            $rejectionReasons[] = sprintf(
+                'Insufficient non-overlapping walk-forward trades (baseline: %d, candidate: %d; minimum candidate trades required: %d).',
+                $totalBaseTrades,
+                $totalCandTrades,
+                $minTrades
+            );
+        }
+
+        if ($netPnlDelta <= 0.0) {
+            $rejectionReasons[] = sprintf('Cumulative walk-forward net P&L delta (₹%.2f) did not strictly improve over baseline.', $netPnlDelta);
+        }
+
+        if ($evaluatedFolds >= 2 && $passingFolds < (int) ceil($evaluatedFolds / 2)) {
+            $rejectionReasons[] = sprintf('Only %d/%d non-overlapping walk-forward folds outperformed baseline.', $passingFolds, $evaluatedFolds);
+        }
+
+        $passedWf = $rejectionReasons === [];
 
         $wfSummary = [
-            'folds_evaluated' => $foldsCount,
+            'folds_evaluated' => $evaluatedFolds,
+            'total_folds_configured' => count($folds),
+            'excluded_overlap_folds' => $excludedOverlapCount,
             'passing_folds' => $passingFolds,
+            'total_baseline_trades' => $totalBaseTrades,
             'total_candidate_trades' => $totalCandTrades,
             'net_pnl_delta' => round($netPnlDelta, 4),
             'passed_walk_forward' => $passedWf,
+            'rejection_reasons' => $rejectionReasons,
             'folds' => $folds,
         ];
 
         $experiment->update(['walk_forward_json' => $wfSummary]);
 
         return $wfSummary;
+    }
+
+    private function resolveValidationOnlyDemo(LearningExperiment $experiment, Instrument $instrument): bool
+    {
+        $experiment->loadMissing('portfolio');
+        $mode = strtoupper((string) ($experiment->portfolio?->data_mode ?: ''));
+
+        if ($mode === 'LIVE_MARKET_PAPER') {
+            return false;
+        }
+
+        if ($mode === 'DEMO') {
+            return true;
+        }
+
+        return (bool) $instrument->is_demo_data;
+    }
+
+    private function hasHypothesisWindowOverlap(
+        LearningExperiment $experiment,
+        Instrument $instrument,
+        ?Carbon $periodStartIst,
+        ?Carbon $periodEndIst,
+    ): bool {
+        if ($periodStartIst === null || $periodEndIst === null) {
+            return false;
+        }
+
+        $experiment->loadMissing('learningHypothesis');
+        $hypWindow = $experiment->proposed_changes_json['hypothesis_window']
+            ?? ($experiment->learningHypothesis?->statistical_support_json['hypothesis_window'] ?? null);
+
+        if (! is_array($hypWindow) || empty($hypWindow['start_utc']) || empty($hypWindow['end_utc'])) {
+            return false;
+        }
+
+        if (! empty($hypWindow['instrument_id']) && (int) $hypWindow['instrument_id'] !== $instrument->id) {
+            return false;
+        }
+
+        $hypStartUtc = Carbon::parse((string) $hypWindow['start_utc'], 'UTC')->utc();
+        $hypEndUtc = Carbon::parse((string) $hypWindow['end_utc'], 'UTC')->utc();
+        $valStartUtc = $this->calendarService->candleTimeToUtc($periodStartIst);
+        $valEndUtc = $this->calendarService->candleTimeToUtc($periodEndIst);
+
+        return $valStartUtc->lessThanOrEqualTo($hypEndUtc) && $valEndUtc->greaterThanOrEqualTo($hypStartUtc);
     }
 
     /**

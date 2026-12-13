@@ -169,8 +169,11 @@ class StrategyBacktestController extends Controller
         );
     }
 
-    public function runBacktest(Request $request, BacktestService $backtestService): RedirectResponse
-    {
+    public function runBacktest(
+        Request $request,
+        BacktestService $backtestService,
+        VirtualPortfolioService $portfolioService,
+    ): RedirectResponse {
         $validated = $request->validate([
             'strategy_id' => ['required', 'integer', 'exists:trading_strategies,id'],
             'instrument_id' => ['required', 'integer', 'exists:instruments,id'],
@@ -178,8 +181,14 @@ class StrategyBacktestController extends Controller
             'out_of_sample_only' => ['nullable', 'boolean'],
         ]);
 
+        $user = Auth::user();
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
         $strategy = TradingStrategy::query()->findOrFail((int) $validated['strategy_id']);
         $instrument = Instrument::query()->findOrFail((int) $validated['instrument_id']);
+
+        $onlyDemo = strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'LIVE_MARKET_PAPER'
+            ? false
+            : (bool) $instrument->is_demo_data;
 
         try {
             $result = $backtestService->run(
@@ -187,7 +196,9 @@ class StrategyBacktestController extends Controller
                 instrument: $instrument,
                 timeframe: $validated['timeframe'],
                 outOfSampleOnly: (bool) ($validated['out_of_sample_only'] ?? false),
-                userId: Auth::id(),
+                userId: $user->id,
+                onlyDemo: $onlyDemo,
+                dataMode: $portfolio->data_mode ?: 'DEMO',
             );
         } catch (InvalidArgumentException $e) {
             return back()->withErrors(['backtest' => $e->getMessage()]);

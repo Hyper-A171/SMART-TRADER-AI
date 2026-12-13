@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 #[Fillable([
     'user_id',
+    'owner_scope_id',
     'portfolio_id',
     'strategy_id',
     'experiment_id',
@@ -28,12 +29,20 @@ class LearningHypothesis extends Model
 {
     use HasFactory;
 
+    protected static function booted(): void
+    {
+        static::saving(function (self $model): void {
+            $model->owner_scope_id = (int) ($model->user_id ?? 0);
+        });
+    }
+
     /**
      * @return array<string, string>
      */
     protected function casts(): array
     {
         return [
+            'owner_scope_id' => 'integer',
             'supporting_trade_count' => 'integer',
             'total_relevant_trades' => 'integer',
             'support_ratio' => 'decimal:4',
