@@ -9,9 +9,11 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 #[Fillable([
     'user_id',
+    'portfolio_id',
     'strategy_id',
     'baseline_model_version_id',
     'candidate_model_version_id',
+    'hypothesis_id',
     'title',
     'status',
     'hypothesis',
@@ -46,6 +48,11 @@ class LearningExperiment extends Model
         return $this->belongsTo(User::class);
     }
 
+    public function portfolio(): BelongsTo
+    {
+        return $this->belongsTo(PaperPortfolio::class, 'portfolio_id');
+    }
+
     public function strategy(): BelongsTo
     {
         return $this->belongsTo(TradingStrategy::class, 'strategy_id');
@@ -59,5 +66,10 @@ class LearningExperiment extends Model
     public function candidateModelVersion(): BelongsTo
     {
         return $this->belongsTo(ModelVersion::class, 'candidate_model_version_id');
+    }
+
+    public function learningHypothesis(): BelongsTo
+    {
+        return $this->belongsTo(LearningHypothesis::class, 'hypothesis_id');
     }
 }

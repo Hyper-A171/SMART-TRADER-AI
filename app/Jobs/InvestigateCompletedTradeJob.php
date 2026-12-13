@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Models\AutomationLog;
 use App\Models\PaperTrade;
+use App\Services\Learning\LearningPatternService;
 use App\Services\Learning\PostTradeInvestigationService;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -56,6 +57,8 @@ class InvestigateCompletedTradeJob implements ShouldBeUnique, ShouldQueue
                 'decision' => 'ERROR',
                 'error_message' => sprintf('Post-trade investigation job failed for trade #%d: %s', $this->tradeId, $exception->getMessage()),
             ]);
+
+            app(LearningPatternService::class)->recordFailure($trade, $exception);
         }
     }
 }

@@ -12,7 +12,9 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'strategy_id',
     'error_report_id',
     'experiment_id',
+    'investigation_id',
     'alert_type',
+    'dedup_key',
     'severity',
     'title',
     'message',
@@ -54,5 +56,10 @@ class LearningAlert extends Model
     public function experiment(): BelongsTo
     {
         return $this->belongsTo(LearningExperiment::class, 'experiment_id');
+    }
+
+    public function investigation(): BelongsTo
+    {
+        return $this->belongsTo(TradeInvestigation::class, 'investigation_id');
     }
 }

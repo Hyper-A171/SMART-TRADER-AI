@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 #[Fillable([
     'portfolio_id',
@@ -88,5 +89,15 @@ class PaperTrade extends Model
     public function strategy(): BelongsTo
     {
         return $this->belongsTo(TradingStrategy::class, 'strategy_id');
+    }
+
+    public function investigation(): HasOne
+    {
+        return $this->hasOne(TradeInvestigation::class, 'trade_id');
+    }
+
+    public function errorReport(): HasOne
+    {
+        return $this->hasOne(TradeErrorReport::class, 'trade_id');
     }
 }

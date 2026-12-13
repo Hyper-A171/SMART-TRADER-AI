@@ -4,7 +4,6 @@ namespace App\Services\Learning;
 
 use App\Models\BacktestResult;
 use App\Models\Instrument;
-use App\Models\LearningAlert;
 use App\Models\LearningExperiment;
 use App\Models\MarketCandle;
 use App\Models\ModelVersion;
@@ -26,6 +25,7 @@ class ExperimentValidationService
     public function __construct(
         private readonly BacktestService $backtestService,
         private readonly StrategySignalEvaluator $signalEvaluator,
+        private readonly LearningPatternService $patternService,
     ) {}
 
     /**
@@ -66,6 +66,7 @@ class ExperimentValidationService
         $candidateResult = $eval['candidate_result'];
         $baselineResult = $eval['baseline_result'];
         $now = Carbon::now();
+        $baselineModel = $this->patternService->ensureBaselineModelVersion($strategy);
         $versionCount = ModelVersion::query()->where('strategy_id', $strategy->id)->count() + 1;
 
         $candidateModel = ModelVersion::query()->create([
@@ -96,6 +97,7 @@ class ExperimentValidationService
         ]);
 
         $experiment->update([
+            'baseline_model_version_id' => $experiment->baseline_model_version_id ?? $baselineModel->id,
             'candidate_model_version_id' => $candidateModel->id,
             'status' => $passed ? 'VALIDATED' : 'REJECTED',
             'passed_unseen_validation' => $passed,
@@ -103,11 +105,34 @@ class ExperimentValidationService
             'validated_at' => $now,
         ]);
 
+        if ($experiment->hypothesis_id !== null) {
+            $experiment->learningHypothesis()->update([
+                'status' => $passed ? 'TESTING' : 'REJECTED',
+                'experiment_id' => $experiment->id,
+            ]);
+        }
+
+        $portfolio = $experiment->portfolio;
+        $this->patternService->recordStrategySnapshot(
+            portfolio: $portfolio,
+            strategy: $strategy,
+            scope: 'BACKTEST_OOS',
+            modelVersion: $baselineModel,
+            backtest: $baselineResult,
+        );
+        $this->patternService->recordStrategySnapshot(
+            portfolio: $portfolio,
+            strategy: $strategy,
+            scope: 'CANDIDATE_EVALUATION',
+            modelVersion: $candidateModel,
+            backtest: $candidateResult,
+        );
+
         $rejectionSummary = $eval['rejection_reasons'] !== []
             ? ' Reasons: '.implode(' ', $eval['rejection_reasons'])
             : '';
 
-        LearningAlert::query()->create([
+        $this->patternService->createAlertOnce([
             'user_id' => $experiment->user_id,
             'strategy_id' => $strategy->id,
             'experiment_id' => $experiment->id,
@@ -138,7 +163,7 @@ class ExperimentValidationService
             ),
             'context_json' => $eval['summary_json'],
             'is_read' => false,
-        ]);
+        ], sprintf('exp:%d:val:%d:%s:%s', $experiment->id, $instrument->id, $timeframe, $passed ? 'PASS' : 'FAIL'));
 
         return $experiment->fresh();
     }
@@ -272,7 +297,13 @@ class ExperimentValidationService
                 'validation_results_json' => $recheck['summary_json'],
             ]);
 
-            LearningAlert::query()->create([
+            if ($experiment->hypothesis_id !== null) {
+                $experiment->learningHypothesis()->update([
+                    'status' => 'ACCEPTED',
+                ]);
+            }
+
+            $this->patternService->createAlertOnce([
                 'user_id' => $experiment->user_id,
                 'strategy_id' => $lockedStrategy->id,
                 'experiment_id' => $experiment->id,
@@ -281,7 +312,7 @@ class ExperimentValidationService
                 'title' => sprintf('Experiment #%d manually promoted to %s', $experiment->id, $lockedStrategy->code),
                 'message' => 'Revalidated candidate rule parameters are now active on the paper-trading strategy.',
                 'is_read' => false,
-            ]);
+            ], sprintf('exp:%d:promoted', $experiment->id));
 
             return $experiment->fresh();
         });

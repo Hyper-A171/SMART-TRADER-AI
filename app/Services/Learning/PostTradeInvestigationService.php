@@ -3,20 +3,27 @@
 namespace App\Services\Learning;
 
 use App\Enums\TradingStyle;
-use App\Models\LearningAlert;
 use App\Models\LearningExperiment;
 use App\Models\MarketCandle;
+use App\Models\PaperOrder;
 use App\Models\PaperTrade;
+use App\Models\TradeDecisionLog;
 use App\Models\TradeErrorReport;
+use App\Models\TradeInvestigation;
+use App\Models\TradeLearningInsight;
 use App\Services\Math\PerformanceMathService;
 use App\Services\Math\TechnicalIndicatorService;
 use App\Services\Strategy\StrategySignalEvaluator;
 use Carbon\Carbon;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use Throwable;
 
 /**
- * Investigates every completed trade (winning and losing), detects calculation or signal issues,
- * diagnoses repeated market conditions, and proposes strategy-valid unpromoted rule experiments.
+ * Investigates every completed paper trade using point-in-time historical candles (no look-ahead),
+ * handles partial closes and FIFO allocations, classifies losing factors and reusable winning patterns,
+ * and delegates pattern/hypothesis/snapshot tracking without mutating live strategies automatically.
  */
 class PostTradeInvestigationService
 {
@@ -24,21 +31,46 @@ class PostTradeInvestigationService
         private readonly PerformanceMathService $performanceMath,
         private readonly TechnicalIndicatorService $indicatorService,
         private readonly StrategySignalEvaluator $signalEvaluator,
+        private readonly LearningPatternService $patternService,
     ) {}
 
     /**
-     * Investigate a completed paper trade and generate a root-cause report + actionable alerts.
+     * Investigate a completed paper trade and generate persistent investigation, insight,
+     * error-report, hypothesis, snapshot, and deduplicated alert records.
      */
     public function investigate(PaperTrade $trade): TradeErrorReport
     {
-        $existing = TradeErrorReport::query()->where('trade_id', $trade->id)->first();
-        if ($existing !== null) {
-            return $existing;
+        $existingReport = TradeErrorReport::query()->where('trade_id', $trade->id)->first();
+        $existingInvestigation = TradeInvestigation::query()->where('trade_id', $trade->id)->first();
+
+        if ($existingReport !== null && $existingInvestigation !== null && $existingInvestigation->status !== 'FAILED') {
+            return $existingReport;
         }
 
-        $trade->loadMissing(['instrument', 'portfolio', 'strategy']);
-        $now = Carbon::now();
+        try {
+            $trade->loadMissing(['instrument', 'portfolio', 'strategy', 'position', 'buyOrder', 'sellOrder']);
 
+            return $this->runInvestigationTransaction($trade, $existingReport, $existingInvestigation);
+        } catch (UniqueConstraintViolationException) {
+            $winnerReport = TradeErrorReport::query()->where('trade_id', $trade->id)->first();
+            if ($winnerReport !== null) {
+                return $winnerReport;
+            }
+
+            throw new InvalidArgumentException(sprintf('Concurrent investigation collision on trade #%d.', $trade->id));
+        } catch (Throwable $e) {
+            $this->patternService->recordFailure($trade, $e);
+
+            throw $e;
+        }
+    }
+
+    private function runInvestigationTransaction(
+        PaperTrade $trade,
+        ?TradeErrorReport $existingReport,
+        ?TradeInvestigation $existingInvestigation,
+    ): TradeErrorReport {
+        $now = Carbon::now();
         $entry = (float) $trade->entry_price;
         $exit = (float) $trade->exit_price;
         $qty = (int) $trade->quantity;
@@ -46,38 +78,58 @@ class PostTradeInvestigationService
         $charges = (float) $trade->total_charges;
         $netPnl = (float) $trade->net_pnl;
         $actualReturnPct = (float) $trade->return_pct;
+        $userId = $trade->portfolio?->user_id;
 
         $predictedReturnPct = null;
         if ($trade->target_price !== null && $entry > 0.0) {
             $predictedReturnPct = round((((float) $trade->target_price - $entry) / $entry) * 100.0, 4);
         }
 
-        // 1. Calculation verification check.
+        // 1. Calculation verification (accounting reconciliation).
         $expectedGross = ($exit - $entry) * $qty;
         $expectedNet = $grossPnl - $charges;
         $calcDiff = max(abs($grossPnl - $expectedGross), abs($netPnl - $expectedNet));
         $hasCalculationError = $calcDiff > 0.05;
 
-        // 2. Risk/Reward entry audit.
+        // 2. Risk/Reward entry & realized audit.
         $plannedRr = null;
-        if ($trade->stop_loss_price !== null && $trade->target_price !== null) {
-            try {
-                $plannedRr = $this->performanceMath->riskRewardRatio(
-                    $entry,
-                    (float) $trade->stop_loss_price,
-                    (float) $trade->target_price,
-                    'BUY'
-                );
-            } catch (InvalidArgumentException) {
-                $plannedRr = null;
+        $realizedRr = null;
+        if ($trade->stop_loss_price !== null) {
+            $stopDist = $entry - (float) $trade->stop_loss_price;
+            if ($stopDist > 0.0) {
+                $realizedRr = round(($exit - $entry) / $stopDist, 4);
+            }
+
+            if ($trade->target_price !== null) {
+                try {
+                    $plannedRr = $this->performanceMath->riskRewardRatio(
+                        $entry,
+                        (float) $trade->stop_loss_price,
+                        (float) $trade->target_price,
+                        'BUY'
+                    );
+                } catch (InvalidArgumentException) {
+                    $plannedRr = null;
+                }
             }
         }
 
-        // 3. Market regime snapshot from candles up to trade exit.
-        $marketConditions = $this->analyzeMarketConditions($trade);
+        // 3. Partial close, FIFO allocations, slippage, and decision log capture.
+        $allocations = is_array($trade->buy_order_allocations) ? $trade->buy_order_allocations : [];
+        $fifoLotsCount = $allocations !== [] ? count($allocations) : 1;
+        $isPartialClose = $this->detectPartialClose($trade);
+        $slippageEstimate = $this->computeSlippageEstimate($trade);
+        $decisionSnapshot = $this->captureDecisionSnapshot($trade, $allocations, $isPartialClose, $fifoLotsCount);
 
-        // 4. Root-cause classification across winning & losing trades.
-        $outcomeType = $netPnl > 0.0 ? 'WIN' : ($netPnl < 0.0 ? 'LOSS' : 'BREAKEVEN');
+        // 4. Strictly point-in-time candle & technical indicator reconstruction (NO future look-ahead).
+        $enteredAt = $trade->entered_at ?? $trade->exited_at ?? $now;
+        $exitedAt = $trade->exited_at ?? $now;
+        $entrySnap = $this->analyzePointInTimeConditions($trade, $enteredAt, 'entry');
+        $exitSnap = $this->analyzePointInTimeConditions($trade, $exitedAt, 'exit');
+
+        // 5. Legacy root-cause classification (preserved for compatibility) + Phase 2 deep insights.
+        $outcomeType = $this->patternService->resolveOutcomeType($netPnl);
+        $exitCategory = $this->patternService->resolveExitCategory((string) $trade->exit_reason);
         $findings = [];
         $severity = 'LOW';
 
@@ -91,7 +143,8 @@ class PostTradeInvestigationService
                 $severity = 'MEDIUM';
                 $findings[] = sprintf('Gross profit ₹%.2f turned into net loss ₹%.2f after ₹%.2f charges.', $grossPnl, $netPnl, $charges);
             } elseif ($trade->exit_reason === 'STOP_LOSS') {
-                $rootCause = ($marketConditions['regime'] ?? '') === 'CHOPPY_LOW_ADX'
+                $rootCause = in_array($entrySnap['regime'] ?? '', ['CHOPPY_LOW_ADX'], true)
+                    || in_array($exitSnap['regime'] ?? '', ['CHOPPY_LOW_ADX'], true)
                     ? 'STOP_LOSS_IN_CHOPPY_MARKET'
                     : 'STOP_LOSS_TRIGGERED';
                 $severity = 'MEDIUM';
@@ -122,12 +175,10 @@ class PostTradeInvestigationService
             $findings[] = sprintf('Planned R:R at entry was %.2f (recommended >= 1.50).', $plannedRr);
         }
 
-        $userId = $trade->portfolio?->user_id;
-
-        // 5. Repeated pattern detection scoped to the user's own reports.
         $priorSameCategoryCount = TradeErrorReport::query()
             ->when($userId !== null, fn ($q) => $q->where('user_id', $userId))
             ->when($trade->strategy_id !== null, fn ($q) => $q->where('strategy_id', $trade->strategy_id))
+            ->where('trade_id', '!=', $trade->id)
             ->where('root_cause_category', $rootCause)
             ->count();
 
@@ -141,67 +192,782 @@ class PostTradeInvestigationService
             );
         }
 
+        $insightCandidates = $netPnl < 0.0
+            ? $this->buildLossInsights($trade, $entrySnap, $exitSnap, $plannedRr, $slippageEstimate, $hasCalculationError, $calcDiff)
+            : $this->buildWinInsights($trade, $entrySnap, $exitSnap, $plannedRr, $realizedRr, $outcomeType);
+
+        [$invStatus, $primaryClassification, $confidenceScore] = $this->summarizeInvestigationConfidence(
+            $entrySnap,
+            $exitSnap,
+            $insightCandidates
+        );
+
         $summary = sprintf(
-            '%s on %s (%s): %s | Net P&L ₹%.2f (%.2f%%) | Regime: %s.',
+            '%s on %s (%s, %s close): %s | Net P&L ₹%.2f (%.2f%%) | Entry Regime: %s -> Exit Regime: %s | %s (conf %.0f%%).',
             $outcomeType,
             $trade->instrument?->symbol ?? 'NSE',
             $trade->trading_style->value,
+            $isPartialClose ? 'PARTIAL FIFO' : 'FULL',
             $rootCause,
             $netPnl,
             $actualReturnPct,
-            $marketConditions['regime'] ?? 'UNKNOWN'
+            $entrySnap['regime'] ?? 'UNKNOWN',
+            $exitSnap['regime'] ?? 'UNKNOWN',
+            $primaryClassification,
+            $confidenceScore * 100.0
         );
 
-        $report = TradeErrorReport::query()->create([
-            'user_id' => $userId,
-            'trade_id' => $trade->id,
-            'strategy_id' => $trade->strategy_id,
-            'outcome_type' => $outcomeType,
-            'root_cause_category' => $rootCause,
-            'severity' => $severity,
-            'predicted_return_pct' => $predictedReturnPct,
-            'actual_return_pct' => $actualReturnPct,
-            'summary' => $summary,
-            'findings_json' => [
-                'findings' => $findings,
+        return DB::transaction(function () use (
+            $trade,
+            $existingReport,
+            $existingInvestigation,
+            $userId,
+            $outcomeType,
+            $exitCategory,
+            $rootCause,
+            $severity,
+            $predictedReturnPct,
+            $actualReturnPct,
+            $summary,
+            $findings,
+            $plannedRr,
+            $realizedRr,
+            $hasCalculationError,
+            $isRepeatedPattern,
+            $isPartialClose,
+            $fifoLotsCount,
+            $slippageEstimate,
+            $decisionSnapshot,
+            $entrySnap,
+            $exitSnap,
+            $insightCandidates,
+            $invStatus,
+            $primaryClassification,
+            $confidenceScore,
+            $netPnl,
+            $now,
+        ): TradeErrorReport {
+            $report = $existingReport ?? TradeErrorReport::query()->create([
+                'user_id' => $userId,
+                'trade_id' => $trade->id,
+                'strategy_id' => $trade->strategy_id,
+                'outcome_type' => $outcomeType,
+                'root_cause_category' => $rootCause,
+                'severity' => $severity,
+                'predicted_return_pct' => $predictedReturnPct,
+                'actual_return_pct' => $actualReturnPct,
+                'summary' => $summary,
+                'findings_json' => [
+                    'findings' => $findings,
+                    'planned_risk_reward' => $plannedRr,
+                    'realized_risk_reward' => $realizedRr,
+                    'has_calculation_error' => $hasCalculationError,
+                    'repeated_pattern' => $isRepeatedPattern,
+                    'is_strategy_defect' => $hasCalculationError || $isRepeatedPattern,
+                    'exit_reason' => $trade->exit_reason,
+                    'exit_category' => $exitCategory,
+                    'is_partial_close' => $isPartialClose,
+                    'fifo_lots_count' => $fifoLotsCount,
+                    'holding_seconds' => $trade->holding_seconds,
+                    'correlation_disclaimer' => LearningPatternService::CORRELATION_DISCLAIMER,
+                ],
+                'market_conditions_json' => array_merge($exitSnap, [
+                    'entry' => $entrySnap,
+                    'exit' => $exitSnap,
+                ]),
+                'investigated_at' => $now,
+            ]);
+
+            $invAttributes = [
+                'user_id' => $userId,
+                'portfolio_id' => $trade->portfolio_id,
+                'trade_id' => $trade->id,
+                'error_report_id' => $report->id,
+                'strategy_id' => $trade->strategy_id,
+                'instrument_id' => $trade->instrument_id,
+                'status' => $invStatus,
+                'outcome_type' => $outcomeType,
+                'exit_category' => $exitCategory,
+                'exit_reason' => (string) $trade->exit_reason,
+                'is_partial_close' => $isPartialClose,
+                'fifo_lots_count' => $fifoLotsCount,
+                'entry_decision_snapshot_json' => $decisionSnapshot,
+                'entry_indicators_json' => $entrySnap,
+                'exit_indicators_json' => $exitSnap,
+                'entry_regime' => $entrySnap['regime'] ?? 'UNKNOWN',
+                'exit_regime' => $exitSnap['regime'] ?? 'UNKNOWN',
+                'primary_classification' => $primaryClassification,
+                'confidence_score' => $confidenceScore,
+                'slippage_estimate' => $slippageEstimate,
                 'planned_risk_reward' => $plannedRr,
-                'has_calculation_error' => $hasCalculationError,
-                'repeated_pattern' => $isRepeatedPattern,
-                'is_strategy_defect' => $hasCalculationError || $isRepeatedPattern,
-                'exit_reason' => $trade->exit_reason,
-                'holding_seconds' => $trade->holding_seconds,
-            ],
-            'market_conditions_json' => $marketConditions,
-            'investigated_at' => $now,
-        ]);
+                'realized_risk_reward' => $realizedRr,
+                'analysis_summary' => $summary,
+                'failure_reason' => null,
+                'investigated_at' => $now,
+            ];
 
-        $experiment = null;
-        if ($isRepeatedPattern && $trade->strategy_id !== null) {
-            $experiment = $this->proposeExperimentForPattern($trade, $rootCause, $marketConditions);
-        }
+            if ($existingInvestigation !== null) {
+                $existingInvestigation->update($invAttributes);
+                $investigation = $existingInvestigation->fresh();
+                $investigation->insights()->delete();
+            } else {
+                $investigation = TradeInvestigation::query()->create($invAttributes);
+            }
 
-        if ($hasCalculationError || $netPnl < 0.0 || $isRepeatedPattern) {
-            LearningAlert::query()->create([
-                'user_id' => $trade->portfolio?->user_id,
+            $createdInsights = [];
+            foreach ($insightCandidates as $cand) {
+                $createdInsights[] = TradeLearningInsight::query()->create([
+                    'user_id' => $userId,
+                    'portfolio_id' => $trade->portfolio_id,
+                    'investigation_id' => $investigation->id,
+                    'trade_id' => $trade->id,
+                    'strategy_id' => $trade->strategy_id,
+                    'instrument_id' => $trade->instrument_id,
+                    'insight_type' => $cand['insight_type'],
+                    'category_code' => $cand['category_code'],
+                    'classification' => $cand['classification'],
+                    'confidence_score' => $cand['confidence_score'],
+                    'market_regime' => $cand['market_regime'],
+                    'is_reusable_pattern' => $cand['is_reusable_pattern'],
+                    'evidence_json' => $cand['evidence_json'],
+                    'description' => $cand['description'],
+                ]);
+            }
+
+            $experiment = $this->patternService->evaluatePatternsAndHypotheses(
+                trade: $trade,
+                investigation: $investigation,
+                report: $report,
+                rootCause: $rootCause,
+                insights: $createdInsights,
+                experimentProposalFactory: fn (): ?LearningExperiment => ($isRepeatedPattern && $trade->strategy_id !== null)
+                    ? $this->proposeExperimentForPattern($trade, $rootCause, $exitSnap)
+                    : null,
+            );
+
+            // Deduplicated primary diagnostic / investigation alerts.
+            if ($hasCalculationError || $netPnl < 0.0 || $isRepeatedPattern) {
+                $alertType = $hasCalculationError
+                    ? 'CALCULATION_ERROR'
+                    : ($isRepeatedPattern ? 'REPEATED_PATTERN' : 'TRADE_LOSS_DIAGNOSIS');
+
+                $this->patternService->createAlertOnce([
+                    'user_id' => $userId,
+                    'strategy_id' => $trade->strategy_id,
+                    'error_report_id' => $report->id,
+                    'experiment_id' => $experiment?->id,
+                    'investigation_id' => $investigation->id,
+                    'alert_type' => $alertType,
+                    'severity' => $severity,
+                    'title' => sprintf('%s: %s (%s)', $outcomeType, $trade->instrument?->symbol ?? 'NSE', $rootCause),
+                    'message' => implode(' ', $findings),
+                    'context_json' => [
+                        'trade_id' => $trade->id,
+                        'net_pnl' => $netPnl,
+                        'entry_regime' => $entrySnap['regime'] ?? null,
+                        'exit_regime' => $exitSnap['regime'] ?? null,
+                        'classification' => $primaryClassification,
+                    ],
+                ], sprintf('trade:%d:primary:%s', $trade->id, $alertType));
+            }
+
+            $this->patternService->createAlertOnce([
+                'user_id' => $userId,
                 'strategy_id' => $trade->strategy_id,
                 'error_report_id' => $report->id,
                 'experiment_id' => $experiment?->id,
-                'alert_type' => $hasCalculationError
-                    ? 'CALCULATION_ERROR'
-                    : ($isRepeatedPattern ? 'REPEATED_PATTERN' : 'TRADE_LOSS_DIAGNOSIS'),
-                'severity' => $severity,
-                'title' => sprintf('%s: %s (%s)', $outcomeType, $trade->instrument?->symbol ?? 'NSE', $rootCause),
-                'message' => implode(' ', $findings),
+                'investigation_id' => $investigation->id,
+                'alert_type' => 'TRADE_INVESTIGATION_COMPLETED',
+                'severity' => 'INFO',
+                'title' => sprintf('Investigation Completed: %s (%s)', $trade->instrument?->symbol ?? 'NSE', $outcomeType),
+                'message' => $summary,
                 'context_json' => [
                     'trade_id' => $trade->id,
-                    'net_pnl' => $netPnl,
-                    'market_regime' => $marketConditions['regime'] ?? null,
+                    'status' => $invStatus,
+                    'classification' => $primaryClassification,
                 ],
-                'is_read' => false,
-            ]);
+            ], sprintf('trade:%d:completed', $trade->id));
+
+            return $report;
+        });
+    }
+
+    /**
+     * @param  array<string, mixed>  $entrySnap
+     * @param  array<string, mixed>  $exitSnap
+     * @return array<int, array<string, mixed>>
+     */
+    private function buildLossInsights(
+        PaperTrade $trade,
+        array $entrySnap,
+        array $exitSnap,
+        ?float $plannedRr,
+        float $slippageEstimate,
+        bool $hasCalculationError,
+        float $calcDiff,
+    ): array {
+        $insights = [];
+        $entryRegime = (string) ($entrySnap['regime'] ?? 'UNKNOWN');
+        $exitRegime = (string) ($exitSnap['regime'] ?? 'UNKNOWN');
+        $grossPnl = (float) $trade->gross_pnl;
+        $charges = (float) $trade->total_charges;
+        $netLossAbs = abs((float) $trade->net_pnl);
+        $entryPrice = (float) $trade->entry_price;
+
+        if ($hasCalculationError) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'CALCULATION_DISCREPANCY',
+                'classification' => 'CONFIRMED',
+                'confidence_score' => 0.9800,
+                'market_regime' => $exitRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['reconciliation_diff' => round($calcDiff, 4)],
+                'description' => sprintf('Exact ledger P&L reconciliation diff of ₹%.4f detected.', $calcDiff),
+            ];
         }
 
-        return $report;
+        if (($entrySnap['insufficient'] ?? false) || ($exitSnap['insufficient'] ?? false)) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'STALE_OR_INCOMPLETE_DATA',
+                'classification' => ($entrySnap['is_stale'] ?? false) || ($exitSnap['is_stale'] ?? false) ? 'CONFIRMED' : 'INSUFFICIENT_DATA',
+                'confidence_score' => 0.3000,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => [
+                    'entry_candles' => $entrySnap['candles_analyzed'] ?? 0,
+                    'exit_candles' => $exitSnap['candles_analyzed'] ?? 0,
+                    'entry_stale' => (bool) ($entrySnap['is_stale'] ?? false),
+                    'exit_stale' => (bool) ($exitSnap['is_stale'] ?? false),
+                ],
+                'description' => sprintf(
+                    'Historical candle coverage was incomplete or stale (entry bars=%d, exit bars=%d); indicator conclusions remain limited.',
+                    (int) ($entrySnap['candles_analyzed'] ?? 0),
+                    (int) ($exitSnap['candles_analyzed'] ?? 0)
+                ),
+            ];
+        }
+
+        // 1. Excessive slippage & charges erosion
+        $frictionTotal = $slippageEstimate + $charges;
+        if (($grossPnl > 0.0 && (float) $trade->net_pnl < 0.0) || ($netLossAbs > 0.0 && $frictionTotal >= ($netLossAbs * 0.40))) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'EXCESSIVE_SLIPPAGE',
+                'classification' => ($grossPnl > 0.0 && (float) $trade->net_pnl < 0.0) ? 'CONFIRMED' : 'LIKELY',
+                'confidence_score' => ($grossPnl > 0.0) ? 0.9200 : 0.7200,
+                'market_regime' => $exitRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['slippage_estimate' => $slippageEstimate, 'total_charges' => $charges, 'gross_pnl' => $grossPnl],
+                'description' => sprintf('Slippage (₹%.2f) and charges (₹%.2f) materially eroded trade expectancy.', $slippageEstimate, $charges),
+            ];
+        }
+
+        // 2. Poor Risk / Reward at entry
+        if ($plannedRr !== null && $plannedRr < 1.5) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'POOR_RISK_REWARD',
+                'classification' => $plannedRr < 1.2 ? 'CONFIRMED' : 'LIKELY',
+                'confidence_score' => $plannedRr < 1.2 ? 0.9000 : 0.7500,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['planned_rr' => $plannedRr],
+                'description' => sprintf('Planned entry risk/reward ratio was %.2f:1 (below 1.50:1 target).', $plannedRr),
+            ];
+        }
+
+        // 3. Stop-loss placement vs entry ATR
+        if ($trade->exit_reason === 'STOP_LOSS' && $trade->stop_loss_price !== null) {
+            $stopDist = max(0.0, $entryPrice - (float) $trade->stop_loss_price);
+            $entryAtr = $entrySnap['atr_14'] ?? null;
+            if ($entryAtr !== null && $entryAtr > 0.0 && $stopDist < $entryAtr) {
+                $insights[] = [
+                    'insight_type' => 'LOSS_FACTOR',
+                    'category_code' => 'STOP_LOSS_PLACEMENT',
+                    'classification' => $stopDist < ($entryAtr * 0.7) ? 'CONFIRMED' : 'LIKELY',
+                    'confidence_score' => $stopDist < ($entryAtr * 0.7) ? 0.8500 : 0.7000,
+                    'market_regime' => $entryRegime,
+                    'is_reusable_pattern' => false,
+                    'evidence_json' => ['stop_distance' => round($stopDist, 4), 'entry_atr_14' => $entryAtr],
+                    'description' => sprintf('Stop-loss distance (₹%.2f) was tighter than 1.0x entry ATR(14) (₹%.2f).', $stopDist, $entryAtr),
+                ];
+            }
+        }
+
+        // 4. Sideways / low-ADX market entry
+        $entryAdx = $entrySnap['adx_14'] ?? null;
+        if ($entryAdx !== null && $entryAdx < 18.0) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'SIDEWAYS_MARKET_ENTRY',
+                'classification' => $entryAdx < 15.0 ? 'CONFIRMED' : 'LIKELY',
+                'confidence_score' => $entryAdx < 15.0 ? 0.8400 : 0.7100,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['entry_adx_14' => $entryAdx],
+                'description' => sprintf('Entry occurred in low directional trend strength (ADX(14)=%.2f < 18).', $entryAdx),
+            ];
+        }
+
+        // 5. High volatility regime
+        $entryAtrPct = ($entryPrice > 0.0 && ($entrySnap['atr_14'] ?? null) !== null)
+            ? round(((float) $entrySnap['atr_14'] / $entryPrice) * 100.0, 2)
+            : null;
+        if ($entryAtrPct !== null && $entryAtrPct >= 2.5) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'HIGH_VOLATILITY',
+                'classification' => $entryAtrPct >= 3.5 ? 'CONFIRMED' : 'LIKELY',
+                'confidence_score' => $entryAtrPct >= 3.5 ? 0.8200 : 0.6800,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['atr_pct_of_price' => $entryAtrPct],
+                'description' => sprintf('Elevated volatility at entry (ATR(14) = %.2f%% of price).', $entryAtrPct),
+            ];
+        }
+
+        // 6. Weak momentum at entry
+        $entryRsi = $entrySnap['rsi_14'] ?? null;
+        $entryEma20 = $entrySnap['ema_20'] ?? null;
+        $entryEma50 = $entrySnap['ema_50'] ?? null;
+        $entryRvol = $entrySnap['rvol_20'] ?? null;
+        if (($entryRsi !== null && $entryRsi < 48.0) || ($entryEma20 !== null && $entryEma50 !== null && $entryEma20 < $entryEma50) || ($entryRvol !== null && $entryRvol < 0.85)) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'WEAK_MOMENTUM',
+                'classification' => 'LIKELY',
+                'confidence_score' => 0.6900,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['rsi_14' => $entryRsi, 'ema_20' => $entryEma20, 'ema_50' => $entryEma50, 'rvol_20' => $entryRvol],
+                'description' => 'Point-in-time momentum confirmation was weak (sub-threshold RSI, bearish EMA slope, or low RVOL).',
+            ];
+        }
+
+        // 7. Incorrect entry timing (overbought chase or immediate reversal stop-out)
+        if (($entryRsi !== null && $entryRsi >= 70.0) || ($trade->exit_reason === 'STOP_LOSS' && (int) $trade->holding_seconds <= 900)) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'INCORRECT_ENTRY_TIMING',
+                'classification' => ($entryRsi !== null && $entryRsi >= 72.0) ? 'LIKELY' : 'POSSIBLE',
+                'confidence_score' => 0.6200,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['entry_rsi_14' => $entryRsi, 'holding_seconds' => (int) $trade->holding_seconds],
+                'description' => 'Entry occurred near extended RSI or experienced rapid adverse movement within 15 minutes.',
+            ];
+        }
+
+        // 8. False breakout (price above prior high/EMA20 at entry, closed back under EMA20 by exit)
+        if (($entrySnap['prior_high_10'] ?? null) !== null && $entryPrice >= (float) $entrySnap['prior_high_10'] && ($exitSnap['ema_20'] ?? null) !== null && (float) $trade->exit_price < (float) $exitSnap['ema_20']) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'FALSE_BREAKOUT',
+                'classification' => 'LIKELY',
+                'confidence_score' => 0.6600,
+                'market_regime' => $exitRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['entry_prior_high_10' => $entrySnap['prior_high_10'], 'exit_ema_20' => $exitSnap['ema_20']],
+                'description' => 'Price broke near recent 10-bar high at entry but failed to hold above EMA(20) by exit.',
+            ];
+        }
+
+        // 9. RSI Bearish Divergence
+        if (($entrySnap['bearish_rsi_divergence'] ?? false) === true || ($exitSnap['bearish_rsi_divergence'] ?? false) === true) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'RSI_DIVERGENCE',
+                'classification' => 'POSSIBLE',
+                'confidence_score' => 0.5800,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['entry_rsi' => $entryRsi, 'exit_rsi' => $exitSnap['rsi_14'] ?? null],
+                'description' => 'Higher price close coincided with weakening RSI(14) momentum (bearish divergence signal).',
+            ];
+        }
+
+        // 10. MACD Reversal
+        $entryHist = $entrySnap['macd_histogram'] ?? null;
+        $exitHist = $exitSnap['macd_histogram'] ?? null;
+        if ($exitHist !== null && $exitHist < 0.0 && ($entryHist === null || $exitHist < $entryHist)) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'MACD_REVERSAL',
+                'classification' => ($entryHist !== null && $entryHist > 0.0) ? 'CONFIRMED' : 'LIKELY',
+                'confidence_score' => ($entryHist !== null && $entryHist > 0.0) ? 0.7800 : 0.6400,
+                'market_regime' => $exitRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['entry_macd_hist' => $entryHist, 'exit_macd_hist' => $exitHist],
+                'description' => 'MACD histogram shifted/accelerated negatively between trade entry and exit.',
+            ];
+        }
+
+        if ($insights === []) {
+            $insights[] = [
+                'insight_type' => 'LOSS_FACTOR',
+                'category_code' => 'INCORRECT_ENTRY_TIMING',
+                'classification' => 'POSSIBLE',
+                'confidence_score' => 0.5000,
+                'market_regime' => $exitRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['exit_reason' => $trade->exit_reason],
+                'description' => 'Adverse price move without a single dominant indicator anomaly; correlation does not prove causation.',
+            ];
+        }
+
+        return $insights;
+    }
+
+    /**
+     * @param  array<string, mixed>  $entrySnap
+     * @param  array<string, mixed>  $exitSnap
+     * @return array<int, array<string, mixed>>
+     */
+    private function buildWinInsights(
+        PaperTrade $trade,
+        array $entrySnap,
+        array $exitSnap,
+        ?float $plannedRr,
+        ?float $realizedRr,
+        string $outcomeType,
+    ): array {
+        $insights = [];
+        $entryRegime = (string) ($entrySnap['regime'] ?? 'UNKNOWN');
+        $entryPrice = (float) $trade->entry_price;
+
+        if (($entrySnap['insufficient'] ?? false) || ($exitSnap['insufficient'] ?? false)) {
+            $insights[] = [
+                'insight_type' => 'EXECUTION_NOTE',
+                'category_code' => 'STALE_OR_INCOMPLETE_DATA',
+                'classification' => 'INSUFFICIENT_DATA',
+                'confidence_score' => 0.3000,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['entry_candles' => $entrySnap['candles_analyzed'] ?? 0],
+                'description' => sprintf('%s recorded without full 20-bar indicator context.', $outcomeType),
+            ];
+        }
+
+        $ema20 = $entrySnap['ema_20'] ?? null;
+        $ema50 = $entrySnap['ema_50'] ?? null;
+        $adx = $entrySnap['adx_14'] ?? null;
+        if ($ema20 !== null && $ema50 !== null && $ema20 > $ema50 && ($adx === null || $adx >= 18.0)) {
+            $insights[] = [
+                'insight_type' => 'WIN_PATTERN',
+                'category_code' => 'STRONG_TREND_ALIGNMENT',
+                'classification' => ($adx !== null && $adx >= 22.0) ? 'CONFIRMED' : 'LIKELY',
+                'confidence_score' => ($adx !== null && $adx >= 22.0) ? 0.8500 : 0.7200,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => true,
+                'evidence_json' => ['ema_20' => $ema20, 'ema_50' => $ema50, 'adx_14' => $adx],
+                'description' => 'Profitable trade aligned with bullish EMA(20) > EMA(50) trend structure.',
+            ];
+        }
+
+        $rsi = $entrySnap['rsi_14'] ?? null;
+        $hist = $entrySnap['macd_histogram'] ?? null;
+        if ($rsi !== null && $rsi >= 48.0 && $rsi <= 68.0 && ($hist === null || $hist > 0.0)) {
+            $insights[] = [
+                'insight_type' => 'WIN_PATTERN',
+                'category_code' => 'FAVORABLE_RSI_MACD',
+                'classification' => $hist !== null && $hist > 0.0 ? 'CONFIRMED' : 'LIKELY',
+                'confidence_score' => 0.7800,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => true,
+                'evidence_json' => ['entry_rsi_14' => $rsi, 'entry_macd_hist' => $hist],
+                'description' => sprintf('Entry RSI(14)=%.1f and positive MACD momentum supported upside continuation.', $rsi),
+            ];
+        }
+
+        $rvol = $entrySnap['rvol_20'] ?? null;
+        if ($rvol !== null && $rvol >= 1.1) {
+            $insights[] = [
+                'insight_type' => 'WIN_PATTERN',
+                'category_code' => 'MOMENTUM_CONFIRMATION',
+                'classification' => $rvol >= 1.4 ? 'CONFIRMED' : 'LIKELY',
+                'confidence_score' => 0.7600,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => true,
+                'evidence_json' => ['entry_rvol_20' => $rvol],
+                'description' => sprintf('Above-average volume participation (RVOL=%.2fx) backed entry.', $rvol),
+            ];
+        }
+
+        $atr = $entrySnap['atr_14'] ?? null;
+        if ($atr !== null && $entryPrice > 0.0) {
+            $atrPct = round(($atr / $entryPrice) * 100.0, 2);
+            if ($atrPct >= 0.4 && $atrPct < 2.5) {
+                $insights[] = [
+                    'insight_type' => 'WIN_PATTERN',
+                    'category_code' => 'CONTROLLED_ATR_VOLATILITY',
+                    'classification' => 'LIKELY',
+                    'confidence_score' => 0.7000,
+                    'market_regime' => $entryRegime,
+                    'is_reusable_pattern' => true,
+                    'evidence_json' => ['entry_atr_pct' => $atrPct],
+                    'description' => sprintf('Controlled ATR volatility (%.2f%%) allowed smooth move toward target.', $atrPct),
+                ];
+            }
+        }
+
+        if (($plannedRr !== null && $plannedRr >= 1.5) || ($realizedRr !== null && $realizedRr >= 1.2)) {
+            $insights[] = [
+                'insight_type' => 'WIN_PATTERN',
+                'category_code' => 'STRONG_RISK_REWARD',
+                'classification' => 'CONFIRMED',
+                'confidence_score' => 0.8600,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => true,
+                'evidence_json' => ['planned_rr' => $plannedRr, 'realized_rr' => $realizedRr],
+                'description' => 'Favorable reward-to-risk geometry produced positive expectancy after costs.',
+            ];
+        }
+
+        if ($trade->exit_reason === 'TARGET') {
+            $insights[] = [
+                'insight_type' => 'WIN_PATTERN',
+                'category_code' => 'DISCIPLINED_TARGET_EXIT',
+                'classification' => 'CONFIRMED',
+                'confidence_score' => 0.9000,
+                'market_regime' => (string) ($exitSnap['regime'] ?? $entryRegime),
+                'is_reusable_pattern' => true,
+                'evidence_json' => ['exit_reason' => 'TARGET', 'net_pnl' => (float) $trade->net_pnl],
+                'description' => 'Disciplined exit executed cleanly at target objective.',
+            ];
+        }
+
+        if ($insights === []) {
+            $insights[] = [
+                'insight_type' => 'WIN_PATTERN',
+                'category_code' => 'DISCIPLINED_EXIT',
+                'classification' => 'POSSIBLE',
+                'confidence_score' => 0.6000,
+                'market_regime' => $entryRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['net_pnl' => (float) $trade->net_pnl],
+                'description' => 'Profitable closed paper trade with controlled transaction costs.',
+            ];
+        }
+
+        return $insights;
+    }
+
+    /**
+     * @param  array<string, mixed>  $entrySnap
+     * @param  array<string, mixed>  $exitSnap
+     * @param  array<int, array<string, mixed>>  $insightCandidates
+     * @return array{0: string, 1: string, 2: float}
+     */
+    private function summarizeInvestigationConfidence(array $entrySnap, array $exitSnap, array $insightCandidates): array
+    {
+        $insufficient = ($entrySnap['insufficient'] ?? false) && ($exitSnap['insufficient'] ?? false);
+        $status = $insufficient ? 'INSUFFICIENT_DATA' : 'COMPLETED';
+
+        $priorityOrder = ['CONFIRMED' => 4, 'LIKELY' => 3, 'POSSIBLE' => 2, 'INSUFFICIENT_DATA' => 1];
+        $bestClass = $insufficient ? 'INSUFFICIENT_DATA' : 'POSSIBLE';
+        $bestScore = $insufficient ? 0.3000 : 0.5000;
+
+        foreach ($insightCandidates as $cand) {
+            $cls = (string) ($cand['classification'] ?? 'POSSIBLE');
+            if (($priorityOrder[$cls] ?? 0) > ($priorityOrder[$bestClass] ?? 0)) {
+                $bestClass = $cls;
+            }
+            $score = (float) ($cand['confidence_score'] ?? 0.5);
+            if ($score > $bestScore) {
+                $bestScore = $score;
+            }
+        }
+
+        return [$status, $bestClass, round(min(1.0, max(0.0, $bestScore)), 4)];
+    }
+
+    /**
+     * Extract strictly point-in-time candles & technical indicators up to $asOf (no future look-ahead).
+     *
+     * @return array<string, mixed>
+     */
+    private function analyzePointInTimeConditions(PaperTrade $trade, Carbon $asOf, string $phase): array
+    {
+        $timeframe = $trade->trading_style === TradingStyle::Intraday ? '15m' : '1d';
+
+        $candles = MarketCandle::query()
+            ->where('instrument_id', $trade->instrument_id)
+            ->where('timeframe', $timeframe)
+            ->where('candle_time', '<=', $asOf->format('Y-m-d H:i:s'))
+            ->orderByDesc('candle_time')
+            ->limit(60)
+            ->get()
+            ->reverse()
+            ->values();
+
+        if ($candles->count() < 20) {
+            return [
+                'phase' => $phase,
+                'as_of' => $asOf->toIso8601String(),
+                'timeframe' => $timeframe,
+                'candles_analyzed' => $candles->count(),
+                'insufficient' => true,
+                'is_stale' => false,
+                'regime' => 'INSUFFICIENT_HISTORY',
+            ];
+        }
+
+        $candleArray = $candles->map(fn ($c): array => [
+            'candle_time' => $c->candle_time->format('Y-m-d H:i:s'),
+            'open' => (float) $c->open,
+            'high' => (float) $c->high,
+            'low' => (float) $c->low,
+            'close' => (float) $c->close,
+            'volume' => (int) $c->volume,
+        ])->values()->all();
+
+        $lastCandleAt = $candles->last()->candle_time;
+        $maxGapMinutes = $timeframe === '1d' ? 14400 : 1440;
+        $isStale = $lastCandleAt !== null && $lastCandleAt->diffInMinutes($asOf) > $maxGapMinutes;
+
+        $closes = array_column($candleArray, 'close');
+        $volumes = array_column($candleArray, 'volume');
+        $lastIdx = count($candleArray) - 1;
+
+        $ema20Series = $this->indicatorService->ema($closes, 20);
+        $ema50Series = count($closes) >= 50 ? $this->indicatorService->ema($closes, 50) : [];
+        $rsiSeries = $this->indicatorService->rsi($closes, 14);
+        $macdData = count($closes) >= 35 ? $this->indicatorService->macd($closes, 12, 26, 9) : null;
+        $atrSeries = $this->indicatorService->atr($candleArray, 14);
+        $adxData = count($candleArray) >= 28 ? $this->indicatorService->adx($candleArray, 14) : null;
+        $vwapSeries = $this->indicatorService->vwapForTimeframe($candleArray, $timeframe);
+        $rvolSeries = count($candleArray) >= 21 ? $this->indicatorService->relativeVolume($volumes, 20) : [];
+
+        $rsi = $rsiSeries[$lastIdx] ?? null;
+        $atr = $atrSeries[$lastIdx] ?? null;
+        $adx = $adxData !== null ? ($adxData['adx'][$lastIdx] ?? null) : null;
+        $ema20 = $ema20Series[$lastIdx] ?? null;
+        $ema50 = $ema50Series[$lastIdx] ?? null;
+        $rvol = $rvolSeries[$lastIdx] ?? null;
+        $vwap = $vwapSeries[$lastIdx] ?? null;
+
+        $priorHigh10 = null;
+        if ($lastIdx >= 2) {
+            $slice = array_slice($candleArray, max(0, $lastIdx - 10), min(10, $lastIdx));
+            $highs = array_column($slice, 'high');
+            $priorHigh10 = $highs !== [] ? max($highs) : null;
+        }
+
+        $bearishDiv = false;
+        if ($lastIdx >= 5 && isset($rsiSeries[$lastIdx - 4]) && $rsi !== null) {
+            $bearishDiv = ($closes[$lastIdx] > $closes[$lastIdx - 4]) && ($rsi < $rsiSeries[$lastIdx - 4] - 2.0);
+        }
+
+        $regime = 'NORMAL';
+        if ($isStale) {
+            $regime = 'STALE_DATA';
+        } elseif ($adx !== null && $adx < 18.0) {
+            $regime = 'CHOPPY_LOW_ADX';
+        } elseif ($atr !== null && $closes[$lastIdx] > 0.0 && (($atr / $closes[$lastIdx]) * 100.0) >= 2.5) {
+            $regime = 'HIGH_VOLATILITY';
+        } elseif ($rsi !== null && $rsi >= 70.0) {
+            $regime = 'OVERBOUGHT_RSI';
+        } elseif ($rsi !== null && $rsi <= 30.0) {
+            $regime = 'OVERSOLD_RSI';
+        } elseif ($adx !== null && $adx >= 25.0 && $ema20 !== null && $ema50 !== null && $ema20 > $ema50) {
+            $regime = 'STRONG_TREND';
+        }
+
+        return [
+            'phase' => $phase,
+            'as_of' => $asOf->toIso8601String(),
+            'last_candle_time' => $lastCandleAt?->format('Y-m-d H:i:s'),
+            'timeframe' => $timeframe,
+            'candles_analyzed' => count($candleArray),
+            'insufficient' => $isStale,
+            'is_stale' => $isStale,
+            'ema_20' => $ema20,
+            'ema_50' => $ema50,
+            'rsi_14' => $rsi,
+            'macd' => $macdData['macd'][$lastIdx] ?? null,
+            'macd_signal' => $macdData['signal'][$lastIdx] ?? null,
+            'macd_histogram' => $macdData['histogram'][$lastIdx] ?? null,
+            'atr_14' => $atr,
+            'adx_14' => $adx,
+            'vwap' => $vwap,
+            'rvol_20' => $rvol,
+            'volume' => $volumes[$lastIdx] ?? 0,
+            'prior_high_10' => $priorHigh10,
+            'bearish_rsi_divergence' => $bearishDiv,
+            'regime' => $regime,
+        ];
+    }
+
+    private function detectPartialClose(PaperTrade $trade): bool
+    {
+        if ($trade->position !== null && (int) $trade->position->quantity > 0) {
+            return true;
+        }
+
+        if ($trade->position_id !== null) {
+            return PaperTrade::query()->where('position_id', $trade->position_id)->count() > 1;
+        }
+
+        return false;
+    }
+
+    private function computeSlippageEstimate(PaperTrade $trade): float
+    {
+        $buySlip = (float) ($trade->buyOrder?->slippage_amount ?? 0.0);
+        $sellSlip = (float) ($trade->sellOrder?->slippage_amount ?? 0.0);
+
+        if (is_array($trade->buy_order_allocations) && $trade->buy_order_allocations !== []) {
+            $buyIds = array_values(array_unique(array_filter(array_column($trade->buy_order_allocations, 'buy_order_id'))));
+            if ($buyIds !== []) {
+                $orders = PaperOrder::query()->whereIn('id', $buyIds)->get()->keyBy('id');
+                $allocatedBuySlip = 0.0;
+                foreach ($trade->buy_order_allocations as $alloc) {
+                    $buyOrder = $orders->get((int) ($alloc['buy_order_id'] ?? 0));
+                    if ($buyOrder !== null && (int) $buyOrder->filled_quantity > 0) {
+                        $ratio = (int) ($alloc['quantity'] ?? 0) / max(1, (int) $buyOrder->filled_quantity);
+                        $allocatedBuySlip += (float) $buyOrder->slippage_amount * $ratio;
+                    }
+                }
+                $buySlip = $allocatedBuySlip;
+            }
+        }
+
+        return round($buySlip + $sellSlip, 4);
+    }
+
+    /**
+     * @param  array<int, array<string, mixed>>  $allocations
+     * @return array<string, mixed>
+     */
+    private function captureDecisionSnapshot(
+        PaperTrade $trade,
+        array $allocations,
+        bool $isPartialClose,
+        int $fifoLotsCount,
+    ): array {
+        $buyLog = $trade->buy_order_id !== null
+            ? TradeDecisionLog::query()->where('order_id', $trade->buy_order_id)->latest('id')->first()
+            : null;
+        $sellLog = $trade->sell_order_id !== null
+            ? TradeDecisionLog::query()->where('order_id', $trade->sell_order_id)->latest('id')->first()
+            : null;
+
+        return [
+            'buy_order_id' => $trade->buy_order_id,
+            'sell_order_id' => $trade->sell_order_id,
+            'entry_price' => (float) $trade->entry_price,
+            'exit_price' => (float) $trade->exit_price,
+            'stop_loss_price' => $trade->stop_loss_price !== null ? (float) $trade->stop_loss_price : null,
+            'target_price' => $trade->target_price !== null ? (float) $trade->target_price : null,
+            'quantity' => (int) $trade->quantity,
+            'is_partial_close' => $isPartialClose,
+            'fifo_lots_count' => $fifoLotsCount,
+            'fifo_allocations' => $allocations,
+            'buy_decision_reason' => $buyLog?->reason,
+            'sell_decision_reason' => $sellLog?->reason,
+        ];
     }
 
     /**
@@ -384,16 +1150,16 @@ class PostTradeInvestigationService
             return null;
         }
 
-        // Strict validation check ensuring candidate parameters conform to the strategy schema.
         $validatedCandidate = $this->signalEvaluator->validateParametersForCode((string) $strategy->code, $proposedParams);
 
         return LearningExperiment::query()->create([
             'user_id' => $userId,
+            'portfolio_id' => $trade->portfolio_id,
             'strategy_id' => $strategy->id,
             'title' => sprintf('Rule-tuning candidate for %s (%s)', $strategy->code, $rootCause),
             'status' => 'PROPOSED',
             'hypothesis' => sprintf(
-                'Repeated %s losses observed under %s regime. Deterministic rule-parameter adjustments should improve out-of-sample Net P&L, Expectancy, and Profit Factor (not an ML model).',
+                'Repeated %s losses observed under %s regime. Deterministic rule-parameter adjustments should improve out-of-sample Net P&L, Expectancy, and Profit Factor (correlation does not prove causation).',
                 $rootCause,
                 $regime
             ),
@@ -407,71 +1173,5 @@ class PostTradeInvestigationService
             'passed_unseen_validation' => false,
             'requires_manual_approval' => true,
         ]);
-    }
-
-    /**
-     * Extract technical market conditions around trade exit from stored candles.
-     *
-     * @return array<string, mixed>
-     */
-    private function analyzeMarketConditions(PaperTrade $trade): array
-    {
-        $timeframe = $trade->trading_style === TradingStyle::Intraday ? '15m' : '1d';
-
-        $candles = MarketCandle::query()
-            ->where('instrument_id', $trade->instrument_id)
-            ->where('timeframe', $timeframe)
-            ->where('candle_time', '<=', $trade->exited_at)
-            ->orderByDesc('candle_time')
-            ->limit(60)
-            ->get()
-            ->reverse()
-            ->values();
-
-        if ($candles->count() < 20) {
-            return [
-                'timeframe' => $timeframe,
-                'candles_analyzed' => $candles->count(),
-                'regime' => 'INSUFFICIENT_HISTORY',
-            ];
-        }
-
-        $candleArray = $candles->map(fn ($c): array => [
-            'candle_time' => $c->candle_time->format('Y-m-d H:i:s'),
-            'high' => (float) $c->high,
-            'low' => (float) $c->low,
-            'close' => (float) $c->close,
-            'volume' => (int) $c->volume,
-        ])->values()->all();
-
-        $closes = array_column($candleArray, 'close');
-        $volumes = array_column($candleArray, 'volume');
-        $lastIdx = count($candleArray) - 1;
-
-        $rsi = $this->indicatorService->rsi($closes, 14)[$lastIdx] ?? null;
-        $atr = $this->indicatorService->atr($candleArray, 14)[$lastIdx] ?? null;
-        $adx = count($candleArray) >= 28 ? ($this->indicatorService->adx($candleArray, 14)['adx'][$lastIdx] ?? null) : null;
-        $rvol = count($candleArray) >= 21 ? ($this->indicatorService->relativeVolume($volumes, 20)[$lastIdx] ?? null) : null;
-
-        $regime = 'NORMAL';
-        if ($adx !== null && $adx < 18.0) {
-            $regime = 'CHOPPY_LOW_ADX';
-        } elseif ($rsi !== null && $rsi >= 70.0) {
-            $regime = 'OVERBOUGHT_RSI';
-        } elseif ($rsi !== null && $rsi <= 30.0) {
-            $regime = 'OVERSOLD_RSI';
-        } elseif ($atr !== null && $closes[$lastIdx] > 0.0 && (($atr / $closes[$lastIdx]) * 100.0) >= 2.5) {
-            $regime = 'HIGH_VOLATILITY';
-        }
-
-        return [
-            'timeframe' => $timeframe,
-            'candles_analyzed' => count($candleArray),
-            'rsi_14' => $rsi,
-            'atr_14' => $atr,
-            'adx_14' => $adx,
-            'rvol_20' => $rvol,
-            'regime' => $regime,
-        ];
     }
 }

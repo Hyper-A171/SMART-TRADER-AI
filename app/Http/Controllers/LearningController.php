@@ -8,7 +8,9 @@ use App\Models\LearningExperiment;
 use App\Models\ModelVersion;
 use App\Models\PaperTrade;
 use App\Models\TradeErrorReport;
+use App\Models\TradeInvestigation;
 use App\Services\Learning\ExperimentValidationService;
+use App\Services\Learning\LearningPatternService;
 use App\Services\Learning\PostTradeInvestigationService;
 use App\Services\MarketData\MarketDataService;
 use Carbon\Carbon;
@@ -22,7 +24,7 @@ use InvalidArgumentException;
 
 class LearningController extends Controller
 {
-    public function index(): View
+    public function index(LearningPatternService $patternService): View
     {
         $user = Auth::user();
 
@@ -72,6 +74,7 @@ class LearningController extends Controller
             'experiments' => $experiments,
             'modelVersions' => $modelVersions,
             'instruments' => $instruments,
+            'analytics' => $patternService->buildDashboardAnalytics($user),
         ]);
     }
 
@@ -81,16 +84,26 @@ class LearningController extends Controller
 
         $pendingTrades = PaperTrade::query()
             ->whereHas('portfolio', fn ($q) => $q->where('user_id', $user->id))
-            ->whereNotIn('id', TradeErrorReport::query()->select('trade_id'))
+            ->where(function ($query): void {
+                $query->whereNotIn('id', TradeErrorReport::query()->select('trade_id'))
+                    ->orWhereNotIn('id', TradeInvestigation::query()->where('status', '!=', 'FAILED')->select('trade_id'));
+            })
             ->get();
 
+        $investigated = 0;
+        $failed = 0;
         foreach ($pendingTrades as $trade) {
-            $investigationService->investigate($trade);
+            try {
+                $investigationService->investigate($trade);
+                $investigated++;
+            } catch (\Throwable) {
+                $failed++;
+            }
         }
 
         return redirect()->route('learning.index')->with(
             'status',
-            sprintf('Investigated %d completed trade(s).', $pendingTrades->count())
+            sprintf('Investigated %d completed trade(s)%s.', $investigated, $failed > 0 ? sprintf(' (%d failed)', $failed) : '')
         );
     }
 

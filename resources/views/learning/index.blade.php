@@ -18,6 +18,243 @@
     </form>
 </div>
 
+@php
+    $a = $analytics ?? [
+        'total_investigated' => 0,
+        'completed_count' => 0,
+        'insufficient_data_count' => 0,
+        'failed_count' => 0,
+        'winning_trades_count' => 0,
+        'losing_trades_count' => 0,
+        'win_rate_pct' => 0.0,
+        'avg_confidence_pct' => 0.0,
+        'top_loss_reasons' => collect(),
+        'successful_patterns' => collect(),
+        'recent_investigations' => collect(),
+        'recent_insights' => collect(),
+        'hypotheses' => collect(),
+        'performance_snapshots' => collect(),
+        'experiment_counts' => ['proposed' => 0, 'validated' => 0, 'promoted' => 0, 'rejected' => 0],
+    ];
+@endphp
+
+{{-- Phase 2 Self-Learning Summary Cards --}}
+<div class="row g-3 mb-4" id="selfLearningSummaryCards">
+    <div class="col-6 col-lg-3">
+        <div class="card border-0 shadow-sm h-100">
+            <div class="card-body py-3">
+                <div class="small text-muted">Trades Investigated</div>
+                <div class="fs-4 fw-bold mono">{{ $a['total_investigated'] }}</div>
+                <div class="small text-muted">
+                    Completed: {{ $a['completed_count'] }} &bull; Insufficient: {{ $a['insufficient_data_count'] }} &bull;
+                    <span class="{{ $a['failed_count'] > 0 ? 'text-danger fw-semibold' : '' }}">Failures: {{ $a['failed_count'] }}</span>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="col-6 col-lg-3">
+        <div class="card border-0 shadow-sm h-100">
+            <div class="card-body py-3">
+                <div class="small text-muted">Winning vs Losing Trades</div>
+                <div class="fs-4 fw-bold mono">
+                    <span class="text-success">{{ $a['winning_trades_count'] }}W</span>
+                    /
+                    <span class="text-danger">{{ $a['losing_trades_count'] }}L</span>
+                </div>
+                <div class="small text-muted">Investigated Win Rate: {{ number_format((float) $a['win_rate_pct'], 1) }}%</div>
+            </div>
+        </div>
+    </div>
+    <div class="col-6 col-lg-3">
+        <div class="card border-0 shadow-sm h-100">
+            <div class="card-body py-3">
+                <div class="small text-muted">Learning Confidence</div>
+                <div class="fs-4 fw-bold mono">{{ number_format((float) $a['avg_confidence_pct'], 1) }}%</div>
+                <div class="small text-muted">Point-in-time evidence score (correlation &ne; causation)</div>
+            </div>
+        </div>
+    </div>
+    <div class="col-6 col-lg-3">
+        <div class="card border-0 shadow-sm h-100">
+            <div class="card-body py-3">
+                <div class="small text-muted">Experiments Pipeline</div>
+                <div class="fs-6 fw-bold mono mt-1">
+                    Proposed {{ $a['experiment_counts']['proposed'] }} &bull; Validated {{ $a['experiment_counts']['validated'] }}
+                </div>
+                <div class="small text-muted">
+                    Accepted/Promoted: <span class="text-success fw-semibold">{{ $a['experiment_counts']['promoted'] }}</span>
+                    &bull; Rejected: <span class="text-danger">{{ $a['experiment_counts']['rejected'] }}</span>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{{-- Loss Reasons & Successful Winning Patterns --}}
+<div class="row g-3 mb-4">
+    <div class="col-lg-6">
+        <div class="card border-0 shadow-sm h-100">
+            <div class="card-header bg-white border-bottom py-2 d-flex justify-content-between align-items-center">
+                <h6 class="mb-0 fw-bold">Most Common Loss Reasons</h6>
+                <span class="badge bg-danger-subtle text-danger-emphasis">CONFIRMED / LIKELY / POSSIBLE</span>
+            </div>
+            <div class="list-group list-group-flush small">
+                @forelse ($a['top_loss_reasons'] as $reason)
+                    <div class="list-group-item">
+                        <div class="d-flex justify-content-between align-items-center">
+                            <code>{{ $reason['category_code'] }}</code>
+                            <span class="mono fw-semibold">{{ $reason['count'] }} trade(s) &bull; {{ number_format((float) $reason['avg_confidence'], 0) }}% conf</span>
+                        </div>
+                        <div class="text-muted mt-1">{{ $reason['sample_description'] }}</div>
+                    </div>
+                @empty
+                    <div class="p-3 text-center text-muted">No recurring loss factors classified yet.</div>
+                @endforelse
+            </div>
+        </div>
+    </div>
+    <div class="col-lg-6">
+        <div class="card border-0 shadow-sm h-100">
+            <div class="card-header bg-white border-bottom py-2 d-flex justify-content-between align-items-center">
+                <h6 class="mb-0 fw-bold">Successful Reusable Trading Patterns</h6>
+                <span class="badge bg-success-subtle text-success-emphasis">WINNING TELEMETRY</span>
+            </div>
+            <div class="list-group list-group-flush small">
+                @forelse ($a['successful_patterns'] as $pat)
+                    <div class="list-group-item">
+                        <div class="d-flex justify-content-between align-items-center">
+                            <code class="text-success">{{ $pat['category_code'] }}</code>
+                            <span class="mono fw-semibold">{{ $pat['count'] }} win(s) &bull; {{ number_format((float) $pat['avg_confidence'], 0) }}% conf</span>
+                        </div>
+                        <div class="text-muted mt-1">{{ $pat['sample_description'] }}</div>
+                    </div>
+                @empty
+                    <div class="p-3 text-center text-muted">No reusable winning patterns recorded yet.</div>
+                @endforelse
+            </div>
+        </div>
+    </div>
+</div>
+
+{{-- Adaptive Learning Hypotheses --}}
+<div class="card border-0 shadow-sm rounded-3 mb-4">
+    <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
+        <h5 class="mb-0 fw-bold">Learning Hypotheses &amp; Statistical Support ({{ $a['hypotheses']->count() }})</h5>
+        <span class="badge bg-secondary-subtle text-secondary-emphasis">Minimum 2 Trades Required &bull; No Auto-Mutation</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0 small">
+            <thead class="table-light">
+            <tr>
+                <th>Strategy</th>
+                <th>Type</th>
+                <th>Pattern &amp; Hypothesis</th>
+                <th>Support</th>
+                <th>Status</th>
+            </tr>
+            </thead>
+            <tbody>
+            @forelse ($a['hypotheses'] as $hyp)
+                <tr>
+                    <td class="fw-semibold">{{ $hyp->strategy?->code ?? '—' }}</td>
+                    <td><code>{{ $hyp->hypothesis_type }}</code></td>
+                    <td>
+                        <div class="fw-semibold">{{ $hyp->title }}</div>
+                        <div class="text-muted">{{ $hyp->statement }}</div>
+                    </td>
+                    <td class="mono">{{ $hyp->supporting_trade_count }}/{{ $hyp->total_relevant_trades }} ({{ number_format((float) $hyp->support_ratio * 100.0, 1) }}%)</td>
+                    <td><span class="badge bg-light text-dark border">{{ $hyp->status }}</span></td>
+                </tr>
+            @empty
+                <tr><td colspan="5" class="text-center text-muted py-3">No statistical learning hypotheses generated yet.</td></tr>
+            @endforelse
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{{-- Strategy Performance Snapshots --}}
+<div class="card border-0 shadow-sm rounded-3 mb-4">
+    <div class="card-header bg-white border-bottom py-3">
+        <h5 class="mb-0 fw-bold">Strategy Performance Comparisons ({{ $a['performance_snapshots']->count() }})</h5>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0 small">
+            <thead class="table-light">
+            <tr>
+                <th>Strategy</th>
+                <th>Scope</th>
+                <th>Version</th>
+                <th class="text-end">Trades</th>
+                <th class="text-end">Win Rate</th>
+                <th class="text-end">Expectancy</th>
+                <th class="text-end">Profit Factor</th>
+                <th class="text-end">Max DD</th>
+                <th class="text-end">Avg R:R</th>
+                <th class="text-end">Charges</th>
+                <th class="text-end">Net P&amp;L</th>
+            </tr>
+            </thead>
+            <tbody>
+            @forelse ($a['performance_snapshots'] as $snap)
+                <tr>
+                    <td class="fw-semibold">{{ $snap->strategy?->code ?? '—' }}</td>
+                    <td><code>{{ $snap->snapshot_scope }}</code></td>
+                    <td class="mono">{{ $snap->modelVersion?->version ?? '—' }}</td>
+                    <td class="text-end mono">{{ $snap->total_trades }}</td>
+                    <td class="text-end mono">{{ number_format((float) $snap->win_rate, 1) }}%</td>
+                    <td class="text-end mono">₹{{ number_format((float) $snap->expectancy, 2) }}</td>
+                    <td class="text-end mono">{{ number_format((float) $snap->profit_factor, 2) }}</td>
+                    <td class="text-end mono">{{ number_format((float) $snap->max_drawdown_pct, 2) }}%</td>
+                    <td class="text-end mono">{{ $snap->avg_reward_risk !== null ? number_format((float) $snap->avg_reward_risk, 2) : '—' }}</td>
+                    <td class="text-end mono">₹{{ number_format((float) $snap->total_charges, 2) }}</td>
+                    <td class="text-end mono fw-semibold {{ (float) $snap->net_pnl >= 0 ? 'text-success' : 'text-danger' }}">
+                        ₹{{ number_format((float) $snap->net_pnl, 2) }}
+                    </td>
+                </tr>
+            @empty
+                <tr><td colspan="11" class="text-center text-muted py-3">No strategy performance snapshots captured yet.</td></tr>
+            @endforelse
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{{-- Recent Learning Insights --}}
+<div class="card border-0 shadow-sm rounded-3 mb-4">
+    <div class="card-header bg-white border-bottom py-3">
+        <h5 class="mb-0 fw-bold">Recent Learning Insights ({{ $a['recent_insights']->count() }})</h5>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0 small">
+            <thead class="table-light">
+            <tr>
+                <th>Symbol</th>
+                <th>Type</th>
+                <th>Factor / Pattern</th>
+                <th>Classification</th>
+                <th>Regime</th>
+                <th>Evidence &amp; Explanation</th>
+            </tr>
+            </thead>
+            <tbody>
+            @forelse ($a['recent_insights'] as $ins)
+                <tr>
+                    <td class="fw-semibold">{{ $ins->trade?->instrument?->symbol ?? '—' }}</td>
+                    <td><span class="badge {{ $ins->insight_type === 'WIN_PATTERN' ? 'bg-success' : ($ins->insight_type === 'LOSS_FACTOR' ? 'bg-danger' : 'bg-secondary') }}">{{ $ins->insight_type }}</span></td>
+                    <td><code>{{ $ins->category_code }}</code></td>
+                    <td><span class="badge bg-light text-dark border">{{ $ins->classification }}</span> ({{ number_format((float) $ins->confidence_score * 100.0, 0) }}%)</td>
+                    <td>{{ $ins->market_regime ?? '—' }}</td>
+                    <td class="text-muted">{{ $ins->description }}</td>
+                </tr>
+            @empty
+                <tr><td colspan="6" class="text-center text-muted py-3">No recent learning insights yet.</td></tr>
+            @endforelse
+            </tbody>
+        </table>
+    </div>
+</div>
+
 {{-- Learning Alerts --}}
 <div class="card border-0 shadow-sm rounded-3 mb-4">
     <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
