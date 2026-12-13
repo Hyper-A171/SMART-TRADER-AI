@@ -253,9 +253,24 @@ class AutomationControlService
                 continue;
             }
 
-            $ltp = $this->portfolioService->resolveMarketPrice($position->instrument, $portfolio->user_id);
+            $ltp = $this->portfolioService->resolveMarketPrice($position->instrument, $portfolio->user_id, $portfolio);
             if ($ltp <= 0.0) {
                 $skipped++;
+                AutomationLog::query()->create([
+                    'run_uuid' => $runUuid,
+                    'portfolio_id' => $portfolio->id,
+                    'user_id' => $portfolio->user_id,
+                    'strategy_id' => $position->strategy_id,
+                    'instrument_id' => $position->instrument_id,
+                    'execution_mode' => $portfolio->data_mode ?: 'DEMO',
+                    'decision' => 'SKIPPED',
+                    'rejection_code' => 'STALE_MARKET_DATA',
+                    'reason' => sprintf(
+                        'Skipped close-all on %s: fresh %s quote unavailable.',
+                        $position->instrument->symbol,
+                        $portfolio->data_mode ?: 'DEMO'
+                    ),
+                ]);
 
                 continue;
             }

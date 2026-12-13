@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Enums\OrderStatus;
 use App\Enums\PositionStatus;
+use App\Enums\TradingStyle;
 use App\Jobs\InvestigateCompletedTradeJob;
 use App\Jobs\RunAutomatedStrategyJob;
 use App\Models\AutomationHeartbeat;
@@ -11,9 +12,11 @@ use App\Models\AutomationLog;
 use App\Models\Instrument;
 use App\Models\LearningAlert;
 use App\Models\MarketCandle;
+use App\Models\MarketQuote;
 use App\Models\PaperOrder;
 use App\Models\PaperPosition;
 use App\Models\PaperTrade;
+use App\Models\QueuedStrategySignal;
 use App\Models\TradeErrorReport;
 use App\Models\TradingStrategy;
 use App\Models\User;
@@ -31,6 +34,7 @@ use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use InvalidArgumentException;
 use RuntimeException;
 use Tests\TestCase;
 
@@ -666,6 +670,337 @@ class PhaseP1AutonomousTradingTest extends TestCase
                 RefreshDatabaseState::$migrated = false;
             }
         }
+    }
+
+    public function test_phase1_cross_timeframe_idempotency_includes_timeframe_and_prevents_collision(): void
+    {
+        $portfolio = app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($this->userA);
+        $momentum = TradingStrategy::query()->where('code', 'EMA_RSI_MOMENTUM')->firstOrFail();
+
+        UserStrategySetting::query()->create([
+            'user_id' => $this->userA->id,
+            'strategy_id' => $momentum->id,
+            'is_auto_enabled' => true,
+        ]);
+
+        $sameCandleTime = Carbon::parse('2026-06-15 15:30:00', 'Asia/Kolkata');
+        Carbon::setTestNow($sameCandleTime);
+
+        $close15m = $this->seedUptrendEndingAt($this->demoStock, '15m', 42, $sameCandleTime, 88.0);
+        $this->seedUptrendEndingAt($this->demoStock, '1d', 42, $sameCandleTime, 88.0);
+        $this->demoStock->update(['last_price' => $close15m]);
+
+        $auto = app(AutomatedTradingService::class);
+        $res15m = $auto->evaluateAndExecute($portfolio->fresh(), $momentum, $this->demoStock, '15m', false, $sameCandleTime);
+        $this->assertSame('EXECUTED', $res15m['status']);
+
+        $order15m = PaperOrder::query()->findOrFail($res15m['order_id']);
+        $this->assertSame(
+            sprintf('auto:%d:%d:%d:15m:20260615153000:BUY', $portfolio->id, $momentum->id, $this->demoStock->id),
+            $order15m->idempotency_key
+        );
+
+        // Close the 15m position so 1d evaluation at the identical candle timestamp attempts a new BUY.
+        app(AutomationControlService::class)->closeAllOpenPositions($portfolio->fresh());
+
+        $res1d = $auto->evaluateAndExecute($portfolio->fresh(), $momentum, $this->demoStock, '1d', false, $sameCandleTime);
+        $this->assertSame('EXECUTED', $res1d['status']);
+        $this->assertNotSame($order15m->id, $res1d['order_id']);
+
+        $order1d = PaperOrder::query()->findOrFail($res1d['order_id']);
+        $this->assertSame(
+            sprintf('auto:%d:%d:%d:1d:20260615153000:BUY', $portfolio->id, $momentum->id, $this->demoStock->id),
+            $order1d->idempotency_key
+        );
+
+        // Re-running 1d on the exact same candle after closing prevents duplicate order via composite idempotency key.
+        app(AutomationControlService::class)->closeAllOpenPositions($portfolio->fresh());
+        $res1dRepeat = $auto->evaluateAndExecute($portfolio->fresh(), $momentum, $this->demoStock, '1d', false, $sameCandleTime);
+        $this->assertSame('EXECUTED', $res1dRepeat['status']);
+        $this->assertSame($order1d->id, $res1dRepeat['order_id']);
+        $this->assertSame(2, PaperOrder::query()->where('portfolio_id', $portfolio->id)->where('side', 'BUY')->count());
+    }
+
+    public function test_phase1_queued_next_session_signals_respect_user_strategy_settings_and_style(): void
+    {
+        $portfolioA = app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($this->userA);
+        $portfolioB = app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($this->userB);
+
+        $momentum = TradingStrategy::query()->where('code', 'EMA_RSI_MOMENTUM')->firstOrFail();
+        $this->demoStock->update(['last_price' => 92.00]);
+
+        // User A disables automation in UserStrategySetting while User B enables and switches style to SWING.
+        UserStrategySetting::query()->create([
+            'user_id' => $this->userA->id,
+            'strategy_id' => $momentum->id,
+            'is_auto_enabled' => false,
+        ]);
+        UserStrategySetting::query()->create([
+            'user_id' => $this->userB->id,
+            'strategy_id' => $momentum->id,
+            'is_auto_enabled' => true,
+            'preferred_trading_style' => TradingStyle::Swing->value,
+        ]);
+
+        $portfolioA->update(['automation_enabled' => true]);
+        $portfolioB->update(['automation_enabled' => true]);
+
+        $sigDisabled = QueuedStrategySignal::query()->create([
+            'portfolio_id' => $portfolioA->id,
+            'user_id' => $this->userA->id,
+            'strategy_id' => $momentum->id,
+            'instrument_id' => $this->demoStock->id,
+            'timeframe' => '1d',
+            'action' => 'BUY',
+            'signal_close_price' => 92.00,
+            'stop_loss_price' => 89.00,
+            'target_price' => 98.00,
+            'signal_candle_time' => Carbon::parse('2026-06-15 15:30:00', 'Asia/Kolkata'),
+            'expires_at' => Carbon::parse('2026-06-16 15:30:00', 'Asia/Kolkata'),
+            'status' => 'QUEUED',
+            'execution_mode' => 'DEMO',
+            'data_source' => 'demo_simulated',
+        ]);
+
+        $sigCustomStyle = QueuedStrategySignal::query()->create([
+            'portfolio_id' => $portfolioB->id,
+            'user_id' => $this->userB->id,
+            'strategy_id' => $momentum->id,
+            'instrument_id' => $this->demoStock->id,
+            'timeframe' => '1d',
+            'action' => 'BUY',
+            'signal_close_price' => 92.00,
+            'stop_loss_price' => 89.00,
+            'target_price' => 98.00,
+            'signal_candle_time' => Carbon::parse('2026-06-15 15:30:00', 'Asia/Kolkata'),
+            'expires_at' => Carbon::parse('2026-06-16 15:30:00', 'Asia/Kolkata'),
+            'status' => 'QUEUED',
+            'execution_mode' => 'DEMO',
+            'data_source' => 'demo_simulated',
+        ]);
+
+        $nextOpen = Carbon::parse('2026-06-16 09:20:00', 'Asia/Kolkata');
+        $auto = app(AutomatedTradingService::class);
+
+        $resA = $auto->processQueuedNextSessionSignals($portfolioA->fresh(), $nextOpen);
+        $this->assertSame(0, $resA['executed']);
+        $this->assertSame(1, $resA['rejected']);
+        $this->assertSame('REJECTED', $sigDisabled->fresh()->status);
+        $this->assertSame(0, PaperOrder::query()->where('portfolio_id', $portfolioA->id)->count());
+
+        $resB = $auto->processQueuedNextSessionSignals($portfolioB->fresh(), $nextOpen);
+        $this->assertSame(1, $resB['executed']);
+        $this->assertSame('EXECUTED', $sigCustomStyle->fresh()->status);
+
+        $executedOrder = PaperOrder::query()->findOrFail($sigCustomStyle->fresh()->order_id);
+        $this->assertSame(TradingStyle::Swing, $executedOrder->trading_style);
+        $this->assertSame(
+            TradingStyle::Swing,
+            PaperPosition::query()->where('portfolio_id', $portfolioB->id)->firstOrFail()->trading_style
+        );
+    }
+
+    public function test_phase1_historical_replay_isolates_execution_price_without_mutating_instruments(): void
+    {
+        $portfolio = app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($this->userA);
+        $engine = app(ManualPaperTradingEngine::class);
+
+        // Normal DEMO portfolios must strictly reject replay price overrides.
+        try {
+            $engine->placeOrder($portfolio->fresh(), [
+                'instrument_id' => $this->demoStock->id,
+                'side' => 'BUY',
+                'order_type' => 'MARKET',
+                'trading_style' => 'INTRADAY',
+                'quantity' => 1,
+                'stop_loss_price' => 89.00,
+            ], 75.00);
+            $this->fail('Expected non-replay portfolio to reject replay execution price override.');
+        } catch (InvalidArgumentException $e) {
+            $this->assertStringContainsString('HISTORICAL_REPLAY', $e->getMessage());
+        }
+
+        // Verify replay SL exit uses replay candle price (~86.50) without mutating shared instruments.last_price (92.00).
+        $portfolio->update([
+            'data_mode' => 'HISTORICAL_REPLAY',
+            'replay_cursor_at' => Carbon::parse('2026-06-15 10:15:00', 'Asia/Kolkata'),
+        ]);
+
+        $engine->placeOrder($portfolio->fresh(), [
+            'instrument_id' => $this->demoStock->id,
+            'side' => 'BUY',
+            'order_type' => 'MARKET',
+            'trading_style' => 'INTRADAY',
+            'quantity' => 1,
+            'stop_loss_price' => 89.00,
+            'target_price' => 98.00,
+        ]);
+
+        $barTime = Carbon::parse('2026-06-15 10:30:00', 'Asia/Kolkata');
+        MarketCandle::query()->create([
+            'instrument_id' => $this->demoStock->id,
+            'timeframe' => '15m',
+            'candle_time' => $barTime->format('Y-m-d H:i:s'),
+            'open' => 86.50,
+            'high' => 99.00,
+            'low' => 86.00,
+            'close' => 95.00,
+            'volume' => 50000,
+            'source' => 'csv_upload',
+            'is_demo' => false,
+        ]);
+
+        $stats = app(AutomatedTradingService::class)
+            ->monitorOpenPositionsAndLimitOrders($portfolio->fresh(), $barTime);
+
+        $this->assertSame(1, $stats['stop_loss_exits']);
+        $this->assertEqualsWithDelta(92.00, (float) $this->demoStock->fresh()->last_price, 0.0001);
+
+        $trade = PaperTrade::query()->where('portfolio_id', $portfolio->id)->firstOrFail();
+        $this->assertLessThan(87.00, (float) $trade->exit_price);
+    }
+
+    public function test_phase1_close_all_uses_live_market_quote_and_skips_when_quote_stale_or_missing(): void
+    {
+        $nowIst = Carbon::parse('2026-06-15 11:00:00', 'Asia/Kolkata');
+        Carbon::setTestNow($nowIst);
+
+        $livePortfolio = app(VirtualPortfolioService::class)->getOrCreateLiveMarketPaperPortfolio($this->admin);
+        $realWatchStock = Instrument::query()->create([
+            'symbol' => 'IOB',
+            'exchange' => 'NSE',
+            'provider_code' => 'upstox',
+            'provider_instrument_id' => 'NSE_EQ|INE565A01014',
+            'name' => 'Indian Overseas Bank',
+            'series' => 'EQ',
+            'last_price' => 55.00, // Deliberately distinct from MarketQuote to catch fallback bugs.
+            'previous_close' => 54.00,
+            'is_watchlist' => true,
+            'is_active' => true,
+            'is_demo_data' => false,
+        ]);
+
+        $quote = MarketQuote::query()->create([
+            'instrument_id' => $realWatchStock->id,
+            'provider_code' => 'upstox',
+            'data_source' => 'upstox',
+            'last_price' => 95.00,
+            'market_status' => 'OPEN',
+            'freshness_status' => 'REALTIME',
+            'exchange_timestamp' => $nowIst->copy()->subSeconds(5),
+            'provider_timestamp' => $nowIst,
+            'received_at' => $nowIst,
+            'is_demo' => false,
+        ]);
+
+        app(ManualPaperTradingEngine::class)->placeOrder($livePortfolio->fresh(), [
+            'instrument_id' => $realWatchStock->id,
+            'side' => 'BUY',
+            'order_type' => 'MARKET',
+            'trading_style' => 'INTRADAY',
+            'quantity' => 1,
+            'stop_loss_price' => 90.00,
+            'target_price' => 105.00,
+        ]);
+
+        // Mark quote stale -> closeAllOpenPositions must skip without falling back to instrument->last_price (55.00).
+        $quote->update([
+            'freshness_status' => 'STALE',
+            'received_at' => $nowIst->copy()->subMinutes(10),
+        ]);
+
+        $controlService = app(AutomationControlService::class);
+        $staleRes = $controlService->closeAllOpenPositions($livePortfolio->fresh());
+        $this->assertSame(0, $staleRes['closed_positions']);
+        $this->assertSame(1, $staleRes['skipped_positions']);
+        $this->assertSame(1, PaperPosition::query()->where('portfolio_id', $livePortfolio->id)->where('status', 'OPEN')->count());
+
+        // Restore fresh REALTIME quote at ₹96.00 -> closeAllOpenPositions closes cleanly at ~₹96.00, NOT ₹55.00.
+        $quote->update([
+            'last_price' => 96.00,
+            'freshness_status' => 'REALTIME',
+            'received_at' => $nowIst,
+        ]);
+
+        $freshRes = $controlService->closeAllOpenPositions($livePortfolio->fresh());
+        $this->assertSame(1, $freshRes['closed_positions']);
+        $this->assertSame(0, $freshRes['skipped_positions']);
+
+        $trade = PaperTrade::query()->where('portfolio_id', $livePortfolio->id)->firstOrFail();
+        $this->assertGreaterThan(95.50, (float) $trade->exit_price);
+    }
+
+    public function test_phase1_provider_data_unavailable_alerts_respect_market_hours_and_deduplicate(): void
+    {
+        $openIst = Carbon::parse('2026-06-15 11:00:00', 'Asia/Kolkata');
+        Carbon::setTestNow($openIst);
+
+        $livePortfolio = app(VirtualPortfolioService::class)->getOrCreateLiveMarketPaperPortfolio($this->admin);
+        $realWatchStock = Instrument::query()->create([
+            'symbol' => 'UCOBANK',
+            'exchange' => 'NSE',
+            'provider_code' => 'upstox',
+            'provider_instrument_id' => 'NSE_EQ|INE691A01018',
+            'name' => 'UCO Bank',
+            'series' => 'EQ',
+            'last_price' => 50.00,
+            'previous_close' => 49.00,
+            'is_watchlist' => true,
+            'is_active' => true,
+            'is_demo_data' => false,
+        ]);
+
+        $quote = MarketQuote::query()->create([
+            'instrument_id' => $realWatchStock->id,
+            'provider_code' => 'upstox',
+            'data_source' => 'upstox',
+            'last_price' => 90.00,
+            'market_status' => 'OPEN',
+            'freshness_status' => 'REALTIME',
+            'exchange_timestamp' => $openIst->copy()->subSeconds(5),
+            'provider_timestamp' => $openIst,
+            'received_at' => $openIst,
+            'is_demo' => false,
+        ]);
+
+        app(ManualPaperTradingEngine::class)->placeOrder($livePortfolio->fresh(), [
+            'instrument_id' => $realWatchStock->id,
+            'side' => 'BUY',
+            'order_type' => 'MARKET',
+            'trading_style' => 'SWING',
+            'quantity' => 1,
+            'stop_loss_price' => 86.00,
+            'target_price' => 98.00,
+        ]);
+
+        $quote->update([
+            'freshness_status' => 'STALE',
+            'received_at' => $openIst->copy()->subMinutes(10),
+        ]);
+
+        $auto = app(AutomatedTradingService::class);
+
+        // Outside NSE session hours -> zero PROVIDER_DATA_UNAVAILABLE alerts created.
+        $closedIst = Carbon::parse('2026-06-15 18:00:00', 'Asia/Kolkata');
+        $auto->monitorOpenPositionsAndLimitOrders($livePortfolio->fresh(), $closedIst);
+        $auto->monitorOpenPositionsAndLimitOrders($livePortfolio->fresh(), $closedIst);
+        $this->assertSame(0, LearningAlert::query()->where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')->count());
+
+        // Repeated monitor ticks during open NSE market hours -> deduplicated to 1 unread alert.
+        $auto->monitorOpenPositionsAndLimitOrders($livePortfolio->fresh(), $openIst);
+        $auto->monitorOpenPositionsAndLimitOrders($livePortfolio->fresh(), $openIst->copy()->addMinute());
+        $auto->monitorOpenPositionsAndLimitOrders($livePortfolio->fresh(), $openIst->copy()->addMinutes(2));
+
+        $alerts = LearningAlert::query()
+            ->where('user_id', $this->admin->id)
+            ->where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')
+            ->get();
+        $this->assertCount(1, $alerts);
+
+        // Once acknowledged/read, a future outage cycle may emit a new alert cleanly.
+        $alerts->first()->update(['is_read' => true, 'read_at' => $openIst->copy()->addMinutes(3)]);
+        $auto->monitorOpenPositionsAndLimitOrders($livePortfolio->fresh(), $openIst->copy()->addMinutes(4));
+        $this->assertSame(2, LearningAlert::query()->where('user_id', $this->admin->id)->where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')->count());
     }
 
     private function seedUptrendEndingAt(

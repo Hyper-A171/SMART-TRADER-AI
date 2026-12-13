@@ -674,7 +674,8 @@ class AutomatedTradingService
                 ];
             }
 
-            $idempotencyKey = sprintf('auto:%d:%d:%d:%s:BUY', $portfolio->id, $strategy->id, $instrument->id, $candleKey);
+            $idempotencyKey = sprintf('auto:%d:%d:%d:%s:%s:BUY', $portfolio->id, $strategy->id, $instrument->id, $timeframe, $candleKey);
+            $replayOverride = $dataMode === 'HISTORICAL_REPLAY' && $marketPrice > 0.0 ? $marketPrice : null;
 
             try {
                 $order = $this->engine->placeOrder($portfolio, [
@@ -688,7 +689,7 @@ class AutomatedTradingService
                     'target_price' => $signal['target_price'],
                     'idempotency_key' => $idempotencyKey,
                     'notes' => 'Auto signal ('.$strategy->code.'): '.implode('; ', $signal['reasons']),
-                ]);
+                ], $replayOverride);
 
                 $this->logDecision(
                     runUuid: $runUuid,
@@ -796,7 +797,10 @@ class AutomatedTradingService
                 ];
             }
 
-            $idempotencyKey = sprintf('auto:%d:%d:%d:%s:SELL', $portfolio->id, $strategy->id, $instrument->id, $candleKey);
+            $idempotencyKey = sprintf('auto:%d:%d:%d:%s:%s:SELL', $portfolio->id, $strategy->id, $instrument->id, $timeframe, $candleKey);
+            $replayOverride = $dataMode === 'HISTORICAL_REPLAY' && ($feed['latest_price'] ?? null) !== null && (float) $feed['latest_price'] > 0.0
+                ? (float) $feed['latest_price']
+                : null;
 
             // Release any pending SELL limit reservations before automatic strategy exit.
             $this->cancelPendingSellOrders($portfolio, $openPosition, 'Released prior to automated STRATEGY_EXIT.');
@@ -812,7 +816,7 @@ class AutomatedTradingService
                     'idempotency_key' => $idempotencyKey,
                     'exit_reason' => 'STRATEGY_EXIT',
                     'notes' => 'Auto exit ('.$strategy->code.'): '.implode('; ', $signal['reasons']),
-                ]);
+                ], $replayOverride);
 
                 $this->logDecision(
                     runUuid: $runUuid,
@@ -1007,14 +1011,7 @@ class AutomatedTradingService
                 sprintf('Released automatically prior to protective %s exit at ₹%.2f.', $exitReason, $triggerPrice)
             );
 
-            // Temporarily align demo quote/execution price to conservative gap-aware price when replaying candle breach.
-            $originalPrice = (float) ($position->instrument->last_price ?? 0.0);
-            $restoreLtp = false;
-            if ($dataMode === 'HISTORICAL_REPLAY' && $triggerPrice > 0.0 && abs($triggerPrice - $originalPrice) > 0.0001) {
-                $position->instrument->last_price = $triggerPrice;
-                $position->instrument->save();
-                $restoreLtp = true;
-            }
+            $replayOverride = ($dataMode === 'HISTORICAL_REPLAY' && $triggerPrice > 0.0) ? $triggerPrice : null;
 
             try {
                 $order = $this->engine->placeOrder($portfolio->fresh(), [
@@ -1027,7 +1024,7 @@ class AutomatedTradingService
                     'idempotency_key' => $idempotencyKey,
                     'exit_reason' => $exitReason,
                     'notes' => sprintf('Auto protective %s trigger at ₹%.2f (%s policy).', $exitReason, $triggerPrice, $barCheck['policy']),
-                ]);
+                ], $replayOverride);
 
                 $this->logDecision(
                     runUuid: $runUuid,
@@ -1068,11 +1065,6 @@ class AutomatedTradingService
                     rejectionCode: 'EXECUTION_REJECTED',
                     reason: $e->getMessage(),
                 );
-            } finally {
-                if ($restoreLtp && $originalPrice > 0.0) {
-                    $position->instrument->last_price = $originalPrice;
-                    $position->instrument->save();
-                }
             }
         }
 
@@ -1180,6 +1172,10 @@ class AutomatedTradingService
 
             $idempotencyKey = sprintf('sqoff:%d:%s:%d:%d', $portfolio->id, $istDate, $position->id, $position->quantity);
 
+            $replayOverride = strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'HISTORICAL_REPLAY' && $ltp > 0.0
+                ? $ltp
+                : null;
+
             try {
                 $order = $this->engine->placeOrder($portfolio->fresh(), [
                     'instrument_id' => $position->instrument_id,
@@ -1191,7 +1187,7 @@ class AutomatedTradingService
                     'idempotency_key' => $idempotencyKey,
                     'exit_reason' => 'INTRADAY_SQUARE_OFF',
                     'notes' => sprintf('Automatic NSE intraday square-off at %s IST.', $this->calendarService->nowIst($clock)->format('H:i')),
-                ]);
+                ], $replayOverride);
 
                 $this->logDecision(
                     runUuid: $runUuid,
@@ -1357,6 +1353,11 @@ class AutomatedTradingService
             ->orderBy('id')
             ->get();
 
+        $userSettings = UserStrategySetting::query()
+            ->where('user_id', $portfolio->user_id)
+            ->get()
+            ->keyBy('strategy_id');
+
         $executed = 0;
         $rejected = 0;
 
@@ -1368,10 +1369,42 @@ class AutomatedTradingService
                 continue;
             }
 
-            $marketPrice = $this->portfolioService->resolveMarketPrice($sig->instrument, $portfolio->user_id, $portfolio);
+            $setting = $userSettings->get($sig->strategy_id);
+            $isAutoEnabledForUser = $setting !== null
+                ? (bool) $setting->is_auto_enabled
+                : (bool) $sig->strategy->is_auto_enabled;
+
+            if (! $isAutoEnabledForUser) {
+                $sig->update(['status' => 'REJECTED', 'reason' => 'Strategy automation disabled in user strategy settings before session open.']);
+                $rejected++;
+
+                continue;
+            }
+
+            if ($setting !== null && is_array($setting->allowed_timeframes) && $setting->allowed_timeframes !== [] && ! in_array($sig->timeframe, $setting->allowed_timeframes, true)) {
+                $sig->update(['status' => 'REJECTED', 'reason' => sprintf('Timeframe %s excluded by user strategy settings.', $sig->timeframe)]);
+                $rejected++;
+
+                continue;
+            }
+
+            if ($setting !== null && is_array($setting->allowed_instrument_ids) && $setting->allowed_instrument_ids !== []) {
+                $allowedIds = array_map('intval', $setting->allowed_instrument_ids);
+                if (! in_array((int) $sig->instrument_id, $allowedIds, true)) {
+                    $sig->update(['status' => 'REJECTED', 'reason' => sprintf('Instrument %s excluded by user strategy watchlist scope.', $sig->instrument->symbol)]);
+                    $rejected++;
+
+                    continue;
+                }
+            }
+
+            $effectiveStyle = $this->resolveEffectiveTradingStyle($sig->strategy, $setting);
+            $isReplayMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'HISTORICAL_REPLAY';
+            $marketPrice = $this->resolveEligibleSpotOrReplayPrice($portfolio, $sig->instrument, $clock);
             if ($marketPrice <= 0.0) {
                 continue;
             }
+            $replayOverride = $isReplayMode ? $marketPrice : null;
 
             if ($sig->action === 'BUY') {
                 $sl = (float) ($sig->stop_loss_price ?? 0.0);
@@ -1385,7 +1418,7 @@ class AutomatedTradingService
                 $qty = $this->riskService->calculateSafeOrderQuantity(
                     portfolio: $portfolio->fresh(),
                     instrument: $sig->instrument,
-                    style: $sig->strategy->trading_style,
+                    style: $effectiveStyle,
                     orderType: OrderType::Market,
                     referencePrice: $marketPrice,
                     stopLossPrice: $sl,
@@ -1403,13 +1436,13 @@ class AutomatedTradingService
                         'strategy_id' => $sig->strategy_id,
                         'side' => OrderSide::Buy->value,
                         'order_type' => OrderType::Market->value,
-                        'trading_style' => $sig->strategy->trading_style->value,
+                        'trading_style' => $effectiveStyle->value,
                         'quantity' => $qty,
                         'stop_loss_price' => $sl,
                         'target_price' => $sig->target_price,
                         'idempotency_key' => sprintf('qsig:%d:BUY', $sig->id),
                         'notes' => 'Next-session execution of queued daily BUY signal #'.$sig->id,
-                    ]);
+                    ], $replayOverride);
                     $sig->update(['status' => 'EXECUTED', 'order_id' => $order->id]);
                     $executed++;
                 } catch (PaperOrderRejectedException $e) {
@@ -1420,7 +1453,7 @@ class AutomatedTradingService
                 $openPos = PaperPosition::query()
                     ->where('portfolio_id', $portfolio->id)
                     ->where('instrument_id', $sig->instrument_id)
-                    ->where('trading_style', $sig->strategy->trading_style->value)
+                    ->where('trading_style', $effectiveStyle->value)
                     ->where('status', PositionStatus::Open->value)
                     ->first();
 
@@ -1430,18 +1463,20 @@ class AutomatedTradingService
                     continue;
                 }
 
+                $this->cancelPendingSellOrders($portfolio, $openPos, 'Released prior to queued next-session STRATEGY_EXIT.');
+
                 try {
                     $order = $this->engine->placeOrder($portfolio->fresh(), [
                         'instrument_id' => $sig->instrument_id,
                         'strategy_id' => $sig->strategy_id,
                         'side' => OrderSide::Sell->value,
                         'order_type' => OrderType::Market->value,
-                        'trading_style' => $sig->strategy->trading_style->value,
+                        'trading_style' => $effectiveStyle->value,
                         'quantity' => $openPos->quantity,
                         'idempotency_key' => sprintf('qsig:%d:SELL', $sig->id),
                         'exit_reason' => 'STRATEGY_EXIT',
                         'notes' => 'Next-session execution of queued daily SELL signal #'.$sig->id,
-                    ]);
+                    ], $replayOverride);
                     $sig->update(['status' => 'EXECUTED', 'order_id' => $order->id]);
                     $executed++;
                 } catch (PaperOrderRejectedException $e) {
@@ -1586,16 +1621,29 @@ class AutomatedTradingService
 
         $ltp = $this->portfolioService->resolveMarketPrice($position->instrument, $portfolio->user_id, $portfolio);
         if ($ltp <= 0.0) {
-            if (strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'LIVE_MARKET_PAPER') {
-                LearningAlert::query()->create([
-                    'user_id' => $portfolio->user_id,
-                    'strategy_id' => $position->strategy_id,
-                    'alert_type' => 'PROVIDER_DATA_UNAVAILABLE',
-                    'severity' => 'HIGH',
-                    'title' => sprintf('Unmonitored Position (%s): Real-Time Quote Unavailable', $position->instrument->symbol),
-                    'message' => 'Fresh authorized market quote unavailable; open paper position preserved without fabricating protective exits.',
-                    'is_read' => false,
-                ]);
+            if (
+                strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'LIVE_MARKET_PAPER'
+                && $this->calendarService->isMarketOpen($clock)
+            ) {
+                $alertTitle = sprintf('Unmonitored Position (%s): Real-Time Quote Unavailable', $position->instrument->symbol);
+                $hasUnreadAlert = LearningAlert::query()
+                    ->where('user_id', $portfolio->user_id)
+                    ->where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')
+                    ->where('title', $alertTitle)
+                    ->where('is_read', false)
+                    ->exists();
+
+                if (! $hasUnreadAlert) {
+                    LearningAlert::query()->create([
+                        'user_id' => $portfolio->user_id,
+                        'strategy_id' => $position->strategy_id,
+                        'alert_type' => 'PROVIDER_DATA_UNAVAILABLE',
+                        'severity' => 'HIGH',
+                        'title' => $alertTitle,
+                        'message' => 'Fresh authorized market quote unavailable; open paper position preserved without fabricating protective exits.',
+                        'is_read' => false,
+                    ]);
+                }
             }
 
             return [

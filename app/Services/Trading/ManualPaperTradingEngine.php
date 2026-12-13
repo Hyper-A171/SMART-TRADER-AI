@@ -49,8 +49,11 @@ class ManualPaperTradingEngine
      *
      * @throws PaperOrderRejectedException
      */
-    public function placeOrder(PaperPortfolio $portfolio, array $payload): PaperOrder
-    {
+    public function placeOrder(
+        PaperPortfolio $portfolio,
+        array $payload,
+        ?float $replayExecutionPriceOverride = null,
+    ): PaperOrder {
         $side = $payload['side'] instanceof OrderSide
             ? $payload['side']
             : OrderSide::from(strtoupper((string) $payload['side']));
@@ -98,6 +101,7 @@ class ManualPaperTradingEngine
                 $strategyId,
                 $notes,
                 $exitReason,
+                $replayExecutionPriceOverride,
                 &$rejectedOrder,
                 &$rejectionMessage
             ): ?PaperOrder {
@@ -108,6 +112,16 @@ class ManualPaperTradingEngine
                     ->whereKey($portfolio->id)
                     ->lockForUpdate()
                     ->firstOrFail();
+
+                $portfolioDataMode = strtoupper((string) ($lockedPortfolio->data_mode ?: 'DEMO'));
+                if ($replayExecutionPriceOverride !== null) {
+                    if ($portfolioDataMode !== 'HISTORICAL_REPLAY') {
+                        throw new InvalidArgumentException('Execution price override is strictly restricted to HISTORICAL_REPLAY portfolios.');
+                    }
+                    if ($replayExecutionPriceOverride <= 0.0 || ! is_finite($replayExecutionPriceOverride)) {
+                        throw new InvalidArgumentException('Replay execution price override must be a finite positive number.');
+                    }
+                }
 
                 $this->portfolioService->resetDailyLossTrackingIfNewDay($lockedPortfolio);
 
@@ -127,7 +141,9 @@ class ManualPaperTradingEngine
                     ->lockForUpdate()
                     ->firstOrFail();
 
-                $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id, $lockedPortfolio);
+                $marketPrice = $replayExecutionPriceOverride !== null
+                    ? round($replayExecutionPriceOverride, 4)
+                    : $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id, $lockedPortfolio);
                 $requestedPrice = $orderType === OrderType::Limit && $limitPrice !== null
                     ? $limitPrice
                     : $marketPrice;
@@ -266,6 +282,7 @@ class ManualPaperTradingEngine
                         strategyId: $strategyId,
                         notes: $notes,
                         now: $now,
+                        markPriceOverride: $replayExecutionPriceOverride,
                     );
                 }
 
@@ -286,6 +303,7 @@ class ManualPaperTradingEngine
                     notes: $notes,
                     exitReason: $exitReason,
                     now: $now,
+                    markPriceOverride: $replayExecutionPriceOverride,
                 );
             }, 5);
         } catch (UniqueConstraintViolationException $e) {
@@ -649,6 +667,7 @@ class ManualPaperTradingEngine
         ?int $strategyId,
         ?string $notes,
         Carbon $now,
+        ?float $markPriceOverride = null,
     ): PaperOrder {
         $order = PaperOrder::query()->create([
             'portfolio_id' => $portfolio->id,
@@ -685,6 +704,7 @@ class ManualPaperTradingEngine
             openPosition: $openPosition,
             now: $now,
             riskSnapshot: $riskSnapshot,
+            markPriceOverride: $markPriceOverride,
         );
     }
 
@@ -708,6 +728,7 @@ class ManualPaperTradingEngine
         ?PaperPosition $openPosition,
         Carbon $now,
         ?array $riskSnapshot = null,
+        ?float $markPriceOverride = null,
     ): PaperOrder {
         $executedPrice = $execSim['executed_price'];
         $grossValue = $charges['gross_value'];
@@ -745,7 +766,9 @@ class ManualPaperTradingEngine
         }
         $order->save();
 
-        $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id, $portfolio);
+        $marketPrice = $markPriceOverride !== null && strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'HISTORICAL_REPLAY'
+            ? round($markPriceOverride, 4)
+            : $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id, $portfolio);
 
         if ($openPosition !== null) {
             $newQuantity = $openPosition->quantity + $fillQuantity;
@@ -845,6 +868,7 @@ class ManualPaperTradingEngine
         ?string $notes,
         string $exitReason,
         Carbon $now,
+        ?float $markPriceOverride = null,
     ): PaperOrder {
         $order = PaperOrder::query()->create([
             'portfolio_id' => $portfolio->id,
@@ -880,6 +904,7 @@ class ManualPaperTradingEngine
             exitReason: $exitReason,
             now: $now,
             riskSnapshot: $riskSnapshot,
+            markPriceOverride: $markPriceOverride,
         );
     }
 
@@ -902,6 +927,7 @@ class ManualPaperTradingEngine
         string $exitReason,
         Carbon $now,
         ?array $riskSnapshot = null,
+        ?float $markPriceOverride = null,
     ): PaperOrder {
         $sellQty = $fillQuantity;
         $executedPrice = $execSim['executed_price'];
@@ -989,7 +1015,9 @@ class ManualPaperTradingEngine
         ]);
 
         $remainingQty = $openPosition->quantity - $sellQty;
-        $marketPrice = $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id, $portfolio);
+        $marketPrice = $markPriceOverride !== null && strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'HISTORICAL_REPLAY'
+            ? round($markPriceOverride, 4)
+            : $this->portfolioService->resolveMarketPrice($instrument, $portfolio->user_id, $portfolio);
 
         $openPosition->realised_pnl = DecimalMath::add((float) $openPosition->realised_pnl, $netPnl);
         if ($remainingQty <= 0) {
