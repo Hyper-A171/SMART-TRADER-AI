@@ -83,4 +83,14 @@ class User extends Authenticatable
     {
         return $this->hasMany(TradeErrorReport::class);
     }
+
+    public function telegramLink(): HasOne
+    {
+        return $this->hasOne(TelegramLink::class);
+    }
+
+    public function telegramLinkTokens(): HasMany
+    {
+        return $this->hasMany(TelegramLinkToken::class);
+    }
 }

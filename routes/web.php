@@ -9,6 +9,7 @@ use App\Http\Controllers\MarketDataController;
 use App\Http\Controllers\MarketIntelligenceController;
 use App\Http\Controllers\PaperOrderController;
 use App\Http\Controllers\StrategyBacktestController;
+use App\Http\Controllers\TelegramSettingsController;
 use App\Http\Controllers\TradingViewIntegrationController;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Route;
@@ -153,4 +154,16 @@ Route::middleware('auth')->group(function (): void {
     Route::post('/learning/alerts/{alert}/read', [LearningController::class, 'markAlertRead'])
         ->middleware('throttle:automation')
         ->name('learning.alerts.read');
+
+    // Authenticated Telegram Bot Linking & Notification Preferences (User-scoped)
+    Route::get('/settings/telegram', [TelegramSettingsController::class, 'index'])->name('settings.telegram');
+    Route::post('/settings/telegram/token', [TelegramSettingsController::class, 'generateToken'])
+        ->middleware('throttle:automation')
+        ->name('settings.telegram.token');
+    Route::post('/settings/telegram/preferences', [TelegramSettingsController::class, 'updatePreferences'])
+        ->middleware('throttle:automation')
+        ->name('settings.telegram.preferences');
+    Route::post('/settings/telegram/unlink', [TelegramSettingsController::class, 'unlink'])
+        ->middleware('throttle:automation')
+        ->name('settings.telegram.unlink');
 });

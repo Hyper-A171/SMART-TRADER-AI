@@ -62,6 +62,8 @@
                    href="{{ route('automation.logs') }}">Agent Logs</a>
                 <a class="nav-link {{ request()->routeIs('tradingview.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
                    href="{{ route('tradingview.index') }}">TradingView</a>
+                <a class="nav-link {{ request()->routeIs('settings.telegram*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                   href="{{ route('settings.telegram') }}">Telegram</a>
                 @if (Auth::user()?->isAdmin())
                     <a class="nav-link {{ request()->routeIs('settings.integrations*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
                        href="{{ route('settings.integrations') }}">Integrations</a>

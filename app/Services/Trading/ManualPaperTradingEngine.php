@@ -15,6 +15,7 @@ use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
 use App\Models\PaperTrade;
 use App\Models\TradeDecisionLog;
+use App\Services\Telegram\TelegramNotificationService;
 use Carbon\Carbon;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
@@ -841,6 +842,18 @@ class ManualPaperTradingEngine
             'logged_at' => $now,
         ]);
 
+        $orderId = $order->id;
+        DB::afterCommit(static function () use ($orderId): void {
+            if (! (bool) config('telegram.enabled', false)) {
+                return;
+            }
+
+            $freshOrder = PaperOrder::query()->find($orderId);
+            if ($freshOrder !== null) {
+                app(TelegramNotificationService::class)->dispatchForPaperExecution($freshOrder);
+            }
+        });
+
         return $order->fresh();
     }
 
@@ -1075,6 +1088,20 @@ class ManualPaperTradingEngine
         ]);
 
         InvestigateCompletedTradeJob::dispatch($trade->id)->afterCommit();
+
+        $orderId = $order->id;
+        $tradeId = $trade->id;
+        DB::afterCommit(static function () use ($orderId, $tradeId): void {
+            if (! (bool) config('telegram.enabled', false)) {
+                return;
+            }
+
+            $freshOrder = PaperOrder::query()->find($orderId);
+            $freshTrade = PaperTrade::query()->find($tradeId);
+            if ($freshOrder !== null) {
+                app(TelegramNotificationService::class)->dispatchForPaperExecution($freshOrder, $freshTrade);
+            }
+        });
 
         return $order->fresh();
     }

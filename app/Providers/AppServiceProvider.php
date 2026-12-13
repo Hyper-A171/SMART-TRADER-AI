@@ -16,8 +16,10 @@ use App\Policies\LearningExperimentPolicy;
 use App\Policies\PaperOrderPolicy;
 use App\Policies\TradeErrorReportPolicy;
 use App\Policies\TradingStrategyPolicy;
+use App\Services\Telegram\TelegramNotificationService;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
@@ -46,6 +48,20 @@ class AppServiceProvider extends ServiceProvider
         Gate::policy(Instrument::class, InstrumentPolicy::class);
 
         $this->configureRateLimiters();
+
+        LearningAlert::created(function (LearningAlert $alert): void {
+            if (! (bool) config('telegram.enabled', false)) {
+                return;
+            }
+
+            $alertId = $alert->id;
+            DB::afterCommit(static function () use ($alertId): void {
+                $fresh = LearningAlert::query()->find($alertId);
+                if ($fresh !== null) {
+                    app(TelegramNotificationService::class)->dispatchForLearningAlert($fresh);
+                }
+            });
+        });
     }
 
     private function configureRateLimiters(): void
@@ -117,6 +133,14 @@ class AppServiceProvider extends ServiceProvider
 
         RateLimiter::for('webhooks', function (Request $request): Limit {
             return Limit::perMinute(60)->by((string) $request->ip());
+        });
+
+        RateLimiter::for('telegram-webhook', function (Request $request): Limit {
+            $max = (int) config('telegram.webhook_rate_limit_per_minute', 60);
+
+            return Limit::perMinute($max)
+                ->by((string) $request->ip())
+                ->response(fn () => response()->json(['error' => 'Telegram webhook rate limit exceeded.'], 429));
         });
     }
 }
