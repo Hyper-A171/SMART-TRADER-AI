@@ -56,11 +56,7 @@ class RunAutomatedStrategyJob implements ShouldBeUnique, ShouldQueue
 
     public function handle(AutomatedTradingService $automatedTrading, AutomationControlService $controlService): void
     {
-        if (config('trading.real_trading_enabled', false) !== false || ! config('trading.paper_only', true)) {
-            return;
-        }
-
-        if (! (bool) config('trading.automation.enabled_in_environment', false)) {
+        if (! $controlService->isEnvironmentRunnerEnabled()) {
             return;
         }
 

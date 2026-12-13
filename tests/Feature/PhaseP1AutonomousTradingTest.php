@@ -1117,6 +1117,102 @@ class PhaseP1AutonomousTradingTest extends TestCase
             ->assertForbidden();
     }
 
+    public function test_phase1_2_environment_runner_guard_blocks_all_automated_execution_and_preserves_manual_and_readonly_flows(): void
+    {
+        $portfolio = app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($this->userA);
+        $momentum = TradingStrategy::query()->where('code', 'EMA_RSI_MOMENTUM')->firstOrFail();
+
+        $portfolio->update(['automation_enabled' => true, 'automation_paused' => false]);
+        UserStrategySetting::query()->create([
+            'user_id' => $this->userA->id,
+            'strategy_id' => $momentum->id,
+            'is_auto_enabled' => true,
+        ]);
+
+        $nowIst = Carbon::parse('2026-06-15 11:00:00', 'Asia/Kolkata');
+        Carbon::setTestNow($nowIst);
+        $lastClose = $this->seedUptrendEndingAt($this->demoStock, '15m', 42, $nowIst, 88.0);
+        $this->demoStock->update(['last_price' => $lastClose]);
+
+        config(['trading.automation.enabled_in_environment' => false]);
+
+        try {
+            // 1. Web automation scan HTTP endpoints must return 403 Forbidden and create ZERO orders.
+            $this->actingAs($this->userA)
+                ->post('/automation/scan-now', ['timeframe' => '15m'])
+                ->assertForbidden();
+
+            $this->actingAs($this->userA)
+                ->post('/strategies/run-automation', ['timeframe' => '15m'])
+                ->assertForbidden();
+
+            $this->assertSame(0, PaperOrder::query()->where('portfolio_id', $portfolio->id)->count());
+
+            // 2. Service-level automated execution entry points must block cleanly with RUNNER_DISABLED.
+            $auto = app(AutomatedTradingService::class);
+            $evalRes = $auto->evaluateAndExecute($portfolio->fresh(), $momentum, $this->demoStock, '15m', true, $nowIst);
+            $this->assertSame('BLOCKED', $evalRes['status']);
+            $this->assertSame('RUNNER_DISABLED', $evalRes['rejection_code'] ?? null);
+
+            $scanRes = $auto->scanPortfolio($portfolio->fresh(), '15m', true, $nowIst);
+            $this->assertTrue((bool) ($scanRes['blocked'] ?? false));
+            $this->assertSame('RUNNER_DISABLED', $scanRes['rejection_code'] ?? null);
+            $this->assertSame(0, $scanRes['evaluated']);
+            $this->assertSame(0, $scanRes['executed']);
+
+            $queuedRes = $auto->processQueuedNextSessionSignals($portfolio->fresh(), $nowIst);
+            $this->assertSame(['executed' => 0, 'expired' => 0, 'rejected' => 0], $queuedRes);
+
+            $monRes = $auto->monitorOpenPositionsAndLimitOrders($portfolio->fresh(), $nowIst);
+            $this->assertSame(0, $monRes['stop_loss_exits']);
+            $this->assertSame(0, $monRes['target_exits']);
+            $this->assertSame(0, $monRes['limit_fills']);
+
+            $sqOffRes = $auto->squareOffIntradayPositions($portfolio->fresh(), $nowIst);
+            $this->assertSame(['closed' => 0, 'unresolved' => 0, 'cancelled_entries' => 0], $sqOffRes);
+
+            $this->assertSame(0, PaperOrder::query()->where('portfolio_id', $portfolio->id)->count());
+
+            // 3. Permitted read-only scanner diagnostics and backtesting continue working with 0 paper orders.
+            $this->actingAs($this->admin)
+                ->post('/settings/integrations/test-scanner', ['timeframe' => '15m'])
+                ->assertRedirect()
+                ->assertSessionHasNoErrors();
+
+            $this->actingAs($this->userA)
+                ->post('/backtests/run', [
+                    'strategy_id' => $momentum->id,
+                    'instrument_id' => $this->demoStock->id,
+                    'timeframe' => '15m',
+                ])
+                ->assertRedirect()
+                ->assertSessionHasNoErrors();
+
+            $this->assertSame(0, PaperOrder::query()->where('portfolio_id', $portfolio->id)->count());
+
+            // 4. Separate manual paper trading workflow remains permitted and strictly paper-only.
+            $this->actingAs($this->userA)
+                ->post('/paper-orders', [
+                    'instrument_id' => $this->demoStock->id,
+                    'side' => 'BUY',
+                    'order_type' => 'MARKET',
+                    'trading_style' => 'INTRADAY',
+                    'quantity' => 1,
+                    'stop_loss_price' => round($lastClose - 2.0, 2),
+                    'target_price' => round($lastClose + 4.0, 2),
+                ])
+                ->assertRedirect('/dashboard')
+                ->assertSessionHasNoErrors();
+
+            $manualOrder = PaperOrder::query()->where('portfolio_id', $portfolio->id)->firstOrFail();
+            $this->assertSame('PAPER', $manualOrder->execution_mode);
+            $this->assertTrue((bool) config('trading.paper_only'));
+            $this->assertFalse((bool) config('trading.real_trading_enabled'));
+        } finally {
+            config(['trading.automation.enabled_in_environment' => true]);
+        }
+    }
+
     private function seedUptrendEndingAt(
         Instrument $instrument,
         string $timeframe,

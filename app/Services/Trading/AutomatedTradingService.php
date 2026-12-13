@@ -65,7 +65,7 @@ class AutomatedTradingService
         $clock = $this->resolveSimulationClock($portfolio, $asOf);
         $strategyVersion = $this->resolveStrategyVersionLabel($strategy);
 
-        if (config('trading.real_trading_enabled', false) !== false || ! config('trading.paper_only', true) || ! $portfolio->is_paper_only) {
+        if (! $this->controlService->isPaperOnlyRuntimeValid() || ! $portfolio->is_paper_only) {
             $reason = 'Real trading is disabled; only paper portfolios are supported.';
             $this->logDecision(
                 runUuid: $runUuid,
@@ -90,6 +90,34 @@ class AutomatedTradingService
                 'order_id' => null,
                 'message' => $reason,
                 'rejection_code' => 'STRATEGY_NOT_ELIGIBLE',
+            ];
+        }
+
+        if (! $this->controlService->isEnvironmentRunnerEnabled()) {
+            $reason = $this->controlService->environmentRunnerBlockedReason();
+            $this->logDecision(
+                runUuid: $runUuid,
+                portfolio: $portfolio,
+                strategy: $strategy,
+                instrument: $instrument,
+                orderId: null,
+                strategyVersion: $strategyVersion,
+                executionMode: $dataMode,
+                dataSource: null,
+                timeframe: $timeframe,
+                candleTime: null,
+                durationMs: $this->elapsedMs($startedAt),
+                decision: 'BLOCKED',
+                rejectionCode: 'RUNNER_DISABLED',
+                reason: $reason,
+            );
+
+            return [
+                'status' => 'BLOCKED',
+                'action' => 'HOLD',
+                'order_id' => null,
+                'message' => $reason,
+                'rejection_code' => 'RUNNER_DISABLED',
             ];
         }
 
@@ -915,6 +943,16 @@ class AutomatedTradingService
         $staleSkipped = 0;
         $runUuid ??= (string) Str::uuid();
         $portfolio->refresh();
+
+        if (! $this->controlService->isEnvironmentRunnerEnabled() || ! $portfolio->is_paper_only) {
+            return [
+                'stop_loss_exits' => 0,
+                'target_exits' => 0,
+                'limit_fills' => 0,
+                'stale_skipped' => 0,
+            ];
+        }
+
         $dataMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
         $clock = $this->resolveSimulationClock($portfolio, $asOf);
 
@@ -1087,6 +1125,10 @@ class AutomatedTradingService
         ?Carbon $asOf = null,
         ?string $runUuid = null,
     ): array {
+        if (! $this->controlService->isEnvironmentRunnerEnabled() || ! $portfolio->is_paper_only) {
+            return ['closed' => 0, 'unresolved' => 0, 'cancelled_entries' => 0];
+        }
+
         $clock = $this->resolveSimulationClock($portfolio, $asOf);
         if (! $this->calendarService->isIntradaySquareOffWindow($clock)) {
             return ['closed' => 0, 'unresolved' => 0, 'cancelled_entries' => 0];
@@ -1248,6 +1290,38 @@ class AutomatedTradingService
         ?string $runUuid = null,
     ): array {
         $runUuid ??= (string) Str::uuid();
+        if (! $this->controlService->isEnvironmentRunnerEnabled() || ! $portfolio->is_paper_only) {
+            return [
+                'blocked' => true,
+                'rejection_code' => ! $this->controlService->isPaperOnlyRuntimeValid() || ! $portfolio->is_paper_only
+                    ? 'STRATEGY_NOT_ELIGIBLE'
+                    : 'RUNNER_DISABLED',
+                'message' => ! $portfolio->is_paper_only
+                    ? 'Real trading is disabled; only paper portfolios are supported.'
+                    : $this->controlService->environmentRunnerBlockedReason(),
+                'evaluated' => 0,
+                'executed' => 0,
+                'rejected' => 0,
+                'hold' => 0,
+                'monitor' => [
+                    'stop_loss_exits' => 0,
+                    'target_exits' => 0,
+                    'limit_fills' => 0,
+                    'stale_skipped' => 0,
+                ],
+                'queued' => [
+                    'executed' => 0,
+                    'expired' => 0,
+                    'rejected' => 0,
+                ],
+                'square_off' => [
+                    'closed' => 0,
+                    'unresolved' => 0,
+                    'cancelled_entries' => 0,
+                ],
+            ];
+        }
+
         $clock = $this->resolveSimulationClock($portfolio, $asOf);
 
         $monitorStats = $this->monitorOpenPositionsAndLimitOrders($portfolio, $clock, $runUuid);
@@ -1322,6 +1396,10 @@ class AutomatedTradingService
         ?Carbon $asOf = null,
         ?string $runUuid = null,
     ): array {
+        if (! $this->controlService->isEnvironmentRunnerEnabled() || ! $portfolio->is_paper_only) {
+            return ['executed' => 0, 'expired' => 0, 'rejected' => 0];
+        }
+
         $clock = $this->resolveSimulationClock($portfolio, $asOf);
         $istNow = $this->calendarService->nowIst($clock);
         $runUuid ??= (string) Str::uuid();

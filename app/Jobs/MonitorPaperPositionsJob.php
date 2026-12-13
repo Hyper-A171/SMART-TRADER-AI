@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Models\AutomationLog;
 use App\Models\PaperPortfolio;
 use App\Services\Trading\AutomatedTradingService;
+use App\Services\Trading\AutomationControlService;
 use Carbon\Carbon;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -47,13 +48,9 @@ class MonitorPaperPositionsJob implements ShouldBeUnique, ShouldQueue
         ];
     }
 
-    public function handle(AutomatedTradingService $automatedTrading): void
+    public function handle(AutomatedTradingService $automatedTrading, AutomationControlService $controlService): void
     {
-        if (config('trading.real_trading_enabled', false) !== false || ! config('trading.paper_only', true)) {
-            return;
-        }
-
-        if (! (bool) config('trading.automation.enabled_in_environment', false)) {
+        if (! $controlService->isEnvironmentRunnerEnabled()) {
             return;
         }
 

@@ -31,6 +31,31 @@ class AutomationControlService
         private readonly MarketDataHealthService $healthService,
     ) {}
 
+    public function isPaperOnlyRuntimeValid(): bool
+    {
+        return config('trading.real_trading_enabled', false) === false
+            && config('trading.paper_only', true) === true;
+    }
+
+    public function isEnvironmentRunnerEnabled(): bool
+    {
+        return $this->isPaperOnlyRuntimeValid()
+            && (bool) config('trading.automation.enabled_in_environment', false);
+    }
+
+    public function environmentRunnerBlockedReason(): string
+    {
+        if (! $this->isPaperOnlyRuntimeValid()) {
+            return 'Real trading is permanently disabled; only paper portfolios are supported.';
+        }
+
+        if (! (bool) config('trading.automation.enabled_in_environment', false)) {
+            return 'Automated paper-trading execution is disabled in this environment (TRADING_AUTOMATION_RUNNER_ENABLED=false). Manual paper orders, read-only diagnostics, and backtesting remain available.';
+        }
+
+        return '';
+    }
+
     public function isGlobalEmergencyStopped(): bool
     {
         if (! Schema::hasTable('automation_heartbeats')) {

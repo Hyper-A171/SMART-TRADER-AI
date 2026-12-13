@@ -24,7 +24,7 @@ class MonitorPositionsCommand extends Command
         AutomationControlService $controlService,
         ExchangeCalendarService $calendarService,
     ): int {
-        if (config('trading.real_trading_enabled', false) !== false || ! config('trading.paper_only', true)) {
+        if (! $controlService->isPaperOnlyRuntimeValid()) {
             $this->error('Real trading is permanently disabled.');
 
             return self::FAILURE;
@@ -44,7 +44,7 @@ class MonitorPositionsCommand extends Command
         $controlService->recordHeartbeatStart('monitor', $nextDueAt);
 
         try {
-            if (! (bool) config('trading.automation.enabled_in_environment', false)) {
+            if (! $controlService->isEnvironmentRunnerEnabled()) {
                 $duration = (int) round((microtime(true) - $startedAt) * 1000.0);
                 $summary = [
                     'run_uuid' => $runUuid,

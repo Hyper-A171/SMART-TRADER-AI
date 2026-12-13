@@ -160,7 +160,12 @@ class AutomationController extends Controller
         Request $request,
         VirtualPortfolioService $portfolioService,
         AutomatedTradingService $automatedTrading,
+        AutomationControlService $controlService,
     ): RedirectResponse {
+        if (! $controlService->isEnvironmentRunnerEnabled()) {
+            abort(403, $controlService->environmentRunnerBlockedReason());
+        }
+
         $validated = $request->validate([
             'timeframe' => ['nullable', 'string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
         ]);

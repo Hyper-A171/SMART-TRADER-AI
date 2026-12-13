@@ -11,6 +11,7 @@ use App\Services\Backtesting\BacktestService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Strategy\StrategySignalEvaluator;
 use App\Services\Trading\AutomatedTradingService;
+use App\Services\Trading\AutomationControlService;
 use App\Services\Trading\VirtualPortfolioService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -209,7 +210,12 @@ class StrategyBacktestController extends Controller
         Request $request,
         VirtualPortfolioService $portfolioService,
         AutomatedTradingService $automatedTrading,
+        AutomationControlService $controlService,
     ): RedirectResponse {
+        if (! $controlService->isEnvironmentRunnerEnabled()) {
+            abort(403, $controlService->environmentRunnerBlockedReason());
+        }
+
         $validated = $request->validate([
             'timeframe' => ['nullable', 'string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
         ]);

@@ -30,13 +30,13 @@ class RunAutomatedPaperTradingCommand extends Command
         AutomationControlService $controlService,
         ExchangeCalendarService $calendarService,
     ): int {
-        if (config('trading.real_trading_enabled', false) !== false || ! config('trading.paper_only', true)) {
+        if (! $controlService->isPaperOnlyRuntimeValid()) {
             $this->error('Real trading is permanently disabled.');
 
             return self::FAILURE;
         }
 
-        if (! (bool) config('trading.automation.enabled_in_environment', false)) {
+        if (! $controlService->isEnvironmentRunnerEnabled()) {
             $this->info('Automation runner disabled in environment configuration.');
 
             return self::SUCCESS;
