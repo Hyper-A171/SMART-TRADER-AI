@@ -228,6 +228,40 @@ class AutomationController extends Controller
         ));
     }
 
+    public function selectPortfolio(
+        Request $request,
+        VirtualPortfolioService $portfolioService,
+        MarketDataAccessService $accessService,
+    ): RedirectResponse {
+        $validated = $request->validate([
+            'portfolio_id' => ['required', 'integer'],
+        ]);
+
+        $user = Auth::user();
+        $candidate = $user->paperPortfolios()
+            ->where('id', (int) $validated['portfolio_id'])
+            ->where('is_active', true)
+            ->where('is_paper_only', true)
+            ->first();
+
+        if ($candidate === null) {
+            abort(403, 'You are not authorized to select that portfolio.');
+        }
+
+        if (strtoupper((string) $candidate->data_mode) === 'LIVE_MARKET_PAPER' && ! $accessService->isAuthorizedOwner($user)) {
+            abort(403, $accessService->denialReason());
+        }
+
+        $selected = $portfolioService->selectActivePortfolio($user, $candidate->id);
+
+        return back()->with('status', sprintf(
+            'Active paper portfolio switched to #%d (%s | %s).',
+            $selected->id,
+            $selected->name,
+            $selected->data_mode ?: 'DEMO'
+        ));
+    }
+
     public function createLiveMarketPaperPortfolio(
         VirtualPortfolioService $portfolioService,
         MarketDataAccessService $accessService,
@@ -238,14 +272,13 @@ class AutomationController extends Controller
         }
 
         $livePortfolio = $portfolioService->getOrCreateLiveMarketPaperPortfolio($user);
+        if (! $livePortfolio->is_active) {
+            $livePortfolio->update(['is_active' => true]);
+        }
 
-        // Make this portfolio active cleanly while keeping existing DEMO portfolio records intact in database.
-        $user->paperPortfolios()
-            ->where('id', '!=', $livePortfolio->id)
-            ->update(['is_active' => false]);
-        $livePortfolio->update(['is_active' => true]);
+        $portfolioService->selectActivePortfolio($user, $livePortfolio->id);
 
-        return back()->with('status', sprintf('Switched to isolated LIVE_MARKET_PAPER portfolio #%d (real-money execution remains disabled).', $livePortfolio->id));
+        return back()->with('status', sprintf('Switched to isolated LIVE_MARKET_PAPER portfolio #%d (existing portfolios preserved; real-money execution remains disabled).', $livePortfolio->id));
     }
 
     public function globalEmergencyStop(

@@ -107,6 +107,9 @@ Route::middleware('auth')->group(function (): void {
     Route::post('/automation/live-paper-portfolio', [AutomationController::class, 'createLiveMarketPaperPortfolio'])
         ->middleware('throttle:automation')
         ->name('automation.live-paper-portfolio');
+    Route::post('/automation/portfolio/select', [AutomationController::class, 'selectPortfolio'])
+        ->middleware('throttle:automation')
+        ->name('automation.select-portfolio');
     Route::post('/automation/global-emergency-stop', [AutomationController::class, 'globalEmergencyStop'])
         ->middleware('throttle:automation')
         ->name('automation.global-emergency-stop');

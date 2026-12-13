@@ -14,24 +14,48 @@ use App\Models\UserDemoQuote;
 use App\Services\MarketData\MarketDataAccessService;
 use App\Services\Math\PerformanceMathService;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 
 class VirtualPortfolioService
 {
+    public const SESSION_PORTFOLIO_PREFIX = 'active_portfolio_id_';
+
     public function __construct(
         private readonly PerformanceMathService $performanceMath,
     ) {}
 
     /**
-     * Get the user's active paper portfolio or create the default ₹1,000 NSE virtual portfolio.
+     * Get the user's selected/primary active paper portfolio deterministically,
+     * or create the default ₹1,000 NSE virtual portfolio.
      */
     public function getOrCreateDefaultPortfolio(User $user): PaperPortfolio
     {
-        return DB::transaction(function () use ($user): PaperPortfolio {
+        $selectedId = $this->resolveSessionPortfolioId($user);
+
+        return DB::transaction(function () use ($user, $selectedId): PaperPortfolio {
+            if ($selectedId !== null) {
+                $selected = PaperPortfolio::query()
+                    ->where('user_id', $user->id)
+                    ->where('id', $selectedId)
+                    ->where('is_active', true)
+                    ->where('is_paper_only', true)
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($selected !== null) {
+                    $this->resetDailyLossTrackingIfNewDay($selected);
+
+                    return $selected;
+                }
+            }
+
             $portfolio = PaperPortfolio::query()
                 ->where('user_id', $user->id)
                 ->where('is_active', true)
+                ->where('is_paper_only', true)
+                ->orderBy('id')
                 ->lockForUpdate()
                 ->first();
 
@@ -66,6 +90,75 @@ class VirtualPortfolioService
                 'is_active' => true,
             ]);
         });
+    }
+
+    /**
+     * List all active paper portfolios owned by the user in deterministic ID order.
+     *
+     * @return Collection<int, PaperPortfolio>
+     */
+    public function getUserPortfolios(User $user): Collection
+    {
+        $portfolios = PaperPortfolio::query()
+            ->where('user_id', $user->id)
+            ->where('is_active', true)
+            ->where('is_paper_only', true)
+            ->orderBy('id')
+            ->get();
+
+        if ($portfolios->isEmpty()) {
+            $this->getOrCreateDefaultPortfolio($user);
+
+            $portfolios = PaperPortfolio::query()
+                ->where('user_id', $user->id)
+                ->where('is_active', true)
+                ->where('is_paper_only', true)
+                ->orderBy('id')
+                ->get();
+        }
+
+        return $portfolios;
+    }
+
+    /**
+     * Persist the user's selected active portfolio in session without deactivating other portfolios.
+     */
+    public function selectActivePortfolio(User $user, int $portfolioId): PaperPortfolio
+    {
+        $portfolio = PaperPortfolio::query()
+            ->where('user_id', $user->id)
+            ->where('id', $portfolioId)
+            ->where('is_active', true)
+            ->where('is_paper_only', true)
+            ->first();
+
+        if ($portfolio === null) {
+            throw new InvalidArgumentException('Selected paper portfolio was not found or is not accessible.');
+        }
+
+        if (app()->bound('request') && request()->hasSession()) {
+            request()->session()->put(self::SESSION_PORTFOLIO_PREFIX.$user->id, $portfolio->id);
+        }
+
+        $this->resetDailyLossTrackingIfNewDay($portfolio);
+
+        return $portfolio->fresh();
+    }
+
+    private function resolveSessionPortfolioId(User $user): ?int
+    {
+        if (! app()->bound('request')) {
+            return null;
+        }
+
+        $request = request();
+        if (! $request->hasSession()) {
+            return null;
+        }
+
+        $value = $request->session()->get(self::SESSION_PORTFOLIO_PREFIX.$user->id);
+
+        return is_numeric($value) && (int) $value > 0 ? (int) $value : null;
     }
 
     /**

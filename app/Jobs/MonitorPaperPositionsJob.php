@@ -53,6 +53,10 @@ class MonitorPaperPositionsJob implements ShouldBeUnique, ShouldQueue
             return;
         }
 
+        if (! (bool) config('trading.automation.enabled_in_environment', false)) {
+            return;
+        }
+
         $portfolio = PaperPortfolio::query()->find($this->portfolioId);
         if ($portfolio === null || ! $portfolio->is_active || ! $portfolio->is_paper_only) {
             return;

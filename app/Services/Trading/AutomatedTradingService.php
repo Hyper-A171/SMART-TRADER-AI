@@ -1620,18 +1620,25 @@ class AutomatedTradingService
         }
 
         $ltp = $this->portfolioService->resolveMarketPrice($position->instrument, $portfolio->user_id, $portfolio);
+        $isLivePaper = strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'LIVE_MARKET_PAPER';
+
         if ($ltp <= 0.0) {
-            if (
-                strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'LIVE_MARKET_PAPER'
-                && $this->calendarService->isMarketOpen($clock)
-            ) {
+            if ($isLivePaper && $this->calendarService->isMarketOpen($clock)) {
                 $alertTitle = sprintf('Unmonitored Position (%s): Real-Time Quote Unavailable', $position->instrument->symbol);
                 $hasUnreadAlert = LearningAlert::query()
                     ->where('user_id', $portfolio->user_id)
                     ->where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')
-                    ->where('title', $alertTitle)
                     ->where('is_read', false)
-                    ->exists();
+                    ->get()
+                    ->contains(function (LearningAlert $alert) use ($portfolio, $position, $alertTitle): bool {
+                        $ctx = is_array($alert->context_json) ? $alert->context_json : [];
+                        if (isset($ctx['portfolio_id'], $ctx['instrument_id'])) {
+                            return (int) $ctx['portfolio_id'] === $portfolio->id
+                                && (int) $ctx['instrument_id'] === $position->instrument_id;
+                        }
+
+                        return $alert->title === $alertTitle;
+                    });
 
                 if (! $hasUnreadAlert) {
                     LearningAlert::query()->create([
@@ -1641,6 +1648,12 @@ class AutomatedTradingService
                         'severity' => 'HIGH',
                         'title' => $alertTitle,
                         'message' => 'Fresh authorized market quote unavailable; open paper position preserved without fabricating protective exits.',
+                        'context_json' => [
+                            'portfolio_id' => $portfolio->id,
+                            'instrument_id' => $position->instrument_id,
+                            'symbol' => $position->instrument->symbol,
+                            'data_mode' => 'LIVE_MARKET_PAPER',
+                        ],
                         'is_read' => false,
                     ]);
                 }
@@ -1654,6 +1667,54 @@ class AutomatedTradingService
                 'data_source' => null,
                 'candle_time' => null,
             ];
+        }
+
+        if ($isLivePaper) {
+            $alertTitle = sprintf('Unmonitored Position (%s): Real-Time Quote Unavailable', $position->instrument->symbol);
+            $unresolvedAlerts = LearningAlert::query()
+                ->where('user_id', $portfolio->user_id)
+                ->where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')
+                ->where('is_read', false)
+                ->get()
+                ->filter(function (LearningAlert $alert) use ($portfolio, $position, $alertTitle): bool {
+                    $ctx = is_array($alert->context_json) ? $alert->context_json : [];
+                    if (isset($ctx['portfolio_id'], $ctx['instrument_id'])) {
+                        return (int) $ctx['portfolio_id'] === $portfolio->id
+                            && (int) $ctx['instrument_id'] === $position->instrument_id;
+                    }
+
+                    return $alert->title === $alertTitle;
+                });
+
+            if ($unresolvedAlerts->isNotEmpty()) {
+                $now = Carbon::now();
+                LearningAlert::query()
+                    ->whereIn('id', $unresolvedAlerts->pluck('id')->all())
+                    ->update([
+                        'is_read' => true,
+                        'read_at' => $now,
+                    ]);
+
+                LearningAlert::query()->create([
+                    'user_id' => $portfolio->user_id,
+                    'strategy_id' => $position->strategy_id,
+                    'alert_type' => 'PROVIDER_DATA_RECOVERED',
+                    'severity' => 'INFO',
+                    'title' => sprintf('Feed Recovered (%s): Real-Time Quote Restored', $position->instrument->symbol),
+                    'message' => sprintf(
+                        'Authorized %s market quote restored at ₹%.2f; protective Stop-Loss/Target monitoring is active again.',
+                        $position->instrument->symbol,
+                        $ltp
+                    ),
+                    'context_json' => [
+                        'portfolio_id' => $portfolio->id,
+                        'instrument_id' => $position->instrument_id,
+                        'symbol' => $position->instrument->symbol,
+                        'recovered_price' => $ltp,
+                    ],
+                    'is_read' => false,
+                ]);
+            }
         }
 
         $sl = (float) $position->stop_loss_price;

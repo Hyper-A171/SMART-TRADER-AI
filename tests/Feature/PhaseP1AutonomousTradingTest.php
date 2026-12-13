@@ -6,6 +6,7 @@ use App\Enums\OrderStatus;
 use App\Enums\PositionStatus;
 use App\Enums\TradingStyle;
 use App\Jobs\InvestigateCompletedTradeJob;
+use App\Jobs\MonitorPaperPositionsJob;
 use App\Jobs\RunAutomatedStrategyJob;
 use App\Models\AutomationHeartbeat;
 use App\Models\AutomationLog;
@@ -118,14 +119,19 @@ class PhaseP1AutonomousTradingTest extends TestCase
 
         $monitor = $events->firstWhere('description', 'nse-paper-monitor');
         $scanner15 = $events->firstWhere('description', 'nse-paper-scanner-15m');
+        $scanner1d = $events->firstWhere('description', 'nse-paper-scanner-1d');
 
         $this->assertSame('Asia/Kolkata', $monitor->timezone);
         $this->assertTrue($monitor->withoutOverlapping);
         $this->assertSame('* * * * *', $monitor->expression);
+        $this->assertStringContainsString('--queued', (string) $monitor->command);
 
         $this->assertSame('Asia/Kolkata', $scanner15->timezone);
         $this->assertTrue($scanner15->withoutOverlapping);
         $this->assertSame('*/15 * * * *', $scanner15->expression);
+        $this->assertStringContainsString('--queued', (string) $scanner15->command);
+
+        $this->assertStringContainsString('--queued', (string) $scanner1d->command);
     }
 
     public function test_scheduled_scan_runs_autonomously_records_heartbeats_logs_indicators_and_dedups_candles(): void
@@ -997,10 +1003,118 @@ class PhaseP1AutonomousTradingTest extends TestCase
             ->get();
         $this->assertCount(1, $alerts);
 
-        // Once acknowledged/read, a future outage cycle may emit a new alert cleanly.
-        $alerts->first()->update(['is_read' => true, 'read_at' => $openIst->copy()->addMinutes(3)]);
-        $auto->monitorOpenPositionsAndLimitOrders($livePortfolio->fresh(), $openIst->copy()->addMinutes(4));
+        // When quote becomes healthy again -> resolves unread alert and creates 1 recovery alert (not repeated on next healthy ticks).
+        $recoveryTime = $openIst->copy()->addMinutes(3);
+        Carbon::setTestNow($recoveryTime);
+        $quote->update([
+            'last_price' => 91.50,
+            'freshness_status' => 'REALTIME',
+            'exchange_timestamp' => $recoveryTime->copy()->subSeconds(5),
+            'received_at' => $recoveryTime,
+        ]);
+
+        $auto->monitorOpenPositionsAndLimitOrders($livePortfolio->fresh(), $recoveryTime);
+        $auto->monitorOpenPositionsAndLimitOrders($livePortfolio->fresh(), $recoveryTime->copy()->addMinute());
+
+        $this->assertTrue($alerts->first()->fresh()->is_read);
+        $this->assertSame(1, LearningAlert::query()->where('user_id', $this->admin->id)->where('alert_type', 'PROVIDER_DATA_RECOVERED')->count());
+
+        // Genuinely new outage incident after recovery raises a new PROVIDER_DATA_UNAVAILABLE alert cleanly.
+        $secondOutage = $recoveryTime->copy()->addMinutes(10);
+        Carbon::setTestNow($secondOutage);
+        $quote->update([
+            'freshness_status' => 'STALE',
+            'received_at' => $secondOutage->copy()->subMinutes(5),
+        ]);
+        $auto->monitorOpenPositionsAndLimitOrders($livePortfolio->fresh(), $secondOutage);
         $this->assertSame(2, LearningAlert::query()->where('user_id', $this->admin->id)->where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')->count());
+    }
+
+    public function test_phase1_queued_jobs_and_commands_enforce_automation_runner_environment_guard(): void
+    {
+        $portfolio = app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($this->userA);
+        $momentum = TradingStrategy::query()->where('code', 'EMA_RSI_MOMENTUM')->firstOrFail();
+
+        $portfolio->update(['automation_enabled' => true, 'automation_paused' => false]);
+        UserStrategySetting::query()->create([
+            'user_id' => $this->userA->id,
+            'strategy_id' => $momentum->id,
+            'is_auto_enabled' => true,
+        ]);
+
+        $nowIst = Carbon::parse('2026-06-15 11:00:00', 'Asia/Kolkata');
+        Carbon::setTestNow($nowIst);
+        $lastClose = $this->seedUptrendEndingAt($this->demoStock, '15m', 42, $nowIst, 88.0);
+        $this->demoStock->update(['last_price' => $lastClose]);
+
+        config(['trading.automation.enabled_in_environment' => false]);
+
+        try {
+            // Direct or queued strategy job must exit silently without evaluating/executing orders.
+            RunAutomatedStrategyJob::dispatchSync($portfolio->id, $momentum->id, $this->demoStock->id, '15m', true, $nowIst->toIso8601String(), 'env-guard-test');
+            $this->assertSame(0, PaperOrder::query()->where('portfolio_id', $portfolio->id)->count());
+            $this->assertSame(0, AutomationLog::query()->where('portfolio_id', $portfolio->id)->count());
+
+            // Queued/manual position monitor job cannot bypass environment guard either.
+            MonitorPaperPositionsJob::dispatchSync($portfolio->id, true, $nowIst->toIso8601String(), 'env-guard-monitor');
+
+            // Monitor command records IDLE heartbeat without throwing or dispatching queued jobs.
+            $this->artisan('trading:monitor-positions --queued')->assertSuccessful();
+            $this->assertSame('IDLE', AutomationHeartbeat::query()->where('runner_key', 'monitor')->value('status'));
+            $this->assertSame(0, DB::table('jobs')->count());
+
+            // Explicit manual diagnostics remain functional while runner is disabled.
+            $this->artisan('trading:diagnose-candles')->assertSuccessful();
+            $this->artisan('trading:queue-diagnostic --sync-check')->assertSuccessful();
+        } finally {
+            config(['trading.automation.enabled_in_environment' => true]);
+        }
+    }
+
+    public function test_phase1_portfolio_selector_is_deterministic_preserves_portfolios_and_isolates_orders(): void
+    {
+        $ps = app(VirtualPortfolioService::class);
+        $demoPortfolio = $ps->getOrCreateDefaultPortfolio($this->admin);
+        $otherUsersPortfolio = $ps->getOrCreateDefaultPortfolio($this->userA);
+
+        $this->actingAs($this->admin);
+
+        // Creating/switching to LIVE_MARKET_PAPER preserves DEMO portfolio as is_active=true.
+        $this->post('/automation/live-paper-portfolio')->assertRedirect();
+        $livePortfolio = $ps->getOrCreateLiveMarketPaperPortfolio($this->admin);
+
+        $this->assertTrue($demoPortfolio->fresh()->is_active);
+        $this->assertTrue($livePortfolio->fresh()->is_active);
+
+        // Selected session portfolio is LIVE_MARKET_PAPER (#2); dashboard shows selector & isolated mode.
+        $this->get('/dashboard')
+            ->assertOk()
+            ->assertSee('id="portfolioSelectorForm"', false)
+            ->assertSee('Mode: LIVE_MARKET_PAPER');
+
+        // Switching back to DEMO portfolio (#1) switches active dashboard/order context cleanly.
+        $this->post('/automation/portfolio/select', ['portfolio_id' => $demoPortfolio->id])->assertRedirect();
+        $this->get('/dashboard')
+            ->assertOk()
+            ->assertSee('Mode: DEMO');
+
+        // Placing an order while DEMO (#1) is selected affects ONLY DEMO (#1), leaving LIVE_MARKET_PAPER (#2) untouched.
+        $this->post('/paper-orders', [
+            'instrument_id' => $this->demoStock->id,
+            'side' => 'BUY',
+            'order_type' => 'MARKET',
+            'trading_style' => 'INTRADAY',
+            'quantity' => 1,
+            'stop_loss_price' => 88.00,
+            'target_price' => 98.00,
+        ])->assertRedirect('/dashboard');
+
+        $this->assertSame(1, PaperOrder::query()->where('portfolio_id', $demoPortfolio->id)->count());
+        $this->assertSame(0, PaperOrder::query()->where('portfolio_id', $livePortfolio->id)->count());
+
+        // Cross-user portfolio selection IDOR is strictly rejected with HTTP 403.
+        $this->post('/automation/portfolio/select', ['portfolio_id' => $otherUsersPortfolio->id])
+            ->assertForbidden();
     }
 
     private function seedUptrendEndingAt(

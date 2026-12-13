@@ -31,6 +31,7 @@ class DashboardController extends Controller
         $isAuthorizedOwner = $accessService->isAuthorizedOwner($user);
         $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
         $portfolio = $portfolioService->refreshPortfolioValuation($portfolio);
+        $portfolios = $portfolioService->getUserPortfolios($user);
         $summary = $portfolioService->getSummary($portfolio);
 
         $instruments = Instrument::query()
@@ -100,6 +101,7 @@ class DashboardController extends Controller
 
         return view('dashboard', [
             'portfolio' => $portfolio,
+            'portfolios' => $portfolios,
             'summary' => $summary,
             'agentSnapshot' => $agentSnapshot,
             'marketDataHealth' => $marketDataHealth,

@@ -38,11 +38,26 @@ class MonitorPositionsCommand extends Command
         $startedAt = microtime(true);
         $runUuid = (string) Str::uuid();
         $nextDueAt = Carbon::now()->addMinute();
+        $useQueue = (bool) $this->option('queued');
 
         $controlService->recordHeartbeatStart('scheduler', $nextDueAt);
         $controlService->recordHeartbeatStart('monitor', $nextDueAt);
 
         try {
+            if (! (bool) config('trading.automation.enabled_in_environment', false)) {
+                $duration = (int) round((microtime(true) - $startedAt) * 1000.0);
+                $summary = [
+                    'run_uuid' => $runUuid,
+                    'skipped' => 'automation_runner_disabled',
+                    'queued' => $useQueue,
+                ];
+                $controlService->recordHeartbeatFinish('monitor', 'IDLE', $duration, $summary, null, $nextDueAt);
+                $controlService->recordHeartbeatFinish('scheduler', 'IDLE', $duration, $summary, null, $nextDueAt);
+                $this->info('Automation runner disabled in environment configuration; monitor heartbeat recorded without dispatching jobs.');
+
+                return self::SUCCESS;
+            }
+
             $portfolios = PaperPortfolio::query()
                 ->where('is_active', true)
                 ->where('is_paper_only', true)
@@ -52,8 +67,6 @@ class MonitorPositionsCommand extends Command
                         ->orWhereHas('orders', fn ($o) => $o->where('status', OrderStatus::Open->value));
                 })
                 ->get();
-
-            $useQueue = (bool) $this->option('queued');
 
             foreach ($portfolios as $portfolio) {
                 $clock = ($portfolio->data_mode === 'HISTORICAL_REPLAY' && $portfolio->replay_cursor_at !== null)

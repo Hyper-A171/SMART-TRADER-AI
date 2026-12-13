@@ -36,7 +36,7 @@ class RunAutomatedPaperTradingCommand extends Command
             return self::FAILURE;
         }
 
-        if (! config('trading.automation.enabled_in_environment', true)) {
+        if (! (bool) config('trading.automation.enabled_in_environment', false)) {
             $this->info('Automation runner disabled in environment configuration.');
 
             return self::SUCCESS;

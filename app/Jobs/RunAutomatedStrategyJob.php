@@ -60,6 +60,10 @@ class RunAutomatedStrategyJob implements ShouldBeUnique, ShouldQueue
             return;
         }
 
+        if (! (bool) config('trading.automation.enabled_in_environment', false)) {
+            return;
+        }
+
         // Re-check emergency stop and pause flags at worker execution time so queued jobs cannot bypass stops.
         if ($controlService->isGlobalEmergencyStopped()) {
             return;

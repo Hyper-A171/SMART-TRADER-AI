@@ -28,19 +28,19 @@ Schedule::command('trading:sync-market-data --mode=candles --timeframe=1d')
     ->withoutOverlapping(5)
     ->name('nse-market-data-sync-1d');
 
-Schedule::command('trading:monitor-positions')
+Schedule::command('trading:monitor-positions --queued')
     ->everyMinute()
     ->timezone($timezone)
     ->withoutOverlapping(2)
     ->name('nse-paper-monitor');
 
-Schedule::command('trading:run-automation --timeframe=15m')
+Schedule::command('trading:run-automation --timeframe=15m --queued')
     ->everyFifteenMinutes()
     ->timezone($timezone)
     ->withoutOverlapping(5)
     ->name('nse-paper-scanner-15m');
 
-Schedule::command('trading:run-automation --timeframe=1d')
+Schedule::command('trading:run-automation --timeframe=1d --queued')
     ->dailyAt((string) config('trading.automation.daily_scan_time_ist', '15:40'))
     ->timezone($timezone)
     ->withoutOverlapping(5)

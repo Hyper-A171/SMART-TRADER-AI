@@ -106,6 +106,18 @@
     <div class="card-header bg-white border-bottom py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
         <div class="d-flex flex-wrap align-items-center gap-2">
             <h5 class="mb-0 fw-bold">Agent Control Center</h5>
+            @if (isset($portfolios) && $portfolios->count() > 1)
+                <form method="POST" action="{{ route('automation.select-portfolio') }}" class="d-inline-flex align-items-center gap-1" id="portfolioSelectorForm">
+                    @csrf
+                    <select name="portfolio_id" class="form-select form-select-sm" style="width: auto;" aria-label="Active Paper Portfolio" onchange="this.form.submit()">
+                        @foreach ($portfolios as $pOption)
+                            <option value="{{ $pOption->id }}" @selected($portfolio->id === $pOption->id)>
+                                #{{ $pOption->id }} {{ $pOption->name }} ({{ $pOption->data_mode ?: 'DEMO' }} &bull; ₹{{ number_format((float) $pOption->available_cash, 2) }})
+                            </option>
+                        @endforeach
+                    </select>
+                </form>
+            @endif
             <span class="badge {{ $agentBadgeClass }}" id="agentStatusBadge">{{ $agentSnapshot['agent_status'] }}</span>
             <span class="badge bg-light text-dark border" id="agentSessionBadge">
                 {{ $agentSnapshot['session']['status'] }} ({{ $agentSnapshot['session']['ist_time'] }})
