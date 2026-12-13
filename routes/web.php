@@ -166,4 +166,7 @@ Route::middleware('auth')->group(function (): void {
     Route::post('/settings/telegram/unlink', [TelegramSettingsController::class, 'unlink'])
         ->middleware('throttle:automation')
         ->name('settings.telegram.unlink');
+    Route::post('/settings/telegram/webhook-sync', [TelegramSettingsController::class, 'syncWebhook'])
+        ->middleware('throttle:automation')
+        ->name('settings.telegram.webhook-sync');
 });

@@ -57,3 +57,9 @@ Schedule::command('trading:queue-diagnostic')
     ->timezone($timezone)
     ->withoutOverlapping(2)
     ->name('queue-worker-heartbeat-diagnostic');
+
+Schedule::command('trading:telegram-sync')
+    ->hourly()
+    ->timezone($timezone)
+    ->withoutOverlapping(5)
+    ->name('telegram-webhook-auto-sync');

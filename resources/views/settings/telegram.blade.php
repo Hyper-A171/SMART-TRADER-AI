@@ -111,7 +111,12 @@
 @if (isset($webhookReadiness))
     <div class="card border-0 shadow-sm rounded-3 mt-3">
         <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
-            <h5 class="mb-0 fw-bold">Local Webhook Auto-Registration Readiness</h5>
+            <div>
+                <h5 class="mb-0 fw-bold">Webhook Auto-Registration Readiness</h5>
+                <div class="text-muted small">
+                    Hourly Auto-Sync: <strong>{{ ($autoRegisterEnabled ?? false) ? 'ENABLED' : 'OFF (Manual)' }}</strong>
+                </div>
+            </div>
             <span class="badge bg-{{ $webhookReadiness['ready'] ? 'success' : 'warning text-dark' }}">
                 {{ $webhookReadiness['ready'] ? 'READY' : 'BLOCKED' }}
             </span>
@@ -136,6 +141,22 @@
                 </tbody>
             </table>
         </div>
+        @if (Auth::user()?->isAdmin())
+            <div class="card-footer bg-white border-top py-2">
+                <form method="POST" action="{{ route('settings.telegram.webhook-sync') }}" class="row g-2 align-items-center">
+                    @csrf
+                    <div class="col-md-8">
+                        <input type="url" name="webhook_url" class="form-control form-control-sm"
+                               placeholder="Optional HTTPS URL override (auto-uses APP_URL in opted-in production)">
+                    </div>
+                    <div class="col-md-4 text-md-end">
+                        <button type="submit" class="btn btn-outline-primary btn-sm fw-semibold">
+                            Verify &amp; Sync Webhook Now
+                        </button>
+                    </div>
+                </form>
+            </div>
+        @endif
     </div>
 @endif
 

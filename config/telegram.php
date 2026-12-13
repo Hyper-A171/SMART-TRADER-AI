@@ -13,6 +13,8 @@ return [
     'bot_username' => env('TELEGRAM_BOT_USERNAME'),
     'webhook_secret' => env('TELEGRAM_WEBHOOK_SECRET'),
     'webhook_url' => env('TELEGRAM_WEBHOOK_URL'),
+    'auto_register_enabled' => (bool) env('TELEGRAM_AUTO_REGISTER_WEBHOOK', false),
+    'allow_production_webhook_registration' => (bool) env('TELEGRAM_ALLOW_PRODUCTION_WEBHOOK', false),
     'blocked_production_hosts' => ['sta.techdwar.com'],
     'api_base_url' => rtrim((string) env('TELEGRAM_API_BASE_URL', 'https://api.telegram.org'), '/'),
     'timeout_seconds' => (int) env('TELEGRAM_TIMEOUT_SECONDS', 10),

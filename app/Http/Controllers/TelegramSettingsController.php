@@ -25,7 +25,8 @@ class TelegramSettingsController extends Controller
                 ->limit(20)
                 ->get()
             : collect();
-        $webhookReadiness = $registrationService->assessLocalRegistrationReadiness();
+        $allowProd = (bool) config('telegram.allow_production_webhook_registration', false);
+        $webhookReadiness = $registrationService->evaluateReadiness(allowProduction: $allowProd);
 
         return view('settings.telegram', [
             'enabled' => (bool) config('telegram.enabled', false),
@@ -35,7 +36,37 @@ class TelegramSettingsController extends Controller
             'logs' => $logs,
             'tokenTtlMinutes' => (int) config('telegram.link_token_ttl_minutes', 15),
             'webhookReadiness' => $webhookReadiness,
+            'autoRegisterEnabled' => (bool) config('telegram.auto_register_enabled', false),
         ]);
+    }
+
+    public function syncWebhook(Request $request, TelegramWebhookRegistrationService $registrationService): RedirectResponse
+    {
+        abort_unless($request->user()->isAdmin(), 403);
+
+        $validated = $request->validate([
+            'webhook_url' => ['nullable', 'string', 'max:255'],
+        ]);
+
+        $allowProd = (bool) config('telegram.allow_production_webhook_registration', false);
+        $candidate = isset($validated['webhook_url']) && trim($validated['webhook_url']) !== ''
+            ? trim($validated['webhook_url'])
+            : null;
+
+        $result = $registrationService->ensureWebhookSynced(
+            candidateUrl: $candidate,
+            allowProduction: $allowProd,
+            force: true,
+        );
+
+        if ($result['status'] === 'BLOCKED') {
+            return back()->withErrors(['telegram' => implode(' ', $result['assessment']['blockers'])]);
+        }
+
+        return redirect()->route('settings.telegram')->with(
+            'status',
+            sprintf('Telegram webhook status: %s (%s).', $result['status'], (string) ($result['assessment']['target_host'] ?? 'verified'))
+        );
     }
 
     public function generateToken(Request $request, TelegramAccountLinkService $linkService): RedirectResponse

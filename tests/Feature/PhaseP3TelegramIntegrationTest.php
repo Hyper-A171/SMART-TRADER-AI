@@ -28,6 +28,7 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schedule;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Tests\TestCase;
@@ -689,5 +690,81 @@ class PhaseP3TelegramIntegrationTest extends TestCase
                 && $request['secret_token'] === 'tg-webhook-secret-xyz987';
         });
         Http::assertSent(fn ($request): bool => str_contains($request->url(), '/getWebhookInfo'));
+    }
+
+    public function test_production_opt_in_auto_sync_is_idempotent_self_healing_and_admin_protected(): void
+    {
+        Config::set('queue.default', 'database');
+
+        // 1. Default TELEGRAM_AUTO_REGISTER_WEBHOOK=false skips cleanly with zero HTTP calls.
+        $mockWebhookUrl = 'https://sta.techdwar.com/api/webhooks/telegram';
+        Http::fake(function ($request) use (&$mockWebhookUrl) {
+            if (str_contains($request->url(), '/setWebhook')) {
+                $mockWebhookUrl = (string) ($request['url'] ?? '');
+
+                return Http::response(['ok' => true, 'result' => true, 'description' => 'Webhook was set'], 200);
+            }
+
+            if (str_contains($request->url(), '/getWebhookInfo')) {
+                return Http::response([
+                    'ok' => true,
+                    'result' => [
+                        'url' => $mockWebhookUrl,
+                        'has_custom_certificate' => false,
+                        'pending_update_count' => 0,
+                    ],
+                ], 200);
+            }
+
+            return Http::response(['ok' => true], 200);
+        });
+
+        Config::set('telegram.auto_register_enabled', false);
+        $this->artisan('trading:telegram-sync')->assertExitCode(0);
+        Http::assertNothingSent();
+
+        // 2. Non-admin users cannot trigger manual webhook sync via HTTP.
+        $this->actingAs($this->userA)
+            ->post('/settings/telegram/webhook-sync')
+            ->assertStatus(403);
+
+        // 3. Scheduler includes the hourly auto-sync guard command cleanly.
+        $events = collect(Schedule::events())->pluck('command')->implode(' | ');
+        $this->assertStringContainsString('trading:telegram-sync', $events);
+
+        // 4. Verify opted-in production auto-sync: blocks if APP_DEBUG=true, ALREADY_SYNCED avoids redundant setWebhook, self-heals when url=''
+        Artisan::call('trading:queue-diagnostic');
+        Artisan::call('queue:work', ['--stop-when-empty' => true]);
+
+        Config::set('app.env', 'production');
+        Config::set('app.url', 'https://sta.techdwar.com');
+        Config::set('telegram.auto_register_enabled', true);
+        Config::set('telegram.allow_production_webhook_registration', true);
+
+        try {
+            Config::set('app.debug', true);
+            $debugBlocked = app(TelegramWebhookRegistrationService::class)->ensureWebhookSynced(allowProduction: true);
+            $this->assertSame('BLOCKED', $debugBlocked['status']);
+
+            Config::set('app.debug', false);
+
+            // Already synced -> zero setWebhook calls.
+            $alreadySynced = app(TelegramWebhookRegistrationService::class)->ensureWebhookSynced(allowProduction: true);
+            $this->assertSame('ALREADY_SYNCED', $alreadySynced['status']);
+            Http::assertNotSent(fn ($req): bool => str_contains($req->url(), '/setWebhook'));
+
+            // Webhook missing on Telegram -> self-heals automatically via trading:telegram-sync.
+            $mockWebhookUrl = '';
+            $this->artisan('trading:telegram-sync')
+                ->expectsOutputToContain('Telegram webhook sync status: REGISTERED')
+                ->assertExitCode(0);
+
+            Http::assertSent(fn ($req): bool => str_contains($req->url(), '/setWebhook')
+                && $req['url'] === 'https://sta.techdwar.com/api/webhooks/telegram'
+                && $req['secret_token'] === 'tg-webhook-secret-xyz987');
+        } finally {
+            Config::set('app.env', 'testing');
+            Config::set('app.debug', false);
+        }
     }
 }
