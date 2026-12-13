@@ -5,28 +5,36 @@ namespace App\Http\Controllers;
 use App\Models\TelegramLink;
 use App\Models\TelegramNotificationLog;
 use App\Services\Telegram\TelegramAccountLinkService;
+use App\Services\Telegram\TelegramWebhookRegistrationService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\View\View;
 
 class TelegramSettingsController extends Controller
 {
-    public function index(Request $request): View
+    public function index(Request $request, TelegramWebhookRegistrationService $registrationService): View
     {
         $user = $request->user();
-        $link = TelegramLink::query()->where('user_id', $user->id)->first();
-        $logs = TelegramNotificationLog::query()
-            ->where('user_id', $user->id)
-            ->latest('id')
-            ->limit(20)
-            ->get();
+        $tablesReady = Schema::hasTable('telegram_links') && Schema::hasTable('telegram_notification_logs');
+        $link = $tablesReady ? TelegramLink::query()->where('user_id', $user->id)->first() : null;
+        $logs = $tablesReady
+            ? TelegramNotificationLog::query()
+                ->where('user_id', $user->id)
+                ->latest('id')
+                ->limit(20)
+                ->get()
+            : collect();
+        $webhookReadiness = $registrationService->assessLocalRegistrationReadiness();
 
         return view('settings.telegram', [
             'enabled' => (bool) config('telegram.enabled', false),
             'botUsername' => (string) config('telegram.bot_username', ''),
+            'tablesReady' => $tablesReady,
             'link' => $link,
             'logs' => $logs,
             'tokenTtlMinutes' => (int) config('telegram.link_token_ttl_minutes', 15),
+            'webhookReadiness' => $webhookReadiness,
         ]);
     }
 

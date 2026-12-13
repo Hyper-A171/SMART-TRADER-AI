@@ -15,6 +15,12 @@
     </span>
 </div>
 
+@if (! ($tablesReady ?? true))
+    <div class="alert alert-danger shadow-sm mb-4">
+        <strong>Telegram Schema Pending:</strong> Phase 3 migration <code>2026_01_07_900001_phase_p3_telegram_integration</code> has not been applied to the active database yet.
+    </div>
+@endif
+
 @if (session('telegram_plain_token'))
     <div class="alert alert-warning border-warning shadow-sm mb-4">
         <div class="fw-bold mb-1">Single-Use Verification Token (Shown Once)</div>
@@ -101,6 +107,37 @@
         </div>
     </div>
 </div>
+
+@if (isset($webhookReadiness))
+    <div class="card border-0 shadow-sm rounded-3 mt-3">
+        <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
+            <h5 class="mb-0 fw-bold">Local Webhook Auto-Registration Readiness</h5>
+            <span class="badge bg-{{ $webhookReadiness['ready'] ? 'success' : 'warning text-dark' }}">
+                {{ $webhookReadiness['ready'] ? 'READY' : 'BLOCKED' }}
+            </span>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0 small">
+                <thead class="table-light">
+                    <tr>
+                        <th>Gate</th>
+                        <th>Status</th>
+                        <th>Detail</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach ($webhookReadiness['checks'] as $gateKey => $gate)
+                        <tr>
+                            <td><code>{{ $gateKey }}</code></td>
+                            <td><span class="badge bg-{{ $gate['ok'] ? 'success' : 'danger' }}">{{ $gate['status'] }}</span></td>
+                            <td>{{ $gate['detail'] }}</td>
+                        </tr>
+                    @endforeach
+                </tbody>
+            </table>
+        </div>
+    </div>
+@endif
 
 <div class="card border-0 shadow-sm rounded-3 mt-3">
     <div class="card-header bg-white border-bottom py-3">

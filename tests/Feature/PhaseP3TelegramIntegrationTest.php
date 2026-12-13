@@ -10,6 +10,7 @@ use App\Jobs\ProcessTelegramWebhookUpdateJob;
 use App\Jobs\SendTelegramNotificationJob;
 use App\Models\Instrument;
 use App\Models\LearningAlert;
+use App\Models\PaperTrade;
 use App\Models\TelegramLink;
 use App\Models\TelegramLinkToken;
 use App\Models\TelegramNotificationLog;
@@ -18,12 +19,14 @@ use App\Models\User;
 use App\Services\Telegram\TelegramAccountLinkService;
 use App\Services\Telegram\TelegramApiClient;
 use App\Services\Telegram\TelegramCommandService;
+use App\Services\Telegram\TelegramWebhookRegistrationService;
 use App\Services\Trading\ManualPaperTradingEngine;
 use App\Services\Trading\VirtualPortfolioService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -449,5 +452,242 @@ class PhaseP3TelegramIntegrationTest extends TestCase
         Artisan::call('migrate');
         $this->assertTrue(Schema::hasTable('telegram_links'));
         $this->assertTrue(Schema::hasTable('telegram_notification_logs'));
+    }
+
+    public function test_database_queue_worker_processes_telegram_webhook_commands_sell_trade_notifications_and_api_diagnostics(): void
+    {
+        Config::set('queue.default', 'database');
+
+        Http::fake([
+            'https://api.telegram.org/*/getMe' => Http::response([
+                'ok' => true,
+                'result' => ['id' => 9272331509, 'is_bot' => true, 'first_name' => 'Smart Trader AI', 'username' => 'SmartTraderTestBot'],
+            ], 200),
+            'https://api.telegram.org/*/getWebhookInfo' => Http::response([
+                'ok' => true,
+                'result' => ['url' => 'https://example.test/api/webhooks/telegram', 'has_custom_certificate' => false, 'pending_update_count' => 0],
+            ], 200),
+            'https://api.telegram.org/*/setWebhook' => Http::response([
+                'ok' => true,
+                'result' => true,
+                'description' => 'Webhook was set',
+            ], 200),
+            'https://api.telegram.org/*' => Http::response([
+                'ok' => true,
+                'result' => ['message_id' => 900],
+            ], 200),
+        ]);
+
+        // 1. Verify Bot API getMe, getWebhookInfo, HTTPS validation on setWebhook, and artisan check command.
+        $client = app(TelegramApiClient::class);
+        $me = $client->getMe();
+        $this->assertTrue($me['is_bot']);
+        $this->assertSame('SmartTraderTestBot', $me['username']);
+
+        $wh = $client->getWebhookInfo();
+        $this->assertTrue($wh['has_webhook_url']);
+        $this->assertSame('https', $wh['webhook_scheme']);
+        $this->assertSame('example.test', $wh['webhook_host']);
+
+        $setOk = $client->setWebhook('https://example.test/api/webhooks/telegram', 'tg-webhook-secret-xyz987');
+        $this->assertTrue($setOk['ok']);
+
+        $this->artisan('trading:telegram-check')
+            ->expectsOutputToContain('api.getMe=OK')
+            ->expectsOutputToContain('api.getWebhookInfo=OK')
+            ->assertExitCode(0);
+
+        try {
+            $client->setWebhook('http://localhost:8000/api/webhooks/telegram', 'tg-webhook-secret-xyz987');
+            $this->fail('Expected non-HTTPS URL to be rejected.');
+        } catch (TelegramApiException $e) {
+            $this->assertStringContainsString('HTTPS', $e->getMessage());
+        }
+
+        // 2. End-to-end /start linking + queued BUY / SELL / completed PaperTrade + /status /portfolio /positions /alerts /pause via real database queue worker.
+        $issued = app(TelegramAccountLinkService::class)->issueVerificationToken($this->userA);
+
+        $this->withHeader('X-Telegram-Bot-Api-Secret-Token', 'tg-webhook-secret-xyz987')
+            ->postJson('/api/webhooks/telegram', [
+                'update_id' => 88001,
+                'message' => [
+                    'message_id' => 1,
+                    'from' => ['id' => 444001, 'username' => 'alice_q'],
+                    'chat' => ['id' => 444001, 'type' => 'private'],
+                    'text' => '/start '.$issued['plain_token'],
+                ],
+            ])
+            ->assertOk()
+            ->assertJson(['status' => 'QUEUED']);
+
+        $this->assertSame(1, DB::table('jobs')->count());
+        Artisan::call('queue:work', ['--stop-when-empty' => true]);
+        $this->assertSame(0, DB::table('jobs')->count());
+        $this->assertDatabaseHas('telegram_webhook_updates', ['update_id' => 88001, 'processing_status' => 'PROCESSED', 'user_id' => $this->userA->id]);
+
+        $portA = app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($this->userA);
+        $stock = Instrument::query()->create([
+            'symbol' => 'HDFCBANK',
+            'exchange' => 'NSE',
+            'name' => 'HDFC Bank',
+            'series' => 'EQ',
+            'last_price' => 100.00,
+            'is_watchlist' => true,
+            'is_active' => true,
+            'is_demo_data' => true,
+        ]);
+
+        // BUY fill + SELL fill / closed PaperTrade both dispatch SendTelegramNotificationJob onto database queue.
+        $engine = app(ManualPaperTradingEngine::class);
+        $engine->placeOrder($portA, [
+            'instrument_id' => $stock->id,
+            'side' => OrderSide::Buy->value,
+            'order_type' => OrderType::Market->value,
+            'trading_style' => TradingStyle::Intraday->value,
+            'quantity' => 1,
+            'stop_loss_price' => 94.00,
+            'target_price' => 112.00,
+            'idempotency_key' => (string) Str::uuid(),
+        ]);
+
+        $stock->update(['last_price' => 105.00]);
+        $engine->placeOrder($portA->fresh(), [
+            'instrument_id' => $stock->id,
+            'side' => OrderSide::Sell->value,
+            'order_type' => OrderType::Market->value,
+            'trading_style' => TradingStyle::Intraday->value,
+            'quantity' => 1,
+            'idempotency_key' => (string) Str::uuid(),
+        ]);
+
+        $trade = PaperTrade::query()->where('portfolio_id', $portA->id)->firstOrFail();
+        $this->assertDatabaseHas('telegram_notification_logs', [
+            'user_id' => $this->userA->id,
+            'event_type' => 'PAPER_ORDER_FILLED',
+            'status' => 'QUEUED',
+        ]);
+        $this->assertDatabaseHas('telegram_notification_logs', [
+            'user_id' => $this->userA->id,
+            'event_type' => 'PAPER_TRADE_CLOSED',
+            'dedup_key' => 'tg:trade:'.$trade->id,
+            'status' => 'QUEUED',
+        ]);
+
+        $this->assertGreaterThanOrEqual(2, DB::table('jobs')->count());
+        Artisan::call('queue:work', ['--stop-when-empty' => true]);
+        $this->assertSame(0, DB::table('jobs')->count());
+        $this->assertDatabaseHas('telegram_notification_logs', [
+            'user_id' => $this->userA->id,
+            'event_type' => 'PAPER_TRADE_CLOSED',
+            'dedup_key' => 'tg:trade:'.$trade->id,
+            'status' => 'SENT',
+        ]);
+
+        foreach ([88002 => '/status', 88003 => '/portfolio', 88004 => '/positions', 88005 => '/alerts', 88006 => '/pause'] as $updId => $cmdText) {
+            $this->withHeader('X-Telegram-Bot-Api-Secret-Token', 'tg-webhook-secret-xyz987')
+                ->postJson('/api/webhooks/telegram', [
+                    'update_id' => $updId,
+                    'message' => [
+                        'message_id' => $updId,
+                        'from' => ['id' => 444001, 'username' => 'alice_q'],
+                        'chat' => ['id' => 444001, 'type' => 'private'],
+                        'text' => $cmdText,
+                    ],
+                ])
+                ->assertOk();
+        }
+        Artisan::call('queue:work', ['--stop-when-empty' => true]);
+        $this->assertSame(0, DB::table('jobs')->count());
+        $this->assertTrue((bool) $portA->fresh()->automation_paused);
+        foreach ([88002, 88003, 88004, 88005, 88006] as $updId) {
+            $this->assertDatabaseHas('telegram_webhook_updates', ['update_id' => $updId, 'processing_status' => 'PROCESSED']);
+        }
+    }
+
+    public function test_automatic_local_webhook_registration_blocks_until_migrations_queue_and_non_prod_gates_pass(): void
+    {
+        Config::set('queue.default', 'database');
+
+        Http::fake([
+            'https://api.telegram.org/*/setWebhook' => Http::response([
+                'ok' => true,
+                'result' => true,
+                'description' => 'Webhook was set',
+            ], 200),
+            'https://api.telegram.org/*/getWebhookInfo' => Http::response([
+                'ok' => true,
+                'result' => [
+                    'url' => 'https://local-tunnel.trycloudflare.com/api/webhooks/telegram',
+                    'has_custom_certificate' => false,
+                    'pending_update_count' => 0,
+                ],
+            ], 200),
+        ]);
+
+        // 1. Blocked while database queue worker has NOT executed a verified diagnostic job yet.
+        $this->artisan('trading:telegram-register-local', ['--url' => 'https://local-tunnel.trycloudflare.com'])
+            ->expectsOutputToContain('BLOCKED')
+            ->assertExitCode(1);
+        Http::assertNothingSent();
+
+        // 2. Verify queue worker via real database queue.
+        Artisan::call('trading:queue-diagnostic');
+        Artisan::call('queue:work', ['--stop-when-empty' => true]);
+
+        // 3. Blocked when production domain, localhost, or production environment is used.
+        $service = app(TelegramWebhookRegistrationService::class);
+
+        $prodDomain = $service->registerIfReady('https://sta.techdwar.com/api/webhooks/telegram');
+        $this->assertFalse($prodDomain['registered']);
+        $this->assertSame('BLOCKED', $prodDomain['status']);
+
+        $localhostBlock = $service->registerIfReady('https://127.0.0.1/api/webhooks/telegram');
+        $this->assertFalse($localhostBlock['registered']);
+        $this->assertSame('BLOCKED', $localhostBlock['status']);
+
+        Config::set('app.env', 'production');
+        try {
+            $prodEnvBlock = $service->registerIfReady('https://local-tunnel.trycloudflare.com');
+            $this->assertFalse($prodEnvBlock['registered']);
+            $this->assertSame('BLOCKED', $prodEnvBlock['status']);
+        } finally {
+            Config::set('app.env', 'testing');
+        }
+
+        // 4. Blocked if pending migration exists (rolling back Phase 3 migration temporarily).
+        Artisan::call('migrate:rollback', [
+            '--path' => 'database/migrations/2026_01_07_900001_phase_p3_telegram_integration.php',
+        ]);
+        $pendingMig = $service->registerIfReady('https://local-tunnel.trycloudflare.com');
+        $this->assertFalse($pendingMig['registered']);
+        $this->assertSame('BLOCKED', $pendingMig['status']);
+        Artisan::call('migrate');
+
+        Http::assertNothingSent();
+
+        // 5. Dry-run succeeds once all readiness gates pass without invoking setWebhook.
+        $this->artisan('trading:telegram-register-local', [
+            '--url' => 'https://local-tunnel.trycloudflare.com',
+            '--dry-run' => true,
+        ])
+            ->expectsOutputToContain('DRY RUN PASSED')
+            ->assertExitCode(0);
+        Http::assertNothingSent();
+
+        // 6. Real local registration runs ONLY after all readiness gates pass and never leaks secrets.
+        $this->artisan('trading:telegram-register-local', [
+            '--url' => 'https://local-tunnel.trycloudflare.com',
+        ])
+            ->expectsOutputToContain('Webhook REGISTERED on https://local-tunnel.trycloudflare.com/api/webhooks/telegram')
+            ->doesntExpectOutputToContain('test-bot-token-123456:ABCdef')
+            ->doesntExpectOutputToContain('tg-webhook-secret-xyz987')
+            ->assertExitCode(0);
+
+        Http::assertSent(function ($request): bool {
+            return str_contains($request->url(), '/setWebhook')
+                && $request['url'] === 'https://local-tunnel.trycloudflare.com/api/webhooks/telegram'
+                && $request['secret_token'] === 'tg-webhook-secret-xyz987';
+        });
+        Http::assertSent(fn ($request): bool => str_contains($request->url(), '/getWebhookInfo'));
     }
 }

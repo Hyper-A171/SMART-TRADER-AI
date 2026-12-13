@@ -12,6 +12,8 @@ return [
     'bot_token' => env('TELEGRAM_BOT_TOKEN'),
     'bot_username' => env('TELEGRAM_BOT_USERNAME'),
     'webhook_secret' => env('TELEGRAM_WEBHOOK_SECRET'),
+    'webhook_url' => env('TELEGRAM_WEBHOOK_URL'),
+    'blocked_production_hosts' => ['sta.techdwar.com'],
     'api_base_url' => rtrim((string) env('TELEGRAM_API_BASE_URL', 'https://api.telegram.org'), '/'),
     'timeout_seconds' => (int) env('TELEGRAM_TIMEOUT_SECONDS', 10),
     'link_token_ttl_minutes' => (int) env('TELEGRAM_LINK_TOKEN_TTL_MINUTES', 15),
