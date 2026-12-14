@@ -767,4 +767,60 @@ class PhaseP3TelegramIntegrationTest extends TestCase
             Config::set('app.debug', false);
         }
     }
+
+    public function test_database_queue_worker_retries_and_exhausts_failed_telegram_notification_with_redaction(): void
+    {
+        Config::set('queue.default', 'database');
+
+        $token = 'test-bot-token-123456:ABCdef';
+        Http::fake([
+            'https://api.telegram.org/*' => Http::sequence()
+                ->push(['ok' => false, 'description' => 'Bad Gateway'], 502)
+                ->push(['ok' => false, 'description' => 'Gateway Timeout'], 504)
+                ->push(['ok' => false, 'description' => 'Service Unavailable https://api.telegram.org/bot'.$token.'/sendMessage'], 503),
+        ]);
+
+        $linkService = app(TelegramAccountLinkService::class);
+        $issued = $linkService->issueVerificationToken($this->userA);
+        app(TelegramCommandService::class)->handle('777001', '777001', '/start '.$issued['plain_token'], 'alice_retry');
+
+        $link = TelegramLink::query()->where('user_id', $this->userA->id)->firstOrFail();
+        $log = TelegramNotificationLog::query()->create([
+            'user_id' => $this->userA->id,
+            'telegram_link_id' => $link->id,
+            'event_type' => 'PROVIDER_DATA_UNAVAILABLE',
+            'dedup_key' => 'tg:worker-retry:exhaust',
+            'status' => 'QUEUED',
+            'attempts' => 0,
+            'message_preview' => 'Worker retry test alert',
+        ]);
+
+        $baseNow = Carbon::now();
+        Carbon::setTestNow($baseNow);
+        try {
+            SendTelegramNotificationJob::dispatch($log->id, 'Worker retry test alert');
+            $this->assertSame(1, DB::table('jobs')->count());
+
+            // Advance Carbon test clock past backoff [5, 15, 45] across 3 real database worker attempts until exhausted.
+            for ($step = 0; $step < 3; $step++) {
+                Carbon::setTestNow($baseNow->copy()->addMinutes($step));
+                Artisan::call('queue:work', [
+                    '--once' => true,
+                    '--tries' => 3,
+                ]);
+            }
+        } finally {
+            Carbon::setTestNow();
+        }
+
+        $this->assertSame(0, DB::table('jobs')->count());
+        $this->assertSame(1, DB::table('failed_jobs')->count());
+
+        $fresh = $log->fresh();
+        $this->assertSame('FAILED', $fresh->status);
+        $this->assertSame(3, $fresh->attempts);
+        $this->assertSame(503, $fresh->http_status);
+        $this->assertStringNotContainsString($token, (string) $fresh->error_message);
+        $this->assertStringContainsString('[REDACTED_BOT_TOKEN]', (string) $fresh->error_message);
+    }
 }

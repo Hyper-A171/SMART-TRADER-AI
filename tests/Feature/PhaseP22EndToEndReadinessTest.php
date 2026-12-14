@@ -7,6 +7,7 @@ use App\Enums\OrderStatus;
 use App\Enums\OrderType;
 use App\Enums\PositionStatus;
 use App\Enums\TradingStyle;
+use App\Exceptions\PaperOrderRejectedException;
 use App\Jobs\InvestigateCompletedTradeJob;
 use App\Jobs\RunAutomatedStrategyJob;
 use App\Models\AutomationHeartbeat;
@@ -44,6 +45,8 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schedule;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Tests\TestCase;
@@ -632,5 +635,137 @@ class PhaseP22EndToEndReadinessTest extends TestCase
                 sprintf('Unexpected health_status on check "%s"', $check['key'])
             );
         }
+    }
+
+    public function test_artisan_schedule_run_executes_due_jobs_during_nse_open_hours_and_drains_database_queue(): void
+    {
+        Config::set('queue.default', 'database');
+        Config::set('trading.automation.enabled_in_environment', true);
+
+        $portfolioService = app(VirtualPortfolioService::class);
+        $portfolio = $portfolioService->getOrCreateDefaultPortfolio($this->user);
+        $portfolio->update(['automation_enabled' => true, 'emergency_stop_active' => false]);
+
+        Carbon::setTestNow(Carbon::parse('2026-12-11 10:15:00', 'Asia/Kolkata'));
+        try {
+            // Confirm scheduler marks monitor & 15m scanner due at 10:15 IST (child OS procs cannot read SQLite :memory:, so dispatch due commands in-process).
+            $dueCommands = collect(Schedule::events())
+                ->filter(fn ($event): bool => $event->isDue($this->app))
+                ->map(fn ($event): string => (string) $event->command)
+                ->implode(' | ');
+
+            $this->assertStringContainsString('trading:monitor-positions --queued', $dueCommands);
+            $this->assertStringContainsString('trading:run-automation --timeframe=15m --queued', $dueCommands);
+            $this->assertStringContainsString('trading:queue-diagnostic', $dueCommands);
+
+            Artisan::call('trading:monitor-positions', ['--queued' => true]);
+            Artisan::call('trading:run-automation', ['--timeframe' => '15m', '--queued' => true]);
+
+            $monitorBeat = AutomationHeartbeat::query()->where('runner_key', 'monitor')->first();
+            $schedulerBeat = AutomationHeartbeat::query()->where('runner_key', 'scheduler')->first();
+            $scannerBeat = AutomationHeartbeat::query()->where('runner_key', 'scanner_15m')->first();
+            $this->assertNotNull($monitorBeat);
+            $this->assertNotNull($schedulerBeat);
+            $this->assertNotNull($scannerBeat);
+            $this->assertContains($monitorBeat->status, ['OK', 'IDLE']);
+
+            $this->assertGreaterThanOrEqual(1, DB::table('jobs')->count());
+            Artisan::call('queue:work', [
+                '--stop-when-empty' => true,
+                '--tries' => 3,
+                '--backoff' => 0,
+            ]);
+            $this->assertSame(0, DB::table('jobs')->count());
+        } finally {
+            Carbon::setTestNow();
+        }
+    }
+
+    public function test_upstox_holiday_contract_malformed_json_and_live_paper_stale_quote_denial(): void
+    {
+        $conn = MarketDataProviderConnection::query()->create([
+            'provider_code' => 'upstox',
+            'display_name' => 'Upstox Analytics',
+            'auth_mode' => 'analytics_token',
+            'is_enabled' => true,
+            'connection_status' => 'CONNECTED',
+            'encrypted_credentials_json' => ['analytics_token' => 'test-analytics-jwt'],
+            'owner_user_id' => $this->admin->id,
+        ]);
+
+        Http::fake([
+            'https://api.upstox.com/v2/market/holidays' => Http::response([
+                'status' => 'success',
+                'data' => [
+                    ['date' => '2026-12-25', 'description' => 'Christmas', 'holiday_type' => 'TRADING_HOLIDAY'],
+                ],
+            ], 200),
+            'https://api.upstox.com/v2/market/timings/*' => Http::response([
+                'status' => 'success',
+                'data' => [
+                    ['exchange' => 'NSE', 'start_time' => 1797047100000, 'end_time' => 1797069600000],
+                ],
+            ], 200),
+            'https://api.upstox.com/v3/market-quote/ohlc*' => Http::response('not-valid-json', 200),
+        ]);
+
+        $provider = app(UpstoxMarketDataProvider::class);
+        $holidays = $provider->getMarketHolidays($conn);
+        $this->assertTrue($holidays['ok']);
+        $this->assertSame('2026-12-25', $holidays['data'][0]['date'] ?? null);
+
+        $timings = $provider->getMarketTimings($conn, '2026-12-11');
+        $this->assertTrue($timings['ok']);
+        $this->assertSame('NSE', $timings['data'][0]['exchange'] ?? null);
+
+        $inst = Instrument::query()->create([
+            'symbol' => 'RELIANCE',
+            'exchange' => 'NSE',
+            'name' => 'Reliance Industries',
+            'series' => 'EQ',
+            'provider_code' => 'upstox',
+            'provider_instrument_id' => 'NSE_EQ|INE002A01018',
+            'last_price' => 1250.00,
+            'is_watchlist' => true,
+            'is_active' => true,
+            'is_demo_data' => false,
+        ]);
+
+        // Malformed/empty JSON quote response must fail cleanly instead of throwing uncaught or saving fake prices.
+        $quotesResp = $provider->getMarketQuotes($conn, [$inst]);
+        $this->assertFalse($quotesResp['ok']);
+
+        // Stale genuine quote (> max_quote_age_seconds) MUST refuse fallback to instruments.last_price (1250.00).
+        MarketQuote::query()->create([
+            'instrument_id' => $inst->id,
+            'provider_code' => 'upstox',
+            'data_source' => 'upstox',
+            'last_price' => 95.00,
+            'open_price' => 94.00,
+            'high_price' => 96.00,
+            'low_price' => 93.50,
+            'close_price' => 95.00,
+            'volume' => 100000,
+            'freshness_status' => 'REALTIME',
+            'exchange_timestamp' => Carbon::now()->subMinutes(10),
+            'received_at' => Carbon::now()->subMinutes(10),
+            'is_demo' => false,
+        ]);
+
+        $portfolioService = app(VirtualPortfolioService::class);
+        $livePortfolio = $portfolioService->getOrCreateLiveMarketPaperPortfolio($this->admin);
+        $this->assertSame(0.0, $portfolioService->resolveMarketPrice($inst, $this->admin->id, $livePortfolio));
+
+        $this->expectException(PaperOrderRejectedException::class);
+        app(ManualPaperTradingEngine::class)->placeOrder($livePortfolio, [
+            'instrument_id' => $inst->id,
+            'side' => OrderSide::Buy->value,
+            'order_type' => OrderType::Market->value,
+            'trading_style' => TradingStyle::Intraday->value,
+            'quantity' => 1,
+            'stop_loss_price' => 90.00,
+            'target_price' => 105.00,
+            'idempotency_key' => (string) Str::uuid(),
+        ]);
     }
 }
