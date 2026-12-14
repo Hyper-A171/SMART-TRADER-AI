@@ -1,10 +1,16 @@
 <?php
 
+use Carbon\Carbon;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Schedule;
 
 $timezone = (string) config('trading.timezone', 'Asia/Kolkata');
+
+$dailySync = Carbon::parse((string) config('trading.nse_calendar.close_time', '15:30'), $timezone)
+    ->addMinutes(max(0, (int) config('trading.nse_calendar.post_close_delay_minutes', 10)));
+$dailyScan = Carbon::parse((string) config('trading.automation.daily_scan_time_ist', '15:40'), $timezone)
+    ->max($dailySync->copy()->addMinutes(2));
 
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
@@ -23,7 +29,7 @@ Schedule::command('trading:sync-market-data --mode=candles --timeframe=15m')
     ->name('nse-market-data-sync-15m');
 
 Schedule::command('trading:sync-market-data --mode=candles --timeframe=1d')
-    ->dailyAt('15:35')
+    ->dailyAt($dailySync->format('H:i'))
     ->timezone($timezone)
     ->withoutOverlapping(5)
     ->name('nse-market-data-sync-1d');
@@ -41,7 +47,7 @@ Schedule::command('trading:run-automation --timeframe=15m --queued')
     ->name('nse-paper-scanner-15m');
 
 Schedule::command('trading:run-automation --timeframe=1d --queued')
-    ->dailyAt((string) config('trading.automation.daily_scan_time_ist', '15:40'))
+    ->dailyAt($dailyScan->format('H:i'))
     ->timezone($timezone)
     ->withoutOverlapping(5)
     ->name('nse-paper-scanner-1d');

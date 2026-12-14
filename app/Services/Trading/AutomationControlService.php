@@ -455,13 +455,18 @@ class AutomationControlService
             ->where('portfolio_id', $portfolio->id)
             ->where('created_at', '>=', $todayStart);
 
-        $evaluatedCount = (clone $logsQuery)->whereNotNull('instrument_id')->count();
+        $evaluatedCount = (clone $logsQuery)->whereIn('decision', ['BUY', 'SELL', 'HOLD', 'QUEUED_NEXT_SESSION'])->count();
         $buyCount = (clone $logsQuery)->where('decision', 'BUY')->count();
         $sellCount = (clone $logsQuery)->where('decision', 'SELL')->count();
         $holdCount = (clone $logsQuery)->where('decision', 'HOLD')->count();
         $queuedCount = (clone $logsQuery)->where('decision', 'QUEUED_NEXT_SESSION')->count();
-        $rejectedCount = (clone $logsQuery)->whereIn('decision', ['REJECTED', 'NO_TRADE', 'BLOCKED'])->count();
-        $executedCount = (clone $logsQuery)->whereNotNull('order_id')->count();
+        $rejectedCount = (clone $logsQuery)->where('decision', 'REJECTED')->count();
+        $blockedCount = (clone $logsQuery)->whereIn('decision', ['NO_TRADE', 'BLOCKED'])->count();
+        $executedCount = PaperOrder::query()
+            ->where('portfolio_id', $portfolio->id)
+            ->where('status', 'FILLED')
+            ->whereIn('id', (clone $logsQuery)->select('order_id')->whereNotNull('order_id'))
+            ->count();
 
         $latestDataLog = AutomationLog::query()
             ->where('portfolio_id', $portfolio->id)
@@ -556,6 +561,7 @@ class AutomationControlService
                 'hold_decisions' => $holdCount,
                 'queued_signals' => $queuedCount,
                 'rejected_signals' => $rejectedCount,
+                'blocked_count' => $blockedCount,
                 'executed_orders' => $executedCount,
                 'open_positions' => $summary['open_positions_count'],
                 'available_cash' => $summary['available_cash'],

@@ -471,7 +471,7 @@ class ProductionReadinessService
             ],
             [
                 'key' => 'scheduler_heartbeat',
-                'label' => 'Scheduler Heartbeat (1m / 15m / 15:40 IST)',
+                'label' => 'Scheduler Heartbeat (1m / 15m / daily)',
                 'status' => $schedOk ? 'PASS' : 'ACTION_REQUIRED',
                 'health_status' => $schedOk ? 'HEALTHY' : 'NOT_VERIFIED',
                 'required' => true,

@@ -247,6 +247,7 @@ class MarketDataService
         int $limit = 150,
         ?Carbon $asOf = null,
         ?bool $onlyDemo = null,
+        ?string $source = null,
     ): Collection {
         $this->assertValidTimeframe($timeframe);
 
@@ -260,6 +261,10 @@ class MarketDataService
 
         if ($onlyDemo !== null) {
             $query->where('is_demo', $onlyDemo);
+        }
+
+        if ($source !== null) {
+            $query->where('source', $source);
         }
 
         $query->where('is_completed', true);
@@ -363,14 +368,15 @@ class MarketDataService
             default => Carbon::now($tz),
         };
 
-        $onlyDemo = null;
+        $onlyDemo = $mode === 'DEMO' && $instrument->is_demo_data ? true : null;
         if ($mode === 'LIVE_MARKET_PAPER' || ! $instrument->is_demo_data) {
             // Never silently mix or substitute demo candles onto non-demo / genuine instruments or LIVE_MARKET_PAPER portfolios.
             $onlyDemo = false;
         }
 
         $limit = max(120, $minBars + 25);
-        $rawCollection = $this->getCandles($instrument, $timeframe, $limit, $effectiveAsOf, $onlyDemo);
+        $source = $mode === 'LIVE_MARKET_PAPER' ? (string) config('trading.market_data.primary_provider', 'upstox') : null;
+        $rawCollection = $this->getCandles($instrument, $timeframe, $limit, $effectiveAsOf, $onlyDemo, $source);
 
         // Strictly exclude any candle whose bar period has not yet completed at $effectiveAsOf.
         $candleCollection = $rawCollection->filter(fn (MarketCandle $c): bool => $this->calendarService->isCandleCompleted(
@@ -440,7 +446,7 @@ class MarketDataService
         $dataSource = (string) $latest->source;
         $isDemoFeed = (bool) $latest->is_demo;
 
-        if ($validateStaleness && $mode !== 'DEMO') {
+        if ($mode === 'LIVE_MARKET_PAPER' || ($validateStaleness && $mode !== 'DEMO')) {
             $maxStaleMinutes = (int) config("trading.automation.max_candle_staleness_minutes.{$timeframe}", 90);
             $staleRefTime = $effectiveAsOf->copy();
 
@@ -457,11 +463,21 @@ class MarketDataService
             }
 
             $ageMinutes = (int) $latestTime->diffInMinutes($staleRefTime, false);
-            if ($ageMinutes > $maxStaleMinutes) {
+            $missingLatest = false;
+            if ($mode === 'LIVE_MARKET_PAPER' && $timeframe === '1d') {
+                $missingLatest = $latestTime->toDateString() !== $this->calendarService->latestCompletedDailyDate($effectiveAsOf);
+            } elseif ($mode === 'LIVE_MARKET_PAPER' && $timeframe === '15m' && $this->calendarService->isMarketOpen($effectiveAsOf)) {
+                $session = $this->calendarService->sessionDetails($effectiveAsOf);
+                $open = $effectiveAsOf->copy()->setTimeFromTimeString($session['open_time']);
+                $slots = (int) floor($open->diffInMinutes($effectiveAsOf, false) / 15);
+                $missingLatest = $slots < 1 || ! $latestTime->equalTo($open->addMinutes(($slots - 1) * 15));
+            }
+
+            if ($missingLatest || $ageMinutes > $maxStaleMinutes) {
                 return [
                     'ok' => false,
                     'rejection_code' => 'STALE_MARKET_DATA',
-                    'reason' => sprintf(
+                    'reason' => $missingLatest ? 'Latest completed exchange candle unavailable.' : sprintf(
                         'Latest %s candle for %s is stale (%s IST, %d min old > max %d min).',
                         $timeframe,
                         $instrument->symbol,

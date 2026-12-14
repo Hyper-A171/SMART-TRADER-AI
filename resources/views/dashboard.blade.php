@@ -258,7 +258,7 @@
                     BUY: {{ $agentSnapshot['metrics']['buy_signals'] }} |
                     SELL: {{ $agentSnapshot['metrics']['sell_signals'] }} |
                     HOLD: {{ $agentSnapshot['metrics']['hold_decisions'] }} |
-                    Rej: {{ $agentSnapshot['metrics']['rejected_signals'] }}
+                    Rej: {{ $agentSnapshot['metrics']['rejected_signals'] }} | Blocked: {{ $agentSnapshot['metrics']['blocked_count'] }}
                 </div>
                 <div class="text-muted mono" id="agentQueueSummary">
                     Orders Exec: {{ $agentSnapshot['metrics']['executed_orders'] }} &bull;
@@ -298,7 +298,7 @@
                 </form>
                 @if ($latestChartQuote !== null && $portfolio->data_mode === 'LIVE_MARKET_PAPER')
                     <div class="text-muted mono mt-1">
-                        Quote {{ $chartInstrument?->symbol }}: ₹{{ number_format((float) $latestChartQuote->last_price, 2) }} ({{ $latestChartQuote->freshness_status }} @ {{ $latestChartQuote->received_at?->timezone('Asia/Kolkata')->format('H:i:s') }})
+                        Quote {{ $chartInstrument?->symbol }}: ₹{{ number_format((float) $latestChartQuote->last_price, 2) }} ({{ $latestChartQuote->currentFreshness() }} @ {{ $latestChartQuote->exchange_timestamp?->timezone('Asia/Kolkata')->format('d M H:i:s').' IST' }})
                     </div>
                 @endif
                 <div class="text-danger small mono mt-1" id="agentLatestError">
@@ -1529,7 +1529,7 @@
                 if (schedEl) schedEl.textContent = d.scheduler_status;
                 if (workerEl) workerEl.textContent = d.worker_status;
                 if (scanEl && d.metrics) {
-                    scanEl.textContent = `Eval: ${d.metrics.evaluated_count} | BUY: ${d.metrics.buy_signals} | SELL: ${d.metrics.sell_signals} | HOLD: ${d.metrics.hold_decisions} | Rej: ${d.metrics.rejected_signals}`;
+                    scanEl.textContent = `Eval: ${d.metrics.evaluated_count} | BUY: ${d.metrics.buy_signals} | SELL: ${d.metrics.sell_signals} | HOLD: ${d.metrics.hold_decisions} | Rej: ${d.metrics.rejected_signals} | Blocked: ${d.metrics.blocked_count}`;
                 }
                 if (riskEl && d.metrics) {
                     riskEl.textContent = `₹${Number(d.metrics.aggregate_open_risk).toFixed(2)} / ₹${Number(d.metrics.max_aggregate_risk).toFixed(2)} (${Number(d.metrics.risk_utilization_pct).toFixed(1)}%)`;

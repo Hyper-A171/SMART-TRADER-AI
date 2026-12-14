@@ -327,7 +327,7 @@ class StrategySignalEvaluator
         $rsiMax = (float) $params['rsi_max'];
         $atrMult = (float) $params['atr_sl_multiplier'];
         $rewardRatio = (float) $params['reward_ratio'];
-        $referenceFilter = $snap['vwap'] ?? $snap['sma_20'] ?? $close;
+        $referenceFilter = $snap['vwap'] ?? $snap['sma_20'] ?? null;
 
         $satisfied = [];
         $rejected = [];
@@ -346,14 +346,14 @@ class StrategySignalEvaluator
             $rejected[] = $rsiCond.' (failed)';
         }
 
-        $vwapCond = sprintf('Close %.2f >= VWAP/trend filter %.2f', $close, $referenceFilter);
-        if ($close >= $referenceFilter) {
+        $vwapCond = $referenceFilter === null ? 'VWAP and SMA20 unavailable' : sprintf('Close %.2f >= VWAP/trend filter %.2f', $close, $referenceFilter);
+        if ($referenceFilter !== null && $close >= $referenceFilter) {
             $satisfied[] = $vwapCond;
         } else {
             $rejected[] = $vwapCond.' (failed)';
         }
 
-        if ($snap['ema_fast'] > $snap['ema_slow'] && $snap['rsi'] >= $rsiMin && $snap['rsi'] <= $rsiMax && $close >= $referenceFilter) {
+        if ($snap['ema_fast'] > $snap['ema_slow'] && $snap['rsi'] >= $rsiMin && $snap['rsi'] <= $rsiMax && $referenceFilter !== null && $close >= $referenceFilter) {
             $atr = max($close * 0.008, (float) ($snap['atr_14'] ?? ($close * 0.012)));
             $risk = round($atr * $atrMult, 2);
             $sl = round(max(0.05, $close - $risk), 2);
@@ -417,7 +417,7 @@ class StrategySignalEvaluator
         $rsiMax = (float) $params['rsi_entry_max'];
         $adxMax = (float) $params['adx_max'];
         $atrMult = (float) $params['atr_sl_multiplier'];
-        $adxOk = $snap['adx'] === null || $snap['adx'] <= $adxMax;
+        $adxOk = $snap['adx'] !== null && $snap['adx'] <= $adxMax;
 
         $satisfied = [];
         $rejected = [];
@@ -436,7 +436,7 @@ class StrategySignalEvaluator
             $rejected[] = $rsiCond.' (failed)';
         }
 
-        $adxCond = sprintf('Non-trending ADX %.2f <= %.0f', (float) ($snap['adx'] ?? 0.0), $adxMax);
+        $adxCond = $snap['adx'] === null ? 'ADX unavailable' : sprintf('Non-trending ADX %.2f <= %.0f', (float) ($snap['adx'] ?? 0.0), $adxMax);
         if ($adxOk) {
             $satisfied[] = $adxCond;
         } else {

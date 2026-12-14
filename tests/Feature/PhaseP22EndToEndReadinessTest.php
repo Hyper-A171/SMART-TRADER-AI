@@ -415,7 +415,7 @@ class PhaseP22EndToEndReadinessTest extends TestCase
 
             // Second losing trade triggers repeated pattern -> LearningHypothesis + PROPOSED experiment (NOT auto-promoted).
             Carbon::setTestNow($entry2Utc);
-            $quote->update(['last_price' => 90.00, 'close_price' => 90.00, 'received_at' => Carbon::now()]);
+            $quote->update(['last_price' => 90.00, 'close_price' => 90.00, 'exchange_timestamp' => Carbon::now(), 'received_at' => Carbon::now()]);
             $stock->update(['last_price' => 90.00]);
             $engine->placeOrder($livePortfolio->fresh(), [
                 'instrument_id' => $stock->id,
@@ -429,7 +429,7 @@ class PhaseP22EndToEndReadinessTest extends TestCase
                 'idempotency_key' => (string) Str::uuid(),
             ]);
             Carbon::setTestNow($exit2Utc);
-            $quote->update(['last_price' => 83.50, 'close_price' => 83.50, 'received_at' => Carbon::now()]);
+            $quote->update(['last_price' => 83.50, 'close_price' => 83.50, 'exchange_timestamp' => Carbon::now(), 'received_at' => Carbon::now()]);
             $stock->update(['last_price' => 83.50]);
             Config::set('trading.automation.enabled_in_environment', true);
             try {
@@ -689,6 +689,7 @@ class PhaseP22EndToEndReadinessTest extends TestCase
 
     public function test_upstox_holiday_contract_malformed_json_and_live_paper_stale_quote_denial(): void
     {
+        $this->travelTo(Carbon::parse('2026-12-15 11:00:00', 'Asia/Kolkata'));
         $conn = MarketDataProviderConnection::query()->create([
             'provider_code' => 'upstox',
             'display_name' => 'Upstox Analytics',

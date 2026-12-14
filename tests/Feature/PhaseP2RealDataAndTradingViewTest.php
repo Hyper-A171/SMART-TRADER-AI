@@ -93,7 +93,8 @@ class PhaseP2RealDataAndTradingViewTest extends TestCase
         $events = collect($schedule->events())->keyBy('description');
         $dailyEvent = $events->get('nse-paper-scanner-1d');
         $this->assertNotNull($dailyEvent);
-        $this->assertStringStartsWith('40 15 * * *', $dailyEvent->expression);
+        $this->assertSame('40 15 * * *', $events->get('nse-market-data-sync-1d')->expression);
+        $this->assertSame('42 15 * * *', $dailyEvent->expression);
 
         $calendar = app(ExchangeCalendarService::class);
         $midday = Carbon::parse('2026-12-10 15:25:00', 'Asia/Kolkata');

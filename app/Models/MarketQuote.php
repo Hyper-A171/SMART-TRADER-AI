@@ -52,6 +52,29 @@ class MarketQuote extends Model
         ];
     }
 
+    public function currentFreshness(): string
+    {
+        $now = now();
+        $status = strtoupper((string) $this->freshness_status);
+        foreach ([$this->exchange_timestamp, $this->received_at] as $timestamp) {
+            if ($timestamp === null || $timestamp->gt($now)) {
+                return 'UNAVAILABLE';
+            }
+
+            $age = $timestamp->diffInSeconds($now);
+            if ($age > (int) config('trading.market_data.max_quote_age_seconds', 120)) {
+                return 'STALE';
+            }
+
+            if ($age > (int) config('trading.market_data.delayed_quote_threshold_seconds', 30)
+                && in_array($status, ['FRESH', 'REALTIME'], true)) {
+                $status = 'DELAYED';
+            }
+        }
+
+        return $status;
+    }
+
     public function instrument(): BelongsTo
     {
         return $this->belongsTo(Instrument::class);

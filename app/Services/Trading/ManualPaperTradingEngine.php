@@ -15,6 +15,7 @@ use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
 use App\Models\PaperTrade;
 use App\Models\TradeDecisionLog;
+use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\Telegram\TelegramNotificationService;
 use Carbon\Carbon;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -173,6 +174,10 @@ class ManualPaperTradingEngine
                     ->whereKey((int) $payload['instrument_id'])
                     ->lockForUpdate()
                     ->firstOrFail();
+
+                if ($portfolioDataMode === 'LIVE_MARKET_PAPER' && ! app(ExchangeCalendarService::class)->isMarketOpen()) {
+                    throw new PaperOrderRejectedException('MARKET_CLOSED');
+                }
 
                 $marketPrice = $replayExecutionPriceOverride !== null
                     ? round($replayExecutionPriceOverride, 4)
@@ -473,7 +478,19 @@ class ManualPaperTradingEngine
                 ->lockForUpdate()
                 ->firstOrFail();
 
+            if (strtoupper((string) $lockedPortfolio->data_mode) === 'LIVE_MARKET_PAPER') {
+                if (! app(ExchangeCalendarService::class)->isMarketOpen()) {
+                    throw new PaperOrderRejectedException('MARKET_CLOSED');
+                }
+
+                $overrideMarketPrice = null;
+            }
+
             $marketPrice = $overrideMarketPrice ?? $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id, $lockedPortfolio);
+            if (! is_finite($marketPrice) || $marketPrice <= 0) {
+                throw new InvalidArgumentException('Market price unavailable for limit fill.');
+            }
+
             $limitPrice = (float) $lockedOrder->limit_price;
             $side = $lockedOrder->side;
             $style = $lockedOrder->trading_style;
@@ -889,16 +906,10 @@ class ManualPaperTradingEngine
             'logged_at' => $now,
         ]);
 
-        $orderId = $order->id;
-        DB::afterCommit(static function () use ($orderId): void {
-            if (! (bool) config('telegram.enabled', false)) {
-                return;
-            }
-
-            $freshOrder = PaperOrder::query()->find($orderId);
-            if ($freshOrder !== null) {
-                app(TelegramNotificationService::class)->dispatchForPaperExecution($freshOrder);
-            }
+        // Preserve this fill's cumulative quantity even when another fill shares the transaction.
+        $fillSnapshot = clone $order;
+        DB::afterCommit(static function () use ($fillSnapshot): void {
+            app(TelegramNotificationService::class)->dispatchForPaperExecution($fillSnapshot);
         });
 
         return $order->fresh();

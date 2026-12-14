@@ -1015,6 +1015,10 @@ class AutomatedTradingService
         $dataMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
         $clock = $this->resolveSimulationClock($portfolio, $asOf);
 
+        if ($dataMode === 'LIVE_MARKET_PAPER' && ! $this->calendarService->isMarketOpen($clock)) {
+            return ['stop_loss_exits' => 0, 'target_exits' => 0, 'limit_fills' => 0, 'stale_skipped' => 0];
+        }
+
         // 1. Check OPEN LIMIT orders (block filling OPEN BUY entries if paused/emergency stop is active).
         $blockNewEntries = $portfolio->emergency_stop_active
             || $portfolio->automation_paused
@@ -1054,7 +1058,7 @@ class AutomatedTradingService
             try {
                 $this->engine->fillOpenLimitOrder($order, $ltp);
                 $limitFills++;
-            } catch (InvalidArgumentException) {
+            } catch (InvalidArgumentException|PaperOrderRejectedException) {
                 // Keep open if balance/position checks prevent filling right now.
             }
         }

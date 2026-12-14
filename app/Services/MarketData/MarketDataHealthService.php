@@ -70,7 +70,7 @@ class MarketDataHealthService
             $status !== 'CONNECTED' => 'DISCONNECTED',
             $latestQuote === null => 'REST_POLLING',
             ! $quoteReceivedFresh => 'STALE',
-            default => (string) $latestQuote->freshness_status,
+            default => $latestQuote->currentFreshness(),
         };
 
         $qualityIssuesToday = Schema::hasTable('market_data_quality_logs')

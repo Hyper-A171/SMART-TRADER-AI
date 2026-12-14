@@ -562,6 +562,12 @@ class PhaseP3TelegramIntegrationTest extends TestCase
         ]);
 
         $trade = PaperTrade::query()->where('portfolio_id', $portA->id)->firstOrFail();
+        $buyPreview = TelegramNotificationLog::query()->where('event_type', 'PAPER_ORDER_FILLED')->firstOrFail()->message_preview;
+        $sellPreview = TelegramNotificationLog::query()->where('dedup_key', 'tg:trade:'.$trade->id)->firstOrFail()->message_preview;
+        $this->assertStringContainsString('Stop loss: INR 94.00', $buyPreview);
+        $this->assertStringContainsString('Target: INR 112.00', $buyPreview);
+        $this->assertStringContainsString(sprintf('Gross: INR %.2f', $trade->gross_pnl), $sellPreview);
+        $this->assertStringContainsString(sprintf('%.2f', $trade->net_pnl), $sellPreview);
         $this->assertDatabaseHas('telegram_notification_logs', [
             'user_id' => $this->userA->id,
             'event_type' => 'PAPER_ORDER_FILLED',

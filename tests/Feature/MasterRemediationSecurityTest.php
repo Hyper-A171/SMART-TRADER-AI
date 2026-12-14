@@ -197,6 +197,7 @@ class MasterRemediationSecurityTest extends TestCase
     {
         $portfolioService = app(VirtualPortfolioService::class);
         $demoPortfolio = $portfolioService->getOrCreateDefaultPortfolio($this->admin);
+        $this->travelTo(Carbon::parse('2026-12-15 11:00:00', 'Asia/Kolkata'));
         $livePortfolio = $portfolioService->getOrCreateLiveMarketPaperPortfolio($this->admin);
 
         $inst = Instrument::query()->create([
@@ -217,7 +218,7 @@ class MasterRemediationSecurityTest extends TestCase
             'is_demo' => false,
             'last_price' => 80.00,
             'freshness_status' => 'FRESH',
-            'exchange_timestamp' => Carbon::now('Asia/Kolkata'),
+            'exchange_timestamp' => Carbon::now(),
             'received_at' => Carbon::now(),
         ]);
 

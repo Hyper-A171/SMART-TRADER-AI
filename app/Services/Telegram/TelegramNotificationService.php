@@ -86,17 +86,26 @@ class TelegramNotificationService
 
         $symbol = $order->instrument?->symbol ?? 'NSE';
         $side = $order->side->value;
-        $qty = (int) ($order->filled_quantity ?: $order->quantity);
+        $qty = (int) $order->filled_quantity;
+        if ($qty < 1 || ($side === 'SELL' && $trade === null)) {
+            return null;
+        }
+
+        if ($trade !== null && ($side !== 'SELL' || $trade->sell_order_id !== $order->id || $trade->portfolio_id !== $portfolio->id)) {
+            return null;
+        }
         $price = (float) ($order->executed_price ?? 0.0);
 
         if ($trade !== null) {
             $message = sprintf(
-                "Paper Trade Closed (%s)\n%s SELL %d %s @ ₹%.2f\nNet P&L: ₹%.2f | Charges: ₹%.2f | Reason: %s",
+                "Paper Trade Closed (%s)\n%s SELL %d %s @ ₹%.2f\nEntry: INR %.2f | Gross: INR %.2f\nNet P&L: ₹%.2f | Charges: ₹%.2f | Reason: %s",
                 (string) $trade->data_mode,
                 (string) $trade->trading_style->value,
                 (int) $trade->quantity,
                 $symbol,
                 (float) $trade->exit_price,
+                (float) $trade->entry_price,
+                (float) $trade->gross_pnl,
                 (float) $trade->net_pnl,
                 (float) $trade->total_charges,
                 (string) $trade->exit_reason
@@ -113,7 +122,15 @@ class TelegramNotificationService
                 $price
             );
             $eventType = 'PAPER_ORDER_FILLED';
-            $dedupKey = 'tg:order:'.$order->id.':filled';
+            $message .= sprintf("\nFilled total: %d/%d | Average: INR %.2f | Charges: INR %.2f", $qty, $order->quantity, $price, $order->total_charges);
+            if ($order->stop_loss_price !== null) {
+                $message .= sprintf("\nStop loss: INR %.2f", $order->stop_loss_price);
+            }
+            if ($order->target_price !== null) {
+                $message .= sprintf(" | Target: INR %.2f", $order->target_price);
+            }
+
+            $dedupKey = 'tg:order:'.$order->id.($qty < $order->quantity ? ':partial:'.$qty : ':filled');
         }
 
         return $this->queueNotification(

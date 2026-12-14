@@ -18,6 +18,7 @@ class MarketDataIngestionService
     public function __construct(
         private readonly MarketDataProviderManager $providerManager,
         private readonly MarketDataValidationService $validationService,
+        private readonly ExchangeCalendarService $calendar,
     ) {}
 
     /**
@@ -270,7 +271,7 @@ class MarketDataIngestionService
             $validated = $this->validationService->validateCandles($connection->provider_code, $instrument, $timeframe, $res['candles']);
             $now = Carbon::now();
             $isDemo = $connection->provider_code === 'demo';
-            $gapsDetected = $this->detectTimestampGaps($validated['valid'], $timeframe);
+            $gapsDetected = $this->detectTimestampGaps($validated['valid'], $timeframe, $from, $to);
 
             $rows = array_map(fn (array $bar): array => [
                 'instrument_id' => $instrument->id,
@@ -545,8 +546,43 @@ class MarketDataIngestionService
     /**
      * @param  array<int, array<string, mixed>>  $validBars
      */
-    private function detectTimestampGaps(array $validBars, string $timeframe): int
+    private function detectTimestampGaps(array $validBars, string $timeframe, Carbon $from, Carbon $to): int
     {
+        if (in_array($timeframe, ['15m', '1d'], true)) {
+            $start = $this->calendar->nowIst($from);
+            $end = $this->calendar->nowIst($to)->min($this->calendar->nowIst());
+            $seen = [];
+            foreach ($validBars as $bar) {
+                $seen[substr($bar['candle_time'], 0, $timeframe === '1d' ? 10 : 16)] = true;
+            }
+
+            $missing = 0;
+            for ($day = $start->copy()->startOfDay(); $day->lte($end); $day->addDay()) {
+                if (! $this->calendar->isTradingDay($day)) {
+                    continue;
+                }
+                if ($timeframe === '1d') {
+                    $asOf = $day->copy()->endOfDay()->min($end);
+                    if ($this->calendar->isDailySessionCompleted($asOf) && ! isset($seen[$day->toDateString()])) {
+                        $missing++;
+                    }
+
+                    continue;
+                }
+
+                $session = $this->calendar->sessionDetails($day);
+                $slot = $day->copy()->setTimeFromTimeString($session['open_time']);
+                $stop = $day->copy()->setTimeFromTimeString($session['close_time'])->min($end);
+                for (; $slot->copy()->addMinutes(15)->lte($stop); $slot->addMinutes(15)) {
+                    if ($slot->gte($start) && ! isset($seen[$slot->format('Y-m-d H:i')])) {
+                        $missing++;
+                    }
+                }
+            }
+
+            return $missing;
+        }
+
         if (count($validBars) < 2) {
             return 0;
         }

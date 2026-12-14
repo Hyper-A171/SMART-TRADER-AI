@@ -958,9 +958,9 @@ class PhaseP1AutonomousTradingTest extends TestCase
             'last_price' => 95.00,
             'market_status' => 'OPEN',
             'freshness_status' => 'REALTIME',
-            'exchange_timestamp' => $nowIst->copy()->subSeconds(5),
+            'exchange_timestamp' => $nowIst->copy()->utc()->subSeconds(5),
             'provider_timestamp' => $nowIst,
-            'received_at' => $nowIst,
+            'received_at' => $nowIst->copy()->utc(),
             'is_demo' => false,
         ]);
 
@@ -990,7 +990,7 @@ class PhaseP1AutonomousTradingTest extends TestCase
         $quote->update([
             'last_price' => 96.00,
             'freshness_status' => 'REALTIME',
-            'received_at' => $nowIst,
+            'received_at' => $nowIst->copy()->utc(),
         ]);
 
         $freshRes = $controlService->closeAllOpenPositions($livePortfolio->fresh());
@@ -1028,9 +1028,9 @@ class PhaseP1AutonomousTradingTest extends TestCase
             'last_price' => 90.00,
             'market_status' => 'OPEN',
             'freshness_status' => 'REALTIME',
-            'exchange_timestamp' => $openIst->copy()->subSeconds(5),
+            'exchange_timestamp' => $openIst->copy()->utc()->subSeconds(5),
             'provider_timestamp' => $openIst,
-            'received_at' => $openIst,
+            'received_at' => $openIst->copy()->utc(),
             'is_demo' => false,
         ]);
 
@@ -1074,8 +1074,8 @@ class PhaseP1AutonomousTradingTest extends TestCase
         $quote->update([
             'last_price' => 91.50,
             'freshness_status' => 'REALTIME',
-            'exchange_timestamp' => $recoveryTime->copy()->subSeconds(5),
-            'received_at' => $recoveryTime,
+            'exchange_timestamp' => $recoveryTime->copy()->utc()->subSeconds(5),
+            'received_at' => $recoveryTime->copy()->utc(),
         ]);
 
         $auto->monitorOpenPositionsAndLimitOrders($livePortfolio->fresh(), $recoveryTime);

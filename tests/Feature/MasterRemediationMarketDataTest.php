@@ -8,7 +8,10 @@ use App\Models\MarketDataProviderConnection;
 use App\Models\MarketQuote;
 use App\Models\TechnicalIndicator;
 use App\Models\User;
+use App\Exceptions\PaperOrderRejectedException;
+use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\MarketData\MarketDataHealthService;
+use App\Services\Trading\ManualPaperTradingEngine;
 use App\Services\MarketData\MarketDataProviderManager;
 use App\Services\MarketData\MarketDataService;
 use App\Services\MarketData\MarketDataValidationService;
@@ -71,6 +74,68 @@ class MasterRemediationMarketDataTest extends TestCase
         ]);
         $this->assertFalse($crossed['ok']);
         $this->assertSame('INVALID_MARKET_DATA', $crossed['rejection_code']);
+    }
+
+    public function test_live_session_close_and_daily_publish_delay_are_distinct(): void
+    {
+        $calendar = app(ExchangeCalendarService::class);
+        $close = Carbon::parse('2026-12-15 15:30:00', 'Asia/Kolkata');
+        $this->assertTrue($calendar->isMarketOpen($close->copy()->subSecond()));
+        $this->assertFalse($calendar->isMarketOpen($close));
+        $this->assertFalse($calendar->isMarketOpen($close->copy()->addSeconds(59)));
+        $this->assertSame('2026-12-14', $calendar->latestCompletedDailyDate($close->copy()->addMinutes(9)));
+        $this->assertSame('2026-12-15', $calendar->latestCompletedDailyDate($close->copy()->addMinutes(10)));
+        $this->assertSame('2026-12-11', $calendar->latestCompletedDailyDate(Carbon::parse('2026-12-14 09:15', 'Asia/Kolkata')));
+        $this->assertFalse($calendar->isCandleCompleted($close, '1d', $close->copy()->addMinutes(5), $close, false));
+
+        $this->travelTo($close);
+        $live = app(VirtualPortfolioService::class)->getOrCreateLiveMarketPaperPortfolio($this->owner);
+        $this->expectException(PaperOrderRejectedException::class);
+        $this->expectExceptionMessage('MARKET_CLOSED');
+        app(ManualPaperTradingEngine::class)->placeOrder($live, [
+            'instrument_id' => $this->inst->id, 'quantity' => 1, 'side' => 'BUY',
+            'order_type' => 'MARKET', 'trading_style' => 'INTRADAY', 'stop_loss_price' => 86,
+        ]);
+    }
+
+    public function test_receipt_cannot_refresh_delayed_stale_or_future_exchange_quotes(): void
+    {
+        $this->travelTo(Carbon::parse('2026-12-15 11:00', 'Asia/Kolkata'));
+        $portfolioService = app(VirtualPortfolioService::class);
+        $live = $portfolioService->getOrCreateLiveMarketPaperPortfolio($this->owner);
+        $quote = MarketQuote::query()->create([
+            'instrument_id' => $this->inst->id, 'provider_code' => 'upstox', 'data_source' => 'upstox',
+            'is_demo' => false, 'last_price' => 91, 'freshness_status' => 'REALTIME',
+            'exchange_timestamp' => now(), 'received_at' => now(),
+        ]);
+
+        foreach ([31 => 'DELAYED', 121 => 'STALE', -60 => 'UNAVAILABLE'] as $seconds => $expected) {
+            $quote->update(['exchange_timestamp' => now()->subSeconds($seconds)]);
+            $this->assertSame($expected, $quote->fresh()->currentFreshness());
+            $this->assertSame(0.0, $portfolioService->resolveMarketPrice($this->inst, $this->owner->id, $live));
+        }
+
+        $quote->update(['provider_code' => 'other', 'exchange_timestamp' => now()]);
+        $this->assertSame(0.0, $portfolioService->resolveMarketPrice($this->inst, $this->owner->id, $live));
+    }
+
+    public function test_latest_completed_upstox_bar_is_required_for_live_paper(): void
+    {
+        $feed = app(MarketDataService::class);
+        $live = app(VirtualPortfolioService::class)->getOrCreateLiveMarketPaperPortfolio($this->owner);
+        foreach (['15m' => ['09:47', '2026-12-15 09:15', '2026-12-15 09:30'], '1d' => ['15:42', '2026-12-14 00:00', '2026-12-15 00:00']] as $tf => [$time, $old, $latest]) {
+            $at = Carbon::parse('2026-12-15 '.$time, 'Asia/Kolkata');
+            $bar = [
+                'instrument_id' => $this->inst->id, 'timeframe' => $tf, 'open' => 91, 'close' => 92,
+                'high' => 94, 'low' => 90, 'volume' => 1000, 'is_demo' => false, 'is_completed' => true,
+            ];
+            MarketCandle::query()->create($bar + ['source' => 'upstox', 'candle_time' => $old]);
+            MarketCandle::query()->create($bar + ['source' => 'csv_upload', 'candle_time' => $latest]);
+            $result = $feed->fetchEligibleFeedForPortfolio($live, $this->inst, $tf, 1, $at, false);
+            $this->assertSame('STALE_MARKET_DATA', $result['rejection_code']);
+            MarketCandle::query()->create($bar + ['source' => 'upstox', 'candle_time' => $latest]);
+            $this->assertTrue($feed->fetchEligibleFeedForPortfolio($live, $this->inst, $tf, 1, $at)['ok']);
+        }
     }
 
     public function test_live_market_paper_rejects_delayed_or_undated_quotes_and_health_checks_received_age(): void

@@ -127,7 +127,7 @@ class ExchangeCalendarService
             ];
         }
 
-        $withinHours = $hhmm >= $openTime && $hhmm <= $closeTime;
+        $withinHours = $hhmm >= $openTime && $hhmm < $closeTime;
         $isOpen = ! $enforce || $withinHours;
 
         if (! $isOpen) {
@@ -150,7 +150,7 @@ class ExchangeCalendarService
         }
 
         $allowNewIntraday = ! $enforce || ($hhmm < $noNewEntryTime);
-        $isSquareOffWindow = $withinHours && $hhmm >= $squareOffTime && $hhmm <= $closeTime;
+        $isSquareOffWindow = $withinHours && $hhmm >= $squareOffTime && $hhmm < $closeTime;
 
         $label = $isExceptional
             ? sprintf('Exceptional NSE session open (%s: %s-%s IST).', (string) ($sessionCfg['label'] ?? 'Special Session'), $openTime, $closeTime)
@@ -176,6 +176,19 @@ class ExchangeCalendarService
             'close_time' => $closeTime,
             'next_open_at' => $nextOpen->format('Y-m-d H:i:s T'),
         ];
+    }
+
+    public function latestCompletedDailyDate(Carbon $asOf): ?string
+    {
+        $day = $this->nowIst($asOf);
+        for ($i = 0; $i < 31; $i++) {
+            if ($this->isDailySessionCompleted($day)) {
+                return $day->toDateString();
+            }
+            $day->subDay()->endOfDay();
+        }
+
+        return null;
     }
 
     public function isMarketOpen(?Carbon $at = null): bool
@@ -247,6 +260,10 @@ class ExchangeCalendarService
         $istAsOf = $this->nowIst($asOf);
         $tz = $this->timezone();
         $barOpen = Carbon::createFromFormat('Y-m-d H:i:s', $candleTime->format('Y-m-d H:i:s'), $tz);
+
+        if (! $isDemo && $timeframe === '1d' && $barOpen->isSameDay($istAsOf) && ! $this->isDailySessionCompleted($istAsOf)) {
+            return false;
+        }
 
         if ($candleEndTime !== null) {
             $barEnd = Carbon::createFromFormat('Y-m-d H:i:s', $candleEndTime->format('Y-m-d H:i:s'), $tz);

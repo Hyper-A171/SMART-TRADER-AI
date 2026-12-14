@@ -366,6 +366,7 @@ class PhaseP25FreeFirstTest extends TestCase
 
     public function test_free_first_trading_and_internal_signals_work_with_webhooks_disabled(): void
     {
+        $this->travelTo(Carbon::parse('2026-12-15 11:00:00', 'Asia/Kolkata'));
         // Confirm optional TradingView webhooks remain disabled by default (403)
         $this->postJson('/api/webhooks/tradingview', ['event_id' => 'should-fail'])->assertStatus(403);
 
@@ -391,7 +392,7 @@ class PhaseP25FreeFirstTest extends TestCase
         $deltas = [0.40, 0.35, -0.45, 0.30, -0.25];
         $runningClose = 82.00;
         for ($i = 0; $i < 40; $i++) {
-            $t = Carbon::now('Asia/Kolkata')->subDays(41 - $i)->setTime(15, 30, 0);
+            $t = Carbon::now('Asia/Kolkata')->subDays(40 - $i)->setTime(15, 30, 0);
             $step = $i === 39 ? 0.55 : $deltas[$i % 5];
             $runningClose = round($runningClose + $step, 2);
             $open = round($runningClose - ($step * 0.5), 2);

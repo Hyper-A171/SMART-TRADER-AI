@@ -362,6 +362,7 @@ class VirtualPortfolioService
             $quote = MarketQuote::query()
                 ->where('instrument_id', $instrument->id)
                 ->where('is_demo', false)
+                ->where('provider_code', config('trading.market_data.primary_provider', 'upstox'))
                 ->latest('received_at')
                 ->first();
 
@@ -369,13 +370,12 @@ class VirtualPortfolioService
                 $quote === null
                 || $quote->exchange_timestamp === null
                 || $quote->received_at === null
-                || ! in_array(strtoupper((string) $quote->freshness_status), ['FRESH', 'REALTIME'], true)
+                || ! in_array($quote->currentFreshness(), ['FRESH', 'REALTIME'], true)
             ) {
                 return 0.0;
             }
 
-            $maxQuoteAgeSec = (int) config('trading.market_data.max_quote_age_seconds', 120);
-            if ($quote->received_at->lt(Carbon::now()->subSeconds($maxQuoteAgeSec))) {
+            if ((float) $quote->last_price <= 0) {
                 return 0.0;
             }
 
