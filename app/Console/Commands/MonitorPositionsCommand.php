@@ -70,7 +70,7 @@ class MonitorPositionsCommand extends Command
 
             foreach ($portfolios as $portfolio) {
                 $clock = ($portfolio->data_mode === 'HISTORICAL_REPLAY' && $portfolio->replay_cursor_at !== null)
-                    ? $portfolio->replay_cursor_at->copy()->timezone($calendarService->timezone())
+                    ? Carbon::createFromFormat('Y-m-d H:i:s', $portfolio->replay_cursor_at->format('Y-m-d H:i:s'), $calendarService->timezone())
                     : null;
                 $asOfIso = $clock?->toIso8601String();
 

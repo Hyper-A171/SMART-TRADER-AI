@@ -52,22 +52,36 @@ class ProcessTelegramWebhookUpdateJob implements ShouldBeUnique, ShouldQueue
         $record->update([
             'user_id' => $outcome['user_id'],
             'command' => mb_substr($outcome['command'], 0, 40),
-            'processing_status' => $outcome['status'],
-            'processed_at' => Carbon::now(),
+            'processing_status' => 'QUEUED',
+            'processed_at' => null,
         ]);
 
-        if ($chatId !== '' && trim((string) config('telegram.bot_token', '')) !== '') {
-            try {
-                $apiClient->sendMessage($chatId, $outcome['reply']);
-            } catch (TelegramApiException $e) {
-                $record->update([
-                    'processing_status' => $e->isRetryable ? 'RETRYING' : 'FAILED',
-                    'error_message' => mb_substr($e->getMessage(), 0, 500),
-                ]);
+        if ($chatId === '' || ! config('telegram.enabled')) {
+            $record->update([
+                'processing_status' => 'FAILED',
+                'error_message' => 'Telegram disabled or reply destination unavailable.',
+                'processed_at' => Carbon::now(),
+            ]);
 
-                if ($e->isRetryable) {
-                    throw $e;
-                }
+            return;
+        }
+
+        try {
+            $apiClient->sendMessage($chatId, $outcome['reply']);
+            $record->update([
+                'processing_status' => $outcome['status'],
+                'processed_at' => Carbon::now(),
+                'error_message' => null,
+            ]);
+        } catch (TelegramApiException $e) {
+            $record->update([
+                'processing_status' => $e->isRetryable ? 'RETRYING' : 'FAILED',
+                'error_message' => mb_substr($e->getMessage(), 0, 500),
+                'processed_at' => $e->isRetryable ? null : Carbon::now(),
+            ]);
+
+            if ($e->isRetryable) {
+                throw $e;
             }
         }
     }

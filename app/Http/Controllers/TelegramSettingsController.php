@@ -4,7 +4,9 @@ namespace App\Http\Controllers;
 
 use App\Models\TelegramLink;
 use App\Models\TelegramNotificationLog;
+use App\Models\TelegramWebhookUpdate;
 use App\Services\Telegram\TelegramAccountLinkService;
+use App\Services\Telegram\TelegramNotificationService;
 use App\Services\Telegram\TelegramWebhookRegistrationService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -34,10 +36,26 @@ class TelegramSettingsController extends Controller
             'tablesReady' => $tablesReady,
             'link' => $link,
             'logs' => $logs,
+            'lastCommand' => $link?->isVerified() && Schema::hasTable('telegram_webhook_updates')
+                ? TelegramWebhookUpdate::query()->where('user_id', $user->id)
+                    ->where('telegram_chat_id', $link->telegram_chat_id)->latest('id')->first()
+                : null,
             'tokenTtlMinutes' => (int) config('telegram.link_token_ttl_minutes', 15),
             'webhookReadiness' => $webhookReadiness,
             'autoRegisterEnabled' => (bool) config('telegram.auto_register_enabled', false),
         ]);
+    }
+
+    public function sendTest(Request $request, TelegramNotificationService $notifications): RedirectResponse
+    {
+        $link = TelegramLink::query()->where('user_id', $request->user()->id)->first();
+        if (! $link?->isVerified() || ! config('telegram.enabled') || ! filled(config('telegram.bot_token'))) {
+            return back()->withErrors(['telegram' => 'Enable Telegram and verify your account before testing.']);
+        }
+
+        $notifications->dispatchTest($link);
+
+        return back()->with('status', 'Test submitted. Refresh the delivery audit to check the result.');
     }
 
     public function syncWebhook(Request $request, TelegramWebhookRegistrationService $registrationService): RedirectResponse

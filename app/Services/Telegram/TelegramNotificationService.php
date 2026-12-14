@@ -191,6 +191,17 @@ class TelegramNotificationService
         return $dispatched;
     }
 
+    public function dispatchTest(TelegramLink $link): ?TelegramNotificationLog
+    {
+        return $this->queueNotification(
+            userId: (int) $link->user_id,
+            link: $link,
+            eventType: 'TEST_NOTIFICATION',
+            dedupKey: 'tg:test:'.$link->id.':'.bin2hex(random_bytes(12)),
+            messageText: 'Smart Trader AI | Telegram delivery test. No order was placed.',
+        );
+    }
+
     private function queueNotification(
         int $userId,
         TelegramLink $link,

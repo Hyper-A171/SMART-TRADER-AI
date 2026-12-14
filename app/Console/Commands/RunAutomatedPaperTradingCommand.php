@@ -6,8 +6,6 @@ use App\Jobs\MonitorPaperPositionsJob;
 use App\Jobs\RunAutomatedStrategyJob;
 use App\Models\Instrument;
 use App\Models\PaperPortfolio;
-use App\Models\TradingStrategy;
-use App\Models\UserStrategySetting;
 use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Trading\AutomationControlService;
@@ -85,11 +83,8 @@ class RunAutomatedPaperTradingCommand extends Command
             }
 
             $portfolios = $portfolioQuery->get();
-            $strategies = TradingStrategy::query()
-                ->where('status', 'ACTIVE')
-                ->where('is_experimental', false)
-                ->orderBy('id')
-                ->get();
+            $strategiesByUser = [];
+            $withoutStrategy = 0;
 
             $instruments = Instrument::query()->active()->watchlist()->orderBy('id')->get();
             $useQueue = (bool) $this->option('queued');
@@ -97,7 +92,7 @@ class RunAutomatedPaperTradingCommand extends Command
 
             foreach ($portfolios as $portfolio) {
                 $clock = ($portfolio->data_mode === 'HISTORICAL_REPLAY' && $portfolio->replay_cursor_at !== null)
-                    ? $portfolio->replay_cursor_at->copy()->timezone($calendarService->timezone())
+                    ? Carbon::createFromFormat('Y-m-d H:i:s', $portfolio->replay_cursor_at->format('Y-m-d H:i:s'), $calendarService->timezone())
                     : null;
                 $asOfIso = $clock?->toIso8601String();
 
@@ -112,19 +107,12 @@ class RunAutomatedPaperTradingCommand extends Command
                     continue;
                 }
 
-                $userSettings = UserStrategySetting::query()
-                    ->where('user_id', $portfolio->user_id)
-                    ->get()
-                    ->keyBy('strategy_id');
+                $strategies = $strategiesByUser[$portfolio->user_id] ??= $controlService->enabledScannerStrategies($portfolio->user_id);
+                if ($strategies === []) {
+                    $withoutStrategy++;
+                }
 
                 foreach ($strategies as $strategy) {
-                    $setting = $userSettings->get($strategy->id);
-                    $enabled = $setting !== null ? (bool) $setting->is_auto_enabled : (bool) $strategy->is_auto_enabled;
-
-                    if (! $enabled) {
-                        continue;
-                    }
-
                     foreach ($instruments as $instrument) {
                         $dispatched++;
                         if ($useQueue) {
@@ -157,6 +145,7 @@ class RunAutomatedPaperTradingCommand extends Command
                 'timeframe' => $timeframe,
                 'portfolios' => $portfolios->count(),
                 'evaluations_dispatched' => $dispatched,
+                'portfolios_without_enabled_strategy' => $withoutStrategy,
                 'instruments' => $instruments->count(),
                 'queued' => $useQueue,
             ];

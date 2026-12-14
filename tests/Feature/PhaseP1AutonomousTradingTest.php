@@ -18,6 +18,7 @@ use App\Models\PaperOrder;
 use App\Models\PaperPosition;
 use App\Models\PaperTrade;
 use App\Models\QueuedStrategySignal;
+use App\Models\TelegramLink;
 use App\Models\TradeErrorReport;
 use App\Models\TradingStrategy;
 use App\Models\User;
@@ -34,6 +35,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use InvalidArgumentException;
 use RuntimeException;
@@ -385,6 +387,69 @@ class PhaseP1AutonomousTradingTest extends TestCase
                 ->where('alert_type', 'INTRADAY_SQUARE_OFF_UNRESOLVED')
                 ->exists()
         );
+    }
+
+    #[\PHPUnit\Framework\Attributes\TestWith([true])]
+    #[\PHPUnit\Framework\Attributes\TestWith([false])]
+    public function test_replay_scanner_opens_and_monitors_paper_trades_through_investigation(bool $stopLoss): void
+    {
+        config(['telegram.enabled' => true, 'telegram.bot_token' => 'test-only', 'queue.default' => 'sync']);
+        Http::fake(['*' => Http::response(['ok' => true, 'result' => ['message_id' => 1]])]);
+        TelegramLink::query()->create([
+            'user_id' => $this->userA->id,
+            'telegram_chat_id' => '777888999',
+            'telegram_user_id' => '777888999',
+            'verified_at' => now(),
+            'is_active' => true,
+            'notify_executions' => true,
+            'notify_learning_alerts' => false,
+            'notify_system_alerts' => false,
+        ]);
+        $now = Carbon::parse('2026-06-15 11:00:00', 'Asia/Kolkata');
+        Carbon::setTestNow($now);
+        $strategy = TradingStrategy::query()->where('code', 'EMA_RSI_MOMENTUM')->firstOrFail();
+        $this->realStock->update(['is_watchlist' => true]);
+        $this->seedUptrendEndingAt($this->realStock, '15m', 42, $now, 88.0);
+        MarketCandle::query()->where('instrument_id', $this->realStock->id)
+            ->update(['source' => 'csv_upload', 'is_demo' => false]);
+
+        $portfolio = app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($this->userA);
+        $portfolio->update(['data_mode' => 'HISTORICAL_REPLAY', 'replay_cursor_at' => $now]);
+        app(AutomationControlService::class)->startAutomation($portfolio);
+        UserStrategySetting::query()->create([
+            'user_id' => $this->userA->id,
+            'strategy_id' => $strategy->id,
+            'is_auto_enabled' => true,
+        ]);
+        $this->artisan('trading:run-automation --timeframe=15m')->assertSuccessful();
+        $positions = PaperPosition::query()->where('status', PositionStatus::Open->value)->get();
+        $this->assertCount(1, $positions, AutomationLog::query()->pluck('rejection_code')->toJson());
+        $position = $positions->sole();
+        $time = $now->copy()->addMinutes(15);
+        Carbon::setTestNow($time);
+        $price = $stopLoss ? $position->stop_loss_price - 0.5 : $position->target_price + 0.5;
+        MarketCandle::query()->create([
+            'instrument_id' => $position->instrument_id, 'timeframe' => '15m',
+            'candle_time' => $time->format('Y-m-d H:i:s'), 'open' => $price,
+            'high' => $price + 0.1, 'low' => $price - 0.1, 'close' => $price,
+            'volume' => 50000, 'source' => 'csv_upload', 'is_demo' => false,
+        ]);
+        $portfolio->update(['replay_cursor_at' => $time]);
+        $this->artisan('trading:monitor-positions')->assertSuccessful();
+        $trade = PaperTrade::query()->where('portfolio_id', $portfolio->id)->sole();
+        $this->assertSame($stopLoss ? 'STOP_LOSS' : 'TARGET', $trade->exit_reason);
+        $this->assertGreaterThan(0, $stopLoss ? -$trade->net_pnl : $trade->net_pnl);
+        $messages = Http::recorded()->map(fn (array $pair): string => $pair[0]['text'])->all();
+        Http::assertSentCount(2);
+        foreach (Http::recorded() as [$request]) {
+            $this->assertStringEndsWith('/sendMessage', $request->url());
+            $this->assertSame('777888999', $request['chat_id']);
+        }
+        $this->assertStringContainsString(sprintf('BUY %d TCS @ ₹%.2f', $trade->quantity, $trade->entry_price), $messages[0]);
+        $this->assertStringContainsString(sprintf('SELL %d TCS @ ₹%.2f', $trade->quantity, $trade->exit_price), $messages[1]);
+        $this->assertStringContainsString(sprintf('Net P&L: ₹%.2f | Charges: ₹%.2f | Reason: %s', $trade->net_pnl, $trade->total_charges, $trade->exit_reason), $messages[1]);
+        $this->assertSame('COMPLETED', \App\Models\TradeInvestigation::query()->where('trade_id', $trade->id)->value('status'));
+        $this->assertSame(1, TradeErrorReport::query()->where('trade_id', $trade->id)->count());
     }
 
     public function test_conservative_replay_stop_loss_before_target_and_gap_down_execution_policy(): void

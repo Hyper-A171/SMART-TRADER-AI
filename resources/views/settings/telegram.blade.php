@@ -61,6 +61,12 @@
                     </form>
 
                     @if ($link?->isVerified())
+                        @if ($enabled)
+                            <form method="POST" action="{{ route('settings.telegram.test') }}">
+                                @csrf
+                                <button class="btn btn-outline-primary btn-sm" type="submit">Send Test Notification</button>
+                            </form>
+                        @endif
                         <form method="POST" action="{{ route('settings.telegram.unlink') }}">
                             @csrf
                             <button type="submit" class="btn btn-outline-danger btn-sm">
@@ -174,6 +180,15 @@
 <div class="card border-0 shadow-sm rounded-3 mt-3">
     <div class="card-header bg-white border-bottom py-3">
         <h5 class="mb-0 fw-bold">Recent Telegram Notification Delivery Audit</h5>
+        @if ($lastCommand)
+            <div class="small mt-2">
+                Last command · {{ $lastCommand->received_at?->timezone('Asia/Kolkata')->format('d M H:i:s') }} IST
+                · {{ $lastCommand->processing_status }}
+                @if (in_array($lastCommand->processing_status, ['FAILED', 'RETRYING'], true))
+                    · Reply unconfirmed. Check the bot connection and worker.
+                @endif
+            </div>
+        @endif
     </div>
     <div class="table-responsive">
         <table class="table table-sm align-middle mb-0 small">

@@ -5,7 +5,7 @@
 @section('content')
 <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
     <div>
-        <h3 class="fw-bold mb-0">{{ $portfolio->name }}</h3>
+        <h3 class="fw-bold mb-0">#{{ $portfolio->id }} · {{ $portfolio->data_mode ?: 'DEMO' }} · {{ $portfolio->name }}</h3>
         <div class="text-muted small">
             Market: <strong>NSE Equities</strong> &bull;
             Risk/Trade Limit: <strong>{{ number_format((float) $portfolio->risk_per_trade_pct, 2) }}% (₹{{ number_format($summary['max_risk_per_trade'], 2) }})</strong> &bull;
@@ -15,7 +15,11 @@
     </div>
     <div class="d-flex align-items-center gap-2">
         <span class="badge bg-warning-subtle text-warning-emphasis border border-warning">
-            DEMO REFERENCE PRICES (Simulated — Not Live NSE Feed)
+            {{ match ($portfolio->data_mode) {
+                'LIVE_MARKET_PAPER' => 'Upstox market data · Virtual orders only',
+                'HISTORICAL_REPLAY' => 'Historical replay · Virtual orders only',
+                default => 'DEMO REFERENCE PRICES (Simulated - Not Live NSE Feed)',
+            } }}
         </span>
         <form method="POST" action="{{ route('portfolio.reset-demo') }}"
               onsubmit="return confirm('Reset virtual portfolio back to ₹1,000.00 and clear all demo orders/positions/trades?');">
@@ -118,7 +122,9 @@
                     </select>
                 </form>
             @endif
+            <span class="badge bg-dark" id="portfolioAutomation">Paper automation {{ ! $agentSnapshot['automation_enabled'] ? 'OFF' : ($agentSnapshot['automation_paused'] ? 'PAUSED' : 'ON') }}</span>
             <span class="badge {{ $agentBadgeClass }}" id="agentStatusBadge">{{ $agentSnapshot['agent_status'] }}</span>
+            <span class="text-danger" role="status" id="refreshWarning"></span>
             <span class="badge bg-light text-dark border" id="agentSessionBadge">
                 {{ $agentSnapshot['session']['status'] }} ({{ $agentSnapshot['session']['ist_time'] }})
             </span>
@@ -239,13 +245,14 @@
                     Worker: <span id="agentWorkerStatus">{{ $agentSnapshot['worker_status'] }}</span>
                 </div>
                 <div class="text-muted mono">
-                    Last Beat: <span id="agentLastHeartbeat">{{ $agentSnapshot['last_heartbeat_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_heartbeat_at'])->format('d M H:i:s') : 'Not recorded' }}</span><br>
-                    Last Scan: <span id="agentLastScan">{{ $agentSnapshot['last_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_scan_at'])->format('d M H:i:s') : '—' }}</span> &bull;
-                    Next: <span id="agentNextScan">{{ $agentSnapshot['next_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['next_scan_at'])->format('H:i') : '—' }}</span>
+                    Last Beat (IST): <span id="agentLastHeartbeat">{{ $agentSnapshot['last_heartbeat_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_heartbeat_at'])->timezone('Asia/Kolkata')->format('d M H:i:s') : 'Not recorded' }}</span><br>
+                    Server scan (IST): <span id="agentLastScan">{{ $agentSnapshot['last_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['last_scan_at'])->timezone('Asia/Kolkata')->format('d M H:i:s') : '—' }}</span> &bull;
+                    Next: <span id="agentNextScan">{{ $agentSnapshot['next_scan_at'] ? \Carbon\Carbon::parse($agentSnapshot['next_scan_at'])->timezone('Asia/Kolkata')->format('H:i') : '—' }}</span>
                 </div>
             </div>
             <div class="col-6 col-md-3">
                 <div class="text-muted">Queue &amp; Today's Scan Counts</div>
+                <div id="strategyCount">Enabled scanner strategies: {{ $agentSnapshot['enabled_strategy_count'] }}</div>
                 <div class="fw-semibold mono" id="agentScanSummary">
                     Eval: {{ $agentSnapshot['metrics']['evaluated_count'] }} |
                     BUY: {{ $agentSnapshot['metrics']['buy_signals'] }} |
@@ -289,7 +296,7 @@
                         <button type="submit" name="advance_replay" value="1" class="btn btn-sm btn-outline-info">Step Bar</button>
                     @endif
                 </form>
-                @if ($latestChartQuote !== null)
+                @if ($latestChartQuote !== null && $portfolio->data_mode === 'LIVE_MARKET_PAPER')
                     <div class="text-muted mono mt-1">
                         Quote {{ $chartInstrument?->symbol }}: ₹{{ number_format((float) $latestChartQuote->last_price, 2) }} ({{ $latestChartQuote->freshness_status }} @ {{ $latestChartQuote->received_at?->timezone('Asia/Kolkata')->format('H:i:s') }})
                     </div>
@@ -316,14 +323,14 @@
                     <input type="hidden" name="idempotency_key" value="{{ (string) \Illuminate\Support\Str::uuid() }}">
 
                     <div class="mb-3">
-                        <label for="instrument_id" class="form-label fw-semibold">NSE Stock (Demo Quote)</label>
+                        <label for="instrument_id" class="form-label fw-semibold">NSE Stock ({{ $portfolio->data_mode }})</label>
                         <select name="instrument_id" id="instrument_id" class="form-select" required>
                             @foreach ($instruments as $inst)
                                 <option value="{{ $inst->id }}"
                                         data-price="{{ (float) $inst->last_price }}"
                                         data-symbol="{{ $inst->symbol }}"
                                         @selected((int) old('instrument_id') === $inst->id)>
-                                    {{ $inst->symbol }} — ₹{{ number_format((float) $inst->last_price, 2) }} ({{ $inst->sector }})
+                                    {{ $inst->symbol }} - {{ $inst->quote_unavailable ? 'Unavailable' : '₹'.number_format((float) $inst->last_price, 2) }} ({{ $inst->sector }})
                                 </option>
                             @endforeach
                         </select>
@@ -668,12 +675,12 @@
             </div>
         </div>
         <div class="row g-2 mt-3 pt-2 border-top small mono text-muted" id="indicatorTelemetry">
-            <div class="col-6 col-md-3 col-xl-2">SMA 20: <strong class="text-dark" id="telSma20">—</strong></div>
-            <div class="col-6 col-md-3 col-xl-2">EMA 9 / 21: <strong class="text-dark" id="telEma">—</strong></div>
-            <div class="col-6 col-md-3 col-xl-2">RSI (14): <strong class="text-dark" id="telRsi">—</strong></div>
-            <div class="col-6 col-md-3 col-xl-2">MACD: <strong class="text-dark" id="telMacd">—</strong></div>
-            <div class="col-6 col-md-3 col-xl-2">ATR / ADX: <strong class="text-dark" id="telAtrAdx">—</strong></div>
-            <div class="col-6 col-md-3 col-xl-2">RVOL / Slope: <strong class="text-dark" id="telRvolSlope">—</strong></div>
+            <div class="col-6 col-md-3 col-xl-2">SMA 20: <strong class="text-dark" id="telSma20">{{ isset($chartPayload['latest']['sma_20']) ? number_format((float) $chartPayload['latest']['sma_20'], 3) : 'N/A' }}</strong></div>
+            <div class="col-6 col-md-3 col-xl-2">EMA 9 / 21: <strong class="text-dark" id="telEma">{{ isset($chartPayload['latest']['ema_9']) ? number_format((float) $chartPayload['latest']['ema_9'], 3) : 'N/A' }} / {{ isset($chartPayload['latest']['ema_21']) ? number_format((float) $chartPayload['latest']['ema_21'], 3) : 'N/A' }}</strong></div>
+            <div class="col-6 col-md-3 col-xl-2">RSI (14): <strong class="text-dark" id="telRsi">{{ isset($chartPayload['latest']['rsi_14']) ? number_format((float) $chartPayload['latest']['rsi_14'], 3) : 'N/A' }}</strong></div>
+            <div class="col-6 col-md-3 col-xl-2">MACD: <strong class="text-dark" id="telMacd">{{ isset($chartPayload['latest']['macd']) ? number_format((float) $chartPayload['latest']['macd'], 3) : 'N/A' }}</strong></div>
+            <div class="col-6 col-md-3 col-xl-2">ATR / ADX: <strong class="text-dark" id="telAtrAdx">{{ isset($chartPayload['latest']['atr_14']) ? number_format((float) $chartPayload['latest']['atr_14'], 3) : 'N/A' }} / {{ isset($chartPayload['latest']['adx_14']) ? number_format((float) $chartPayload['latest']['adx_14'], 3) : 'N/A' }}</strong></div>
+            <div class="col-6 col-md-3 col-xl-2">RVOL / Slope: <strong class="text-dark" id="telRvolSlope">{{ isset($chartPayload['latest']['rvol_20']) ? number_format((float) $chartPayload['latest']['rvol_20'], 3) : 'N/A' }} / {{ isset($chartPayload['latest']['regression_slope']) ? number_format((float) $chartPayload['latest']['regression_slope'], 3) : 'N/A' }}</strong></div>
         </div>
 
         {{-- Phase P3 Quantitative & Market Behaviour Intelligence Strip --}}
@@ -923,14 +930,19 @@
 
         function suggestDefaultLevels(force) {
             const price = getSelectedMarketPrice();
-            if (!price) return;
+            if (!(price > 0)) {
+                if (force) {
+                    slEl.value = limitEl.value = targetEl.value = '';
+                }
+                return;
+            }
             if (force || !slEl.value) {
                 slEl.value = Math.max(0.05, Math.round((price * 0.98) * 20) / 20).toFixed(2);
             }
             if (force || !limitEl.value) {
                 limitEl.value = price.toFixed(2);
             }
-            if (force && !targetEl.value) {
+            if (force) {
                 targetEl.value = (Math.round((price * 1.04) * 20) / 20).toFixed(2);
             }
         }
@@ -949,6 +961,12 @@
             submitBtn.className = isBuy ? 'btn btn-primary w-100 fw-semibold' : 'btn btn-danger w-100 fw-semibold';
 
             const marketPrice = getSelectedMarketPrice();
+            submitBtn.disabled = !(marketPrice > 0);
+            if (submitBtn.disabled) {
+                submitBtn.textContent = 'Quote unavailable · Refresh before ordering';
+                orderValEl.textContent = riskValEl.textContent = maxQtyEl.textContent = 'Unavailable';
+                return;
+            }
             const entryPrice = isLimit && limitEl.value ? parseFloat(limitEl.value) : marketPrice;
             const qty = Math.max(0, parseInt(qtyEl.value || '0', 10));
             const sl = parseFloat(slEl.value || '0');
@@ -1032,8 +1050,6 @@
             }));
         }
 
-        function mapLwcSeries(candles, values) {
-            const out = [];
         function normalizeCandlesForLwc(rawCandles, rawIndicators) {
             const seenTimes = new Map();
             (rawCandles || []).forEach((c, idx) => {
@@ -1392,13 +1408,34 @@
             });
         }
 
+        let chartRequest = 0;
         async function loadChartData() {
+            const requestId = ++chartRequest;
+            const panel = document.getElementById('p3IntelligencePanel');
+            const telemetry = document.getElementById('indicatorTelemetry');
+            panel.hidden = true;
+            telemetry.hidden = true;
+            sourceBadgeEl.textContent = 'Loading candles…';
+            currentPayload = null;
+            if (lwcChart) lwcChart.remove();
+            if (mainChart) mainChart.destroy();
+            if (oscChart) oscChart.destroy();
+            lwcChart = mainChart = oscChart = null;
+            lwcContainer.replaceChildren();
             const activePortfolioId = {{ (int) $portfolio->id }};
             const url = `{{ route('market-data.candles') }}?instrument_id=${chartInstEl.value}&timeframe=${chartTfEl.value}&portfolio_id=${activePortfolioId}`;
-            const resp = await fetch(url, { headers: { 'Accept': 'application/json' } });
-            if (resp.ok) {
+            try {
+                const resp = await fetch(url, { headers: { 'Accept': 'application/json' } });
+                if (!resp.ok) throw new Error('Chart unavailable');
                 const payload = await resp.json();
+                if (requestId !== chartRequest) return;
                 renderCharts(payload);
+                telemetry.hidden = !payload.candles?.length;
+            } catch (_) {
+                if (requestId !== chartRequest) return;
+                sourceBadgeEl.textContent = 'Chart unavailable. Retry the selection.';
+                sourceBadgeEl.className = 'badge bg-danger';
+                return;
             }
 
             try {
@@ -1406,6 +1443,7 @@
                 const iResp = await fetch(intelUrl, { headers: { 'Accept': 'application/json' } });
                 if (iResp.ok) {
                     const intel = await iResp.json();
+                    if (requestId !== chartRequest) return;
                     const reg = document.getElementById('p3RegimeBadge');
                     const fg = document.getElementById('p3FearGreed');
                     const st = document.getElementById('p3Supertrend');
@@ -1414,6 +1452,7 @@
                     const fl = document.getElementById('p3Flags');
                     const sr = document.getElementById('p3Sortino');
                     if (intel.ok) {
+                        panel.hidden = false;
                         if (reg) reg.textContent = intel.behaviour.regime;
                         const fgVal = intel.behaviour.fear_greed_index ?? intel.behaviour.fear_greed_score ?? 50;
                         if (fg) fg.textContent = `${Number(fgVal).toFixed(1)} (${intel.behaviour.fear_greed_label})`;
@@ -1430,7 +1469,7 @@
                     }
                 }
             } catch (_) {
-                // Keep intelligence strip quiet on transient errors.
+                if (requestId === chartRequest) panel.hidden = true;
             }
         }
 
@@ -1451,17 +1490,32 @@
             document.querySelectorAll('.overlay-toggle').forEach(cb => cb.addEventListener('change', () => renderCharts(currentPayload)));
             document.getElementById('tab-tv-widget-btn')?.addEventListener('shown.bs.tab', renderExternalTradingViewWidget);
             if (currentPayload) {
-                renderCharts(currentPayload);
+                try {
+                    renderCharts(currentPayload);
+                } catch (_) {
+                    chartEngineStatus.textContent = 'Chart rendering failed. Indicator values shown separately.';
+                }
             }
         }
 
         const pollSeconds = {{ max(5, (int) config('trading.automation.polling_interval_seconds', 15)) }};
+        let updating = false;
         async function refreshAgentTelemetry() {
-            if (document.hidden) return;
+            if (document.hidden || updating) return;
+            updating = true;
+            const warning = document.getElementById('refreshWarning');
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 10000);
             try {
-                const resp = await fetch('{{ route('automation.status') }}?portfolio_id={{ (int) $portfolio->id }}', { headers: { 'Accept': 'application/json' } });
-                if (!resp.ok) return;
+                const resp = await fetch('{{ route('automation.status') }}?portfolio_id={{ (int) $portfolio->id }}', { headers: { 'Accept': 'application/json' }, signal: controller.signal, cache: 'no-store' });
+                if (!resp.ok) throw new Error('Status unavailable');
                 const d = await resp.json();
+                const ist = value => value ? new Date(value).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : 'Not recorded';
+                document.getElementById('agentLastHeartbeat').textContent = ist(d.last_heartbeat_at);
+                document.getElementById('agentLastScan').textContent = ist(d.last_scan_at);
+                document.getElementById('agentNextScan').textContent = ist(d.next_scan_at);
+                document.getElementById('agentSessionBadge').textContent = d.session.status + ' (' + d.session.ist_time + ')';
+                document.getElementById('agentQueueSummary').textContent = 'Orders Exec: ' + d.metrics.executed_orders + ' · Queued Jobs: ' + d.queue_pending_jobs + ' · Failed Jobs: ' + d.queue_failed_jobs;
                 const statusEl = document.getElementById('agentStatusBadge');
                 const schedEl = document.getElementById('agentSchedulerStatus');
                 const workerEl = document.getElementById('agentWorkerStatus');
@@ -1470,6 +1524,8 @@
                 const riskBar = document.getElementById('agentRiskBar');
                 const errEl = document.getElementById('agentLatestError');
                 if (statusEl) statusEl.textContent = d.agent_status;
+                document.getElementById('strategyCount').textContent = 'Enabled scanner strategies: ' + d.enabled_strategy_count;
+                document.getElementById('portfolioAutomation').textContent = 'Paper automation ' + (!d.automation_enabled ? 'OFF' : (d.automation_paused ? 'PAUSED' : 'ON'));
                 if (schedEl) schedEl.textContent = d.scheduler_status;
                 if (workerEl) workerEl.textContent = d.worker_status;
                 if (scanEl && d.metrics) {
@@ -1484,10 +1540,15 @@
                 if (errEl) {
                     errEl.textContent = d.latest_error ? d.latest_error.slice(0, 75) : 'No errors logged';
                 }
+                warning.textContent = '';
             } catch (_) {
-                // Keep UI quiet on transient network hiccups.
+                warning.textContent = 'Status refresh failed. Showing last known values.';
+            } finally {
+                clearTimeout(timeout);
+                updating = false;
             }
         }
+        document.addEventListener('visibilitychange', refreshAgentTelemetry);
         setInterval(refreshAgentTelemetry, pollSeconds * 1000);
     })();
 </script>

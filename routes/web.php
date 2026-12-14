@@ -160,6 +160,9 @@ Route::middleware('auth')->group(function (): void {
     Route::post('/settings/telegram/token', [TelegramSettingsController::class, 'generateToken'])
         ->middleware('throttle:automation')
         ->name('settings.telegram.token');
+    Route::post('/settings/telegram/test', [TelegramSettingsController::class, 'sendTest'])
+        ->middleware('throttle:2,1')
+        ->name('settings.telegram.test');
     Route::post('/settings/telegram/preferences', [TelegramSettingsController::class, 'updatePreferences'])
         ->middleware('throttle:automation')
         ->name('settings.telegram.preferences');

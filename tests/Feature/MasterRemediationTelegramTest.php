@@ -16,6 +16,29 @@ class MasterRemediationTelegramTest extends TestCase
 {
     use RefreshDatabase;
 
+    #[\PHPUnit\Framework\Attributes\TestWith([200, 'SENT'])]
+    #[\PHPUnit\Framework\Attributes\TestWith([403, 'FAILED'])]
+    public function test_delivery_check_uses_only_verified_chat_and_records_result(int $httpStatus, string $expected): void
+    {
+        config(['telegram.enabled' => true, 'telegram.bot_token' => 'fake-test', 'queue.default' => 'sync']);
+        Http::fake(['*' => Http::response(['ok' => $httpStatus === 200, 'result' => ['message_id' => 1]], $httpStatus)]);
+        $user = User::factory()->create();
+        $this->actingAs($user)->post('/settings/telegram/test')->assertSessionHasErrors('telegram');
+        Http::assertNothingSent();
+        TelegramLink::query()->create([
+            'user_id' => $user->id,
+            'telegram_chat_id' => '777888999',
+            'telegram_user_id' => '777888999',
+            'is_active' => true,
+            'verified_at' => now(),
+        ]);
+        $this->post('/settings/telegram/test', ['chat_id' => '123'])->assertSessionHasNoErrors();
+        Http::assertSent(fn ($request): bool => $request['chat_id'] === '777888999');
+        $this->assertDatabaseHas('telegram_notification_logs', [
+            'user_id' => $user->id, 'event_type' => 'TEST_NOTIFICATION', 'status' => $expected, 'http_status' => $httpStatus,
+        ]);
+    }
+
     public function test_telegram_commands_support_portfolio_targeting_and_multi_portfolio_pause(): void
     {
         $portfolioService = app(VirtualPortfolioService::class);

@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Enums\OrderSide;
 use App\Enums\OrderType;
 use App\Enums\TradingStyle;
+use App\Models\AutomationHeartbeat;
 use App\Models\AutomationLog;
 use App\Models\Instrument;
 use App\Models\MarketCandle;
@@ -49,6 +50,37 @@ class MasterRemediationAutomationTest extends TestCase
             'data_source' => 'demo_simulated',
             'price_updated_at' => now(),
         ]);
+    }
+
+    public function test_scanner_counts_only_enabled_strategies_for_the_portfolio_owner(): void
+    {
+        $portfolio = app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($this->user);
+        $control = app(AutomationControlService::class);
+        TradingStrategy::query()->update(['is_auto_enabled' => false]);
+        $this->assertSame(0, $control->getAgentStatusSnapshot($portfolio)['enabled_strategy_count']);
+        $strategy = TradingStrategy::query()->where('code', 'EMA_RSI_MOMENTUM')->firstOrFail();
+        UserStrategySetting::query()->create([
+            'user_id' => $this->user->id,
+            'strategy_id' => $strategy->id,
+            'is_auto_enabled' => true,
+        ]);
+        $this->assertSame(1, $control->getAgentStatusSnapshot($portfolio)['enabled_strategy_count']);
+        $this->assertSame([], $control->enabledScannerStrategies(User::factory()->create()->id));
+    }
+
+    public function test_scheduler_cannot_mask_unverified_or_stale_worker(): void
+    {
+        $portfolio = app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($this->user);
+        $control = app(AutomationControlService::class);
+        config(['trading.market_data.queue_worker_stale_minutes' => 15]);
+        AutomationHeartbeat::query()->create(['runner_key' => 'scheduler', 'status' => 'OK', 'last_finished_at' => now()]);
+        $snapshot = $control->getAgentStatusSnapshot($portfolio);
+        $this->assertSame('OK', $snapshot['scheduler_status']);
+        $this->assertSame('UNVERIFIED', $snapshot['worker_status']);
+        $worker = AutomationHeartbeat::query()->create(['runner_key' => 'queue_worker', 'status' => 'OK', 'last_finished_at' => now()->subMinutes(16)]);
+        $this->assertSame('STALE', $control->getAgentStatusSnapshot($portfolio)['worker_status']);
+        $worker->update(['last_finished_at' => now()]);
+        $this->assertSame('READY', $control->getAgentStatusSnapshot($portfolio)['worker_status']);
     }
 
     public function test_disabled_environment_runner_reports_disabled_status_and_blocks_start(): void

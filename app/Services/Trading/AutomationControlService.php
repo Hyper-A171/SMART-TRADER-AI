@@ -12,7 +12,9 @@ use App\Models\LearningAlert;
 use App\Models\PaperOrder;
 use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
+use App\Models\TradingStrategy;
 use App\Models\User;
+use App\Models\UserStrategySetting;
 use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\MarketData\MarketDataHealthService;
 use Carbon\Carbon;
@@ -30,6 +32,23 @@ class AutomationControlService
         private readonly RiskManagementService $riskService,
         private readonly MarketDataHealthService $healthService,
     ) {}
+
+    /** @return list<TradingStrategy> */
+    public function enabledScannerStrategies(int $userId): array
+    {
+        $settings = UserStrategySetting::query()->where('user_id', $userId)->get()->keyBy('strategy_id');
+        $strategies = TradingStrategy::query()->where('status', 'ACTIVE')
+            ->where('is_experimental', false)->orderBy('id')->get();
+        $enabled = [];
+        foreach ($strategies as $strategy) {
+            $setting = $settings->get($strategy->id);
+            if ($setting !== null ? (bool) $setting->is_auto_enabled : (bool) $strategy->is_auto_enabled) {
+                $enabled[] = $strategy;
+            }
+        }
+
+        return $enabled;
+    }
 
     public function isPaperOnlyRuntimeValid(): bool
     {
@@ -426,7 +445,6 @@ class AutomationControlService
         $globalControl = AutomationHeartbeat::query()->where('runner_key', 'global_control')->first();
         $schedulerBeat = AutomationHeartbeat::query()->where('runner_key', 'scheduler')->first();
         $scannerBeat = AutomationHeartbeat::query()->where('runner_key', 'scanner_15m')->first();
-        $monitorBeat = AutomationHeartbeat::query()->where('runner_key', 'monitor')->first();
 
         $globalEmergency = (bool) ($globalControl?->global_emergency_stop ?? false);
         $pendingJobs = Schema::hasTable('jobs') ? DB::table('jobs')->count() : 0;
@@ -464,22 +482,34 @@ class AutomationControlService
             ? min(100.0, round(($openRisk / $maxRiskBudget) * 100.0, 2))
             : 0.0;
 
-        $heartbeatStale = $portfolio->automation_enabled
-            && $schedulerBeat !== null
-            && $schedulerBeat->last_finished_at !== null
-            && $schedulerBeat->last_finished_at->lt(Carbon::now()->subMinutes(5));
+        $workerBeat = AutomationHeartbeat::query()->where('runner_key', 'queue_worker')->first();
+        $workerMinutes = max(5, (int) config('trading.market_data.queue_worker_stale_minutes', 15));
+        $workerStatus = match (true) {
+            $workerBeat?->last_finished_at === null => 'UNVERIFIED',
+            $workerBeat->last_finished_at->lt(Carbon::now()->subMinutes($workerMinutes)) => 'STALE',
+            $failedJobs > 0 || in_array($workerBeat->status, ['FAILED', 'ERROR'], true) => 'DEGRADED',
+            default => 'READY',
+        };
+        $schedulerStatus = match (true) {
+            $schedulerBeat?->last_finished_at === null => 'UNVERIFIED',
+            $schedulerBeat->last_finished_at->lt(Carbon::now()->subMinutes(5)) => 'STALE',
+            default => $schedulerBeat->status,
+        };
 
         $envRunnerEnabled = $this->isEnvironmentRunnerEnabled();
         $envBlockedReason = $this->environmentRunnerBlockedReason();
 
+        $strategyCount = count($this->enabledScannerStrategies($portfolio->user_id));
         $agentStatus = match (true) {
             $globalEmergency || $portfolio->emergency_stop_active => 'EMERGENCY_STOP',
             ! $envRunnerEnabled => 'DISABLED',
             $summary['daily_loss_halted'] => 'RISK_LIMIT_REACHED',
             $portfolio->automation_paused => 'PAUSED',
-            ($latestDataLog?->rejection_code ?? null) === 'STALE_MARKET_DATA' => 'DATA_UNAVAILABLE',
+            ! $portfolio->automation_enabled => 'AUTOMATION_OFF',
+            $strategyCount === 0 => 'NO_ENABLED_STRATEGY',
             ! $session['is_open'] => 'MARKET_CLOSED',
-            $heartbeatStale => 'WORKER_OFFLINE',
+            in_array($schedulerStatus, ['UNVERIFIED', 'STALE', 'ERROR', 'FAILED'], true) => 'SCHEDULER_'.$schedulerStatus,
+            $workerStatus !== 'READY' => 'WORKER_'.$workerStatus,
             $portfolio->automation_enabled && ($portfolio->data_mode === 'HISTORICAL_REPLAY' || $portfolio->data_mode === 'DEMO') => 'SIMULATION_MODE',
             $portfolio->automation_enabled => 'RUNNING',
             default => 'PAUSED',
@@ -492,12 +522,13 @@ class AutomationControlService
 
         $providerHealth = $this->healthService->getHealthSnapshot();
 
-        if ($envRunnerEnabled && strtoupper((string) $portfolio->data_mode) === 'LIVE_MARKET_PAPER' && ! ($providerHealth['is_usable'] ?? false)) {
+        if ($agentStatus === 'RUNNING' && strtoupper((string) $portfolio->data_mode) === 'LIVE_MARKET_PAPER' && ! ($providerHealth['is_usable'] ?? false)) {
             $agentStatus = 'DATA_UNAVAILABLE';
         }
 
         return [
             'agent_status' => $agentStatus,
+            'enabled_strategy_count' => $strategyCount,
             'environment_runner_enabled' => $envRunnerEnabled,
             'environment_blocked_reason' => $envBlockedReason !== '' ? $envBlockedReason : null,
             'provider_health' => $providerHealth,
@@ -511,13 +542,13 @@ class AutomationControlService
             'data_source' => $dataSource,
             'replay_cursor_at' => $portfolio->replay_cursor_at?->format('Y-m-d H:i:s'),
             'session' => $session,
-            'scheduler_status' => $schedulerBeat?->status ?? 'IDLE',
-            'last_heartbeat_at' => $schedulerBeat?->last_finished_at?->toIso8601String() ?? $monitorBeat?->last_finished_at?->toIso8601String(),
+            'scheduler_status' => $schedulerStatus,
+            'last_heartbeat_at' => $schedulerBeat?->last_finished_at?->toIso8601String(),
             'last_scan_at' => $scannerBeat?->last_finished_at?->toIso8601String(),
             'next_scan_at' => $scannerBeat?->next_due_at?->toIso8601String() ?? $schedulerBeat?->next_due_at?->toIso8601String(),
             'queue_pending_jobs' => $pendingJobs,
             'queue_failed_jobs' => $failedJobs,
-            'worker_status' => $heartbeatStale ? 'OFFLINE' : ($failedJobs > 0 ? 'DEGRADED' : 'READY'),
+            'worker_status' => $workerStatus,
             'metrics' => [
                 'evaluated_count' => $evaluatedCount,
                 'buy_signals' => $buyCount,
