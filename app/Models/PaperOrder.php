@@ -92,4 +92,21 @@ class PaperOrder extends Model
     {
         return $this->belongsTo(TradingStrategy::class, 'strategy_id');
     }
+
+    public function remainingQuantity(): int
+    {
+        return max(0, (int) $this->quantity - (int) $this->filled_quantity);
+    }
+
+    public function isPartiallyFilled(): bool
+    {
+        return $this->status === OrderStatus::Open
+            && (int) $this->filled_quantity > 0
+            && (int) $this->filled_quantity < (int) $this->quantity;
+    }
+
+    public function displayStatus(): string
+    {
+        return $this->isPartiallyFilled() ? 'PARTIALLY_FILLED' : $this->status->value;
+    }
 }

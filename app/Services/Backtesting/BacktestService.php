@@ -8,7 +8,9 @@ use App\Enums\TradingStyle;
 use App\Models\BacktestResult;
 use App\Models\Instrument;
 use App\Models\MarketCandle;
+use App\Models\PaperPortfolio;
 use App\Models\TradingStrategy;
+use App\Models\UserStrategySetting;
 use App\Services\Math\PerformanceMathService;
 use App\Services\Strategy\StrategySignalEvaluator;
 use App\Services\Trading\DecimalMath;
@@ -41,15 +43,44 @@ class BacktestService
         ?int $evalEndOverride = null,
         ?bool $onlyDemo = null,
         ?string $dataMode = null,
+        ?array $parameterOverrides = null,
+        ?TradingStyle $tradingStyleOverride = null,
     ): BacktestResult {
         $capitalStart = $initialCapital ?? (float) config('trading.initial_capital', 1000.00);
         if ($capitalStart <= 0.0) {
             throw new InvalidArgumentException('Initial capital must be positive.');
         }
 
+        // Apply per-user custom strategy settings and style overrides without mutating the base strategy row.
+        $effectiveStrategy = clone $strategy;
+        $userSetting = $userId !== null
+            ? UserStrategySetting::query()
+                ->where('user_id', $userId)
+                ->where('strategy_id', $strategy->id)
+                ->first()
+            : null;
+
+        if ($userSetting !== null) {
+            if (is_array($userSetting->custom_parameters) && $userSetting->custom_parameters !== []) {
+                $effectiveStrategy->parameters = $userSetting->custom_parameters;
+            }
+            if ($userSetting->preferred_trading_style !== null && $tradingStyleOverride === null) {
+                $parsedStyle = TradingStyle::tryFrom((string) $userSetting->preferred_trading_style);
+                if ($parsedStyle !== null) {
+                    $effectiveStrategy->trading_style = $parsedStyle;
+                }
+            }
+        }
+        if ($parameterOverrides !== null && $parameterOverrides !== []) {
+            $effectiveStrategy->parameters = array_merge((array) ($effectiveStrategy->parameters ?? []), $parameterOverrides);
+        }
+        if ($tradingStyleOverride !== null) {
+            $effectiveStrategy->trading_style = $tradingStyleOverride;
+        }
+
         // Reject unsupported or invalid strategy parameters immediately.
-        $resolvedParams = $this->signalEvaluator->validateAndResolveParameters($strategy);
-        $warmupBars = $this->signalEvaluator->warmupBarsRequired($strategy);
+        $resolvedParams = $this->signalEvaluator->validateAndResolveParameters($effectiveStrategy);
+        $warmupBars = $this->signalEvaluator->warmupBarsRequired($effectiveStrategy);
 
         $mode = $dataMode !== null ? strtoupper(trim($dataMode)) : null;
         if ($onlyDemo === null) {
@@ -74,6 +105,21 @@ class BacktestService
         $candleRows = $candleQuery
             ->orderBy('candle_time')
             ->get();
+
+        if ($onlyDemo === null && $candleRows->contains(fn (MarketCandle $c): bool => ! (bool) $c->is_demo)) {
+            $candleRows = $candleRows->filter(fn (MarketCandle $c): bool => ! (bool) $c->is_demo);
+        }
+
+        $candleRows = $candleRows
+            ->sortBy(fn (MarketCandle $c): int => match (strtolower((string) $c->source)) {
+                'upstox' => 0,
+                'csv_upload' => 1,
+                'demo_simulated' => 3,
+                default => 2,
+            })
+            ->unique(fn (MarketCandle $c): string => $c->candle_time->format('Y-m-d H:i:s'))
+            ->sortBy(fn (MarketCandle $c): int => $c->candle_time->getTimestamp())
+            ->values();
 
         $totalBars = $candleRows->count();
         if ($totalBars === 0) {
@@ -153,7 +199,7 @@ class BacktestService
             ]);
         }
 
-        $indicators = $this->signalEvaluator->computeIndicatorSeries($candles, $strategy, $timeframe);
+        $indicators = $this->signalEvaluator->computeIndicatorSeries($candles, $effectiveStrategy, $timeframe);
 
         $evalStartIdx = max(28, $warmupBars);
         if ($outOfSampleOnly) {
@@ -167,13 +213,15 @@ class BacktestService
             ? max($evalStartIdx + 1, min($totalBars, $evalEndOverride))
             : $totalBars;
 
-        $style = $strategy->trading_style ?? TradingStyle::Intraday;
-        $riskPct = (float) ($strategy->risk_rules['risk_per_trade_pct'] ?? config('trading.risk_per_trade_pct', 1.0));
-        $maxDailyLossPct = (float) ($strategy->risk_rules['max_daily_loss_pct'] ?? config('trading.max_daily_loss_pct', 3.0));
+        $style = $effectiveStrategy->trading_style ?? TradingStyle::Intraday;
+        $riskPct = (float) ($effectiveStrategy->risk_rules['risk_per_trade_pct'] ?? config('trading.risk_per_trade_pct', 1.0));
+        $maxDailyLossPct = (float) ($effectiveStrategy->risk_rules['max_daily_loss_pct'] ?? config('trading.max_daily_loss_pct', 3.0));
         $maxAggregateRiskPct = (float) config('trading.max_aggregate_open_risk_pct', $maxDailyLossPct);
 
         $cash = $capitalStart;
         $openPos = null;
+        $pendingEntry = null;
+        $pendingExit = false;
         $trades = [];
         $equityCurve = [];
         $periodReturns = [];
@@ -197,50 +245,165 @@ class BacktestService
             'completed_trades' => 0,
             'data_source' => $dataSource,
             'timeframe' => $timeframe,
+            'effective_trading_style' => $style->value,
+            'execution_model' => 'NEXT_BAR_OPEN_CAUSAL',
             'period_start' => $candles[$evalStartIdx]['candle_time'],
             'period_end' => $candles[$loopEnd - 1]['candle_time'],
             'is_out_of_sample' => $outOfSampleOnly,
         ];
 
+        $isIntradayClockEnforced = $style === TradingStyle::Intraday && $timeframe !== '1d';
+        $squareOffTime = (string) config('trading.nse_calendar.intraday_square_off_time', '15:15');
+        $entryCutoffTime = (string) config('trading.nse_calendar.new_intraday_cutoff_time', '15:00');
+
         for ($i = $evalStartIdx; $i < $loopEnd; $i++) {
             $bar = $candles[$i];
             $barDay = substr($bar['candle_time'], 0, 10);
+            $barTimeHi = substr($bar['candle_time'], 11, 5);
             $diagnostics['candles_evaluated']++;
 
             if ($currentDay !== $barDay) {
                 $currentDay = $barDay;
                 $dailyStartEquity = $prevEquity;
                 $dailyRealisedPnl = 0.0;
+                if ($isIntradayClockEnforced) {
+                    $pendingEntry = null;
+                }
             }
 
+            // 1. Causal next-bar execution of queued exit (after gap-down SL priority) or entry at bar open before inspecting current bar's close.
+            if ($openPos !== null && $pendingExit) {
+                $pendingExit = false;
+                $isGapSl = $bar['open'] <= $openPos['stop_loss'];
+                $exitRefPrice = $bar['open'];
+                $exitPrice = $this->chargesService->simulateExecutionPrice(
+                    OrderSide::Sell,
+                    OrderType::Market,
+                    $exitRefPrice,
+                    $openPos['qty']
+                )['executed_price'];
+
+                $sellCharges = $this->chargesService->calculateCharges(OrderSide::Sell, $style, $exitPrice, $openPos['qty']);
+                $grossPnl = DecimalMath::mul(DecimalMath::sub($exitPrice, $openPos['entry_price']), $openPos['qty']);
+                $totalCharges = DecimalMath::add($openPos['entry_charges'], $sellCharges['total_charges']);
+                $netPnl = DecimalMath::sub($grossPnl, $totalCharges);
+
+                $cash = DecimalMath::add($cash, $sellCharges['net_value']);
+                $dailyRealisedPnl = DecimalMath::add($dailyRealisedPnl, $netPnl);
+
+                $trades[] = [
+                    'entered_at' => $openPos['entered_at'],
+                    'exited_at' => $bar['candle_time'],
+                    'qty' => $openPos['qty'],
+                    'entry_price' => $openPos['entry_price'],
+                    'exit_price' => $exitPrice,
+                    'gross_pnl' => $grossPnl,
+                    'charges' => $totalCharges,
+                    'net_pnl' => $netPnl,
+                    'exit_reason' => $isGapSl ? 'STOP_LOSS' : 'STRATEGY_SELL',
+                ];
+                $openPos = null;
+            } elseif ($openPos === null && $pendingEntry !== null) {
+                $sig = $pendingEntry;
+                $pendingEntry = null;
+
+                if ($isIntradayClockEnforced && $barTimeHi >= $entryCutoffTime && $barTimeHi <= '15:35') {
+                    $diagnostics['rejected_execution']++;
+                } elseif ($sig['stop_loss_price'] === null || $sig['stop_loss_price'] >= $bar['open']) {
+                    // Opening price gapped below planned stop-loss: reject entry safely.
+                    $diagnostics['rejected_execution']++;
+                } else {
+                    $sizing = $this->riskService->calculateSafeQuantityFromState(
+                        lotSize: max(1, (int) $instrument->lot_size),
+                        style: $style,
+                        orderType: OrderType::Market,
+                        referencePrice: (float) $bar['open'],
+                        stopLossPrice: (float) $sig['stop_loss_price'],
+                        limitPrice: null,
+                        targetPrice: $sig['target_price'] !== null ? (float) $sig['target_price'] : null,
+                        availableCash: $cash,
+                        equity: $cash,
+                        dailyStartEquity: $dailyStartEquity,
+                        dailyRealisedPnl: $dailyRealisedPnl,
+                        unrealisedPnl: 0.0,
+                        riskPerTradePct: $riskPct,
+                        maxDailyLossPct: $maxDailyLossPct,
+                        maxAggregateRiskPct: $maxAggregateRiskPct,
+                    );
+
+                    $qty = $sizing['quantity'];
+                    if ($qty > 0 && $sizing['evaluation'] !== null) {
+                        $execSim = $sizing['evaluation']['exec_sim'];
+                        $buyCharges = $sizing['evaluation']['charges_preview'];
+
+                        $cash = DecimalMath::sub($cash, $buyCharges['net_value']);
+                        $openPos = [
+                            'qty' => $qty,
+                            'entry_price' => $execSim['executed_price'],
+                            'entry_charges' => $buyCharges['total_charges'],
+                            'stop_loss' => (float) $sig['stop_loss_price'],
+                            'target' => $sig['target_price'] !== null ? (float) $sig['target_price'] : null,
+                            'entered_at' => $bar['candle_time'],
+                            'entry_day' => $barDay,
+                        ];
+                    } else {
+                        match ($sizing['failure_category']) {
+                            'QUANTITY_ZERO' => $diagnostics['rejected_zero_quantity']++,
+                            'INSUFFICIENT_CAPITAL' => $diagnostics['rejected_insufficient_capital']++,
+                            'RISK_LIMIT_EXCEEDED' => $diagnostics['rejected_risk_limits']++,
+                            default => $diagnostics['rejected_execution']++,
+                        };
+                    }
+                }
+            }
+
+            // 2. Manage open position against current bar OHLC (conservative SL-before-target, gap-down aware, intraday 15:15 square-off).
             if ($openPos !== null) {
                 $exitPrice = null;
                 $exitReason = null;
 
-                if ($bar['low'] <= $openPos['stop_loss']) {
+                if ($isIntradayClockEnforced && $openPos['entry_day'] !== $barDay) {
                     $exitPrice = $this->chargesService->simulateExecutionPrice(
                         OrderSide::Sell,
                         OrderType::Market,
-                        $openPos['stop_loss'],
+                        $bar['open'],
+                        $openPos['qty']
+                    )['executed_price'];
+                    $exitReason = 'INTRADAY_SQUAREOFF';
+                } elseif ($bar['low'] <= $openPos['stop_loss']) {
+                    // Gap-down awareness: if open breached stop-loss, fill at worse open rather than idealized stop level.
+                    $slTriggerRef = $bar['open'] <= $openPos['stop_loss'] ? $bar['open'] : $openPos['stop_loss'];
+                    $exitPrice = $this->chargesService->simulateExecutionPrice(
+                        OrderSide::Sell,
+                        OrderType::Market,
+                        $slTriggerRef,
                         $openPos['qty']
                     )['executed_price'];
                     $exitReason = 'STOP_LOSS';
                 } elseif ($openPos['target'] !== null && $bar['high'] >= $openPos['target']) {
                     $exitPrice = $openPos['target'];
                     $exitReason = 'TARGET';
+                } elseif ($isIntradayClockEnforced && $barTimeHi >= $squareOffTime && $barTimeHi <= '15:35') {
+                    $exitPrice = $this->chargesService->simulateExecutionPrice(
+                        OrderSide::Sell,
+                        OrderType::Market,
+                        $bar['close'],
+                        $openPos['qty']
+                    )['executed_price'];
+                    $exitReason = 'INTRADAY_SQUAREOFF';
+                } elseif ($i === $loopEnd - 1) {
+                    $exitPrice = $this->chargesService->simulateExecutionPrice(
+                        OrderSide::Sell,
+                        OrderType::Market,
+                        $bar['close'],
+                        $openPos['qty']
+                    )['executed_price'];
+                    $exitReason = 'END_OF_BACKTEST';
                 } else {
-                    $signal = $this->signalEvaluator->evaluateAtIndex($strategy, $candles, $indicators, $i);
+                    $signal = $this->signalEvaluator->evaluateAtIndex($effectiveStrategy, $candles, $indicators, $i);
                     if ($signal['action'] === 'SELL') {
                         $diagnostics['sell_signals']++;
-                    }
-                    if ($signal['action'] === 'SELL' || $i === $loopEnd - 1) {
-                        $exitPrice = $this->chargesService->simulateExecutionPrice(
-                            OrderSide::Sell,
-                            OrderType::Market,
-                            $bar['close'],
-                            $openPos['qty']
-                        )['executed_price'];
-                        $exitReason = $i === $loopEnd - 1 ? 'END_OF_BACKTEST' : 'STRATEGY_SELL';
+                        $pendingExit = true;
                     }
                 }
 
@@ -272,62 +435,24 @@ class BacktestService
                     ];
 
                     $openPos = null;
+                    $pendingExit = false;
                 }
             } elseif ($i < $loopEnd - 1) {
-                $signal = $this->signalEvaluator->evaluateAtIndex($strategy, $candles, $indicators, $i);
-
-                if ($signal['action'] === 'BUY') {
-                    $diagnostics['buy_signals']++;
-
-                    if ($signal['stop_loss_price'] === null || $signal['stop_loss_price'] >= $bar['close']) {
-                        $diagnostics['rejected_execution']++;
-                    } else {
-                        $sizing = $this->riskService->calculateSafeQuantityFromState(
-                            lotSize: max(1, (int) $instrument->lot_size),
-                            style: $style,
-                            orderType: OrderType::Market,
-                            referencePrice: (float) $bar['close'],
-                            stopLossPrice: (float) $signal['stop_loss_price'],
-                            limitPrice: null,
-                            targetPrice: $signal['target_price'] !== null ? (float) $signal['target_price'] : null,
-                            availableCash: $cash,
-                            equity: $cash,
-                            dailyStartEquity: $dailyStartEquity,
-                            dailyRealisedPnl: $dailyRealisedPnl,
-                            unrealisedPnl: 0.0,
-                            riskPerTradePct: $riskPct,
-                            maxDailyLossPct: $maxDailyLossPct,
-                            maxAggregateRiskPct: $maxAggregateRiskPct,
-                        );
-
-                        $qty = $sizing['quantity'];
-                        if ($qty > 0 && $sizing['evaluation'] !== null) {
-                            $execSim = $sizing['evaluation']['exec_sim'];
-                            $buyCharges = $sizing['evaluation']['charges_preview'];
-
-                            $cash = DecimalMath::sub($cash, $buyCharges['net_value']);
-                            $openPos = [
-                                'qty' => $qty,
-                                'entry_price' => $execSim['executed_price'],
-                                'entry_charges' => $buyCharges['total_charges'],
-                                'stop_loss' => (float) $signal['stop_loss_price'],
-                                'target' => $signal['target_price'] !== null ? (float) $signal['target_price'] : null,
-                                'entered_at' => $bar['candle_time'],
-                            ];
-                        } else {
-                            match ($sizing['failure_category']) {
-                                'QUANTITY_ZERO' => $diagnostics['rejected_zero_quantity']++,
-                                'INSUFFICIENT_CAPITAL' => $diagnostics['rejected_insufficient_capital']++,
-                                'RISK_LIMIT_EXCEEDED' => $diagnostics['rejected_risk_limits']++,
-                                default => $diagnostics['rejected_execution']++,
-                            };
-                        }
-                    }
-                } elseif ($signal['action'] === 'SELL') {
-                    $diagnostics['sell_signals']++;
+                // Evaluate strategy strictly on bar close to schedule entry at NEXT bar open (zero look-ahead bias).
+                if ($isIntradayClockEnforced && $barTimeHi >= $entryCutoffTime && $barTimeHi <= '15:35') {
                     $diagnostics['rejected_strategy_conditions']++;
                 } else {
-                    $diagnostics['rejected_strategy_conditions']++;
+                    $signal = $this->signalEvaluator->evaluateAtIndex($effectiveStrategy, $candles, $indicators, $i);
+
+                    if ($signal['action'] === 'BUY') {
+                        $diagnostics['buy_signals']++;
+                        $pendingEntry = $signal;
+                    } elseif ($signal['action'] === 'SELL') {
+                        $diagnostics['sell_signals']++;
+                        $diagnostics['rejected_strategy_conditions']++;
+                    } else {
+                        $diagnostics['rejected_strategy_conditions']++;
+                    }
                 }
             }
 
@@ -359,18 +484,19 @@ class BacktestService
             ? $this->performanceMath->expectancy($tradePnls)
             : ['expectancy_amount' => 0.0];
 
+        $periodsPerYear = $this->performanceMath->periodsPerYearForTimeframe($timeframe);
         $sharpeValue = 0.0;
-        $sortinoValue = 0.0;
+        $sortinoValue = null;
         if (count($periodReturns) >= 2) {
             try {
-                $sharpeValue = $this->performanceMath->sharpeRatio($periodReturns)['annualized_sharpe'];
+                $sharpeValue = $this->performanceMath->sharpeRatio($periodReturns, 0.0, $periodsPerYear)['annualized_sharpe'];
             } catch (InvalidArgumentException) {
                 $sharpeValue = 0.0;
             }
             try {
-                $sortinoValue = $this->performanceMath->sortinoRatio($periodReturns)['annualized_sortino'];
+                $sortinoValue = $this->performanceMath->sortinoRatio($periodReturns, 0.0, $periodsPerYear)['annualized_sortino'];
             } catch (InvalidArgumentException) {
-                $sortinoValue = 0.0;
+                $sortinoValue = null;
             }
         }
 
@@ -387,7 +513,7 @@ class BacktestService
             'final_capital' => $finalCapital,
             'total_trades' => count($trades),
             'win_rate' => $winRateData['win_rate_pct'],
-            'profit_factor' => $pfData['profit_factor'] ?? ($pfData['gross_profit'] > 0 ? 99.99 : 0.0),
+            'profit_factor' => $pfData['profit_factor'],
             'max_drawdown_pct' => $mddData['max_drawdown_pct'],
             'sharpe_ratio' => $sharpeValue,
             'expectancy' => $expectancyData['expectancy_amount'],
@@ -395,9 +521,13 @@ class BacktestService
             'metrics_json' => [
                 'gross_profit' => $pfData['gross_profit'],
                 'gross_loss' => $pfData['gross_loss'],
+                'profit_factor' => $pfData['profit_factor'],
                 'max_drawdown_amount' => $mddData['max_drawdown_amount'],
+                'annualization_periods' => $periodsPerYear,
                 'annualized_sortino' => $sortinoValue,
                 'is_demo_candles' => $isDemoCandles,
+                'effective_trading_style' => $style->value,
+                'trades' => $trades,
                 'trades_sample' => array_slice($trades, -20),
                 'resolved_parameters' => $resolvedParams,
                 'diagnostics' => $diagnostics,

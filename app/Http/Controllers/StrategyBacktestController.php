@@ -5,9 +5,11 @@ namespace App\Http\Controllers;
 use App\Enums\TradingStyle;
 use App\Models\BacktestResult;
 use App\Models\Instrument;
+use App\Models\MarketCandle;
 use App\Models\TradingStrategy;
 use App\Models\UserStrategySetting;
 use App\Services\Backtesting\BacktestService;
+use App\Services\MarketData\MarketDataAccessService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Strategy\StrategySignalEvaluator;
 use App\Services\Trading\AutomatedTradingService;
@@ -65,9 +67,13 @@ class StrategyBacktestController extends Controller
             ->get();
 
         $selectedBacktestId = (int) $request->query('backtest_id', (string) ($backtests->first()?->id ?? 0));
-        $selectedBacktest = $backtests->firstWhere('id', $selectedBacktestId);
-        if ($selectedBacktest === null && $selectedBacktestId > 0) {
-            abort(403);
+        $selectedBacktest = $selectedBacktestId > 0
+            ? BacktestResult::query()->with(['strategy', 'instrument'])->find($selectedBacktestId)
+            : null;
+        if ($selectedBacktest !== null) {
+            Gate::authorize('view', $selectedBacktest);
+        } elseif ($selectedBacktestId > 0) {
+            abort(404);
         }
         $selectedBacktest ??= $backtests->first();
 
@@ -173,6 +179,7 @@ class StrategyBacktestController extends Controller
         Request $request,
         BacktestService $backtestService,
         VirtualPortfolioService $portfolioService,
+        MarketDataAccessService $accessService,
     ): RedirectResponse {
         $validated = $request->validate([
             'strategy_id' => ['required', 'integer', 'exists:trading_strategies,id'],
@@ -186,9 +193,21 @@ class StrategyBacktestController extends Controller
         $strategy = TradingStrategy::query()->findOrFail((int) $validated['strategy_id']);
         $instrument = Instrument::query()->findOrFail((int) $validated['instrument_id']);
 
-        $onlyDemo = strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'LIVE_MARKET_PAPER'
-            ? false
-            : (bool) $instrument->is_demo_data;
+        $isOwner = $accessService->isAuthorizedOwner($user);
+        $mode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+
+        if (! $isOwner) {
+            if ($mode === 'LIVE_MARKET_PAPER') {
+                abort(403, $accessService->denialReason());
+            }
+            if (! $instrument->is_demo_data && MarketCandle::query()->where('instrument_id', $instrument->id)->where('is_demo', false)->exists()) {
+                abort(403, $accessService->denialReason());
+            }
+        }
+
+        $onlyDemo = ! $isOwner
+            ? true
+            : ($mode === 'LIVE_MARKET_PAPER' ? false : (bool) $instrument->is_demo_data);
 
         try {
             $result = $backtestService->run(

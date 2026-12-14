@@ -27,6 +27,7 @@ class MarketDataController extends Controller
             'instrument_id' => ['required', 'integer', 'exists:instruments,id'],
             'timeframe' => ['nullable', 'string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
             'limit' => ['nullable', 'integer', 'min:20', 'max:300'],
+            'portfolio_id' => ['nullable', 'integer'],
         ]);
 
         $instrument = Instrument::query()->findOrFail((int) $validated['instrument_id']);
@@ -34,7 +35,8 @@ class MarketDataController extends Controller
         $limit = (int) ($validated['limit'] ?? 90);
         $user = Auth::user();
         $isOwner = $accessService->isAuthorizedOwner($user);
-        $portfolio = $user !== null ? $portfolioService->getOrCreateDefaultPortfolio($user) : null;
+        $requestedPortfolioId = isset($validated['portfolio_id']) ? (int) $validated['portfolio_id'] : null;
+        $portfolio = $user !== null ? $portfolioService->resolveForUser($user, $requestedPortfolioId) : null;
 
         if (! $isOwner) {
             if ($portfolio?->data_mode === 'LIVE_MARKET_PAPER' || $request->boolean('only_live')) {
@@ -48,19 +50,20 @@ class MarketDataController extends Controller
             // Force strict DEMO-only view for non-owner accounts so personal Upstox data never leaks.
             $onlyDemo = true;
         } else {
-            if ($portfolio?->data_mode === 'LIVE_MARKET_PAPER' || $request->boolean('only_live')) {
+            $mode = strtoupper((string) ($portfolio?->data_mode ?: 'DEMO'));
+            if ($mode === 'LIVE_MARKET_PAPER' || $request->boolean('only_live')) {
                 $onlyDemo = false;
             } elseif ($request->boolean('only_demo')) {
                 $onlyDemo = true;
             } else {
-                // Authorized owner sees verified genuine completed candles when stored for this instrument/timeframe, without mixing demo bars.
+                // Authorized owner views genuine bars when stored unless strict demo requested.
                 $hasGenuine = MarketCandle::query()
                     ->where('instrument_id', $instrument->id)
                     ->where('timeframe', $timeframe)
                     ->where('is_demo', false)
                     ->where('is_completed', true)
                     ->exists();
-                $onlyDemo = $hasGenuine ? false : null;
+                $onlyDemo = ($mode === 'DEMO' && ! $hasGenuine) ? true : ($hasGenuine ? false : null);
             }
         }
 

@@ -517,6 +517,7 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
                         'ok' => false,
                         'rejection_code' => $failure['rejection_code'],
                         'error' => $failure['error'],
+                        'rate_limit' => $failure['rate_limit'] ?? null,
                         'quotes' => [],
                     ];
                 }
@@ -600,11 +601,12 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
             }
 
             $first = reset($data);
+            $exchTs = $this->parseProviderTimestamp(is_array($first) ? ($first['ltt'] ?? $first['timestamp'] ?? null) : null);
 
             return [
                 'ok' => true,
-                'last_price' => isset($first['last_price']) ? (float) $first['last_price'] : null,
-                'exchange_timestamp' => Carbon::now('Asia/Kolkata')->toIso8601String(),
+                'last_price' => is_array($first) && isset($first['last_price']) ? (float) $first['last_price'] : null,
+                'exchange_timestamp' => $exchTs?->toIso8601String(),
                 'rejection_code' => null,
                 'error' => null,
             ];
@@ -654,51 +656,81 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
         $this->assertTrustedHost($baseUrl);
 
         $tz = 'Asia/Kolkata';
-        $fromDate = $from->copy()->timezone($tz)->format('Y-m-d');
-        $toDate = $to->copy()->timezone($tz)->format('Y-m-d');
+        $fromIst = $from->copy()->timezone($tz)->startOfDay();
+        $toIst = $to->copy()->timezone($tz);
+        if ($toIst->lt($fromIst)) {
+            $toIst = $fromIst->copy();
+        }
+
+        $maxChunkDays = match ($timeframe) {
+            '1m' => 5,
+            '5m' => 15,
+            '15m' => 30,
+            '1h' => 90,
+            default => 365,
+        };
+
         $useV3 = (bool) config('trading.market_data.upstox.use_v3_endpoints', true);
-        $v3Url = sprintf(
-            '%s/v3/historical-candle/%s/%s/%s/%s/%s',
-            $baseUrl,
-            rawurlencode($providerInstrumentId),
-            $v3Map['unit'],
-            $v3Map['interval'],
-            $toDate,
-            $fromDate
-        );
-        $v2Url = sprintf(
-            '%s/v2/historical-candle/%s/%s/%s/%s',
-            $baseUrl,
-            rawurlencode($providerInstrumentId),
-            $v2Interval,
-            $toDate,
-            $fromDate
-        );
+        $normalizedByTime = [];
+        $nowIst = Carbon::now($tz);
+        $lastRateLimit = null;
 
         try {
-            $resp = $this->getWithRetry($useV3 ? $v3Url : $v2Url, $token);
-            if ($useV3 && in_array($resp->status(), [404, 410], true)) {
-                $resp = $this->getWithRetry($v2Url, $token);
-            }
+            $cursorFrom = $fromIst->copy();
+            $toDate = $toIst->format('Y-m-d');
 
-            $failure = $this->mapHttpFailure($resp);
-            if ($failure !== null) {
-                return [
-                    'ok' => false,
-                    'rejection_code' => $failure['rejection_code'],
-                    'error' => $failure['error'],
-                    'candles' => [],
-                ];
-            }
+            while ($cursorFrom->lte($toIst)) {
+                $cursorTo = $cursorFrom->copy()->addDays($maxChunkDays - 1)->endOfDay();
+                if ($cursorTo->gt($toIst)) {
+                    $cursorTo = $toIst->copy();
+                }
 
-            $rawCandles = $resp->json('data.candles');
-            if (! is_array($rawCandles)) {
-                return ['ok' => false, 'rejection_code' => 'INVALID_MARKET_DATA', 'error' => 'Malformed historical candle structure.', 'candles' => []];
-            }
+                $chunkFromDate = $cursorFrom->format('Y-m-d');
+                $chunkToDate = $cursorTo->format('Y-m-d');
 
-            $normalizedByTime = [];
-            $nowIst = Carbon::now($tz);
-            $this->normalizeCandleRows($rawCandles, $timeframe, $v3Map['minutes'], $tz, $nowIst, $normalizedByTime);
+                $v3Url = sprintf(
+                    '%s/v3/historical-candle/%s/%s/%s/%s/%s',
+                    $baseUrl,
+                    rawurlencode($providerInstrumentId),
+                    $v3Map['unit'],
+                    $v3Map['interval'],
+                    $chunkToDate,
+                    $chunkFromDate
+                );
+                $v2Url = sprintf(
+                    '%s/v2/historical-candle/%s/%s/%s/%s',
+                    $baseUrl,
+                    rawurlencode($providerInstrumentId),
+                    $v2Interval,
+                    $chunkToDate,
+                    $chunkFromDate
+                );
+
+                $resp = $this->getWithRetry($useV3 ? $v3Url : $v2Url, $token);
+                if ($useV3 && in_array($resp->status(), [404, 410], true)) {
+                    $resp = $this->getWithRetry($v2Url, $token);
+                }
+
+                $lastRateLimit = $this->extractRateLimitMeta($resp) ?? $lastRateLimit;
+                $failure = $this->mapHttpFailure($resp);
+                if ($failure !== null) {
+                    return [
+                        'ok' => false,
+                        'rejection_code' => $failure['rejection_code'],
+                        'error' => $failure['error'],
+                        'rate_limit' => $failure['rate_limit'] ?? $lastRateLimit,
+                        'candles' => [],
+                    ];
+                }
+
+                $rawCandles = $resp->json('data.candles');
+                if (! is_array($rawCandles)) {
+                    return ['ok' => false, 'rejection_code' => 'INVALID_MARKET_DATA', 'error' => 'Malformed historical candle structure.', 'rate_limit' => $lastRateLimit, 'candles' => []];
+                }
+
+                $this->normalizeCandleRows($rawCandles, $timeframe, $v3Map['minutes'], $tz, $nowIst, $normalizedByTime);
+                $cursorFrom = $cursorTo->copy()->addDay()->startOfDay();
+            }
 
             // Supplement current-session intraday completed bars when requested date reaches today.
             $todayIst = $nowIst->format('Y-m-d');
@@ -718,12 +750,19 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
 
             ksort($normalizedByTime);
 
-            return ['ok' => true, 'rejection_code' => null, 'error' => null, 'candles' => array_values($normalizedByTime)];
+            return [
+                'ok' => true,
+                'rejection_code' => null,
+                'error' => null,
+                'rate_limit' => $lastRateLimit,
+                'candles' => array_values($normalizedByTime),
+            ];
         } catch (Throwable $e) {
             return [
                 'ok' => false,
                 'rejection_code' => 'PROVIDER_DISCONNECTED',
                 'error' => 'Upstox historical candle error: '.$e->getMessage(),
+                'rate_limit' => $lastRateLimit,
                 'candles' => [],
             ];
         }
@@ -875,7 +914,7 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
                 'close' => (float) $bar[4],
                 'volume' => max(0, (int) $bar[5]),
                 'is_completed' => $endDt->lessThanOrEqualTo($nowIst),
-                'is_adjusted' => true,
+                'is_adjusted' => false,
                 'adjustment_factor' => null,
             ];
         }
@@ -926,7 +965,7 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
     }
 
     /**
-     * @return array{rejection_code: string, error: string}|null
+     * @return array{rejection_code: string, error: string, rate_limit?: ?array<string, mixed>}|null
      */
     private function mapHttpFailure(Response $resp): ?array
     {
@@ -937,9 +976,43 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
         return match ($resp->status()) {
             401 => ['rejection_code' => 'TOKEN_EXPIRED', 'error' => 'Upstox token invalid or expired (HTTP 401).'],
             403 => ['rejection_code' => 'DATA_ENTITLEMENT_REQUIRED', 'error' => 'Upstox account lacks required data entitlement (HTTP 403).'],
-            429 => ['rejection_code' => 'RATE_LIMIT_EXCEEDED', 'error' => 'Upstox API rate limit exceeded (HTTP 429).'],
+            429 => [
+                'rejection_code' => 'RATE_LIMIT_EXCEEDED',
+                'error' => 'Upstox API rate limit exceeded (HTTP 429).',
+                'rate_limit' => $this->extractRateLimitMeta($resp),
+            ],
             default => ['rejection_code' => 'PROVIDER_DISCONNECTED', 'error' => sprintf('Upstox API returned HTTP %d.', $resp->status())],
         };
+    }
+
+    /**
+     * @return array{remaining: ?int, reset_after_seconds: ?int}|null
+     */
+    private function extractRateLimitMeta(Response $resp): ?array
+    {
+        $remainingRaw = $resp->header('X-RateLimit-Remaining');
+        $retryAfterRaw = $resp->header('Retry-After');
+        $resetRaw = $resp->header('X-RateLimit-Reset');
+
+        if ($remainingRaw === '' && $retryAfterRaw === '' && $resetRaw === '') {
+            return null;
+        }
+
+        $remaining = is_numeric($remainingRaw) ? (int) $remainingRaw : null;
+        $retryAfter = null;
+        if (is_numeric($retryAfterRaw)) {
+            $retryAfter = max(5, min(300, (int) $retryAfterRaw));
+        } elseif (is_numeric($resetRaw)) {
+            $resetVal = (int) $resetRaw;
+            $retryAfter = $resetVal > 1000000000
+                ? max(5, min(300, $resetVal - time()))
+                : max(5, min(300, $resetVal));
+        }
+
+        return [
+            'remaining' => $remaining,
+            'reset_after_seconds' => $retryAfter,
+        ];
     }
 
     private function assertTrustedHost(string $url): void

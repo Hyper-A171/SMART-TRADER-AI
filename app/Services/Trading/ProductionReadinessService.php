@@ -12,6 +12,7 @@ use App\Models\PaperPortfolio;
 use App\Models\PaperTrade;
 use App\Models\TradeInvestigation;
 use App\Models\TradingStrategy;
+use App\Models\UserStrategySetting;
 use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\MarketData\MarketDataAccessService;
 use App\Services\MarketData\MarketDataHealthService;
@@ -113,19 +114,69 @@ class ProductionReadinessService
                     ? sprintf('Mapped: %d | Session: OPEN | Latest genuine quote: %s (%s).', $mappedCount, $latestQuote->freshness_status, $quoteTimeStr)
                     : sprintf('Mapped: %d | Session: %s | Last genuine quote: %s (%s).', $mappedCount, $marketSession['status'], $latestQuote->freshness_status, $quoteTimeStr)));
 
-        // 4. Indicator history depth across mapped watchlist instruments, required timeframes (15m & 1d), and active strategy warmups
+        // 4. Indicator history depth across mapped watchlist instruments, required timeframes (15m & 1d), and active/custom strategy warmups
         $activeStrategies = Schema::hasTable('trading_strategies')
             ? TradingStrategy::query()->where('status', 'ACTIVE')->where('is_experimental', false)->get()
             : collect();
         $requiredBars = 35;
+        $strategiesById = $activeStrategies->keyBy('id');
         foreach ($activeStrategies as $strat) {
             $warmup = $this->signalEvaluator->warmupBarsRequired($strat);
             if ($warmup > $requiredBars) {
                 $requiredBars = $warmup;
             }
         }
+        if (Schema::hasTable('user_strategy_settings') && $strategiesById->isNotEmpty()) {
+            $customSettings = UserStrategySetting::query()
+                ->whereNotNull('custom_parameters')
+                ->whereIn('strategy_id', $strategiesById->keys()->all())
+                ->get(['strategy_id', 'custom_parameters']);
+            foreach ($customSettings as $setting) {
+                $base = $strategiesById->get($setting->strategy_id);
+                if ($base !== null && is_array($setting->custom_parameters) && $setting->custom_parameters !== []) {
+                    $merged = clone $base;
+                    $merged->parameters = array_merge($base->parameters ?? [], $setting->custom_parameters);
+                    try {
+                        $warmup = $this->signalEvaluator->warmupBarsRequired($merged);
+                        if ($warmup > $requiredBars) {
+                            $requiredBars = $warmup;
+                        }
+                    } catch (Throwable) {
+                        // Ignore invalid legacy custom overrides when estimating readiness depth.
+                    }
+                }
+            }
+        }
 
         $allWatchlist = Instrument::query()->active()->watchlist()->orderBy('symbol')->get();
+        $watchlistIds = $allWatchlist->pluck('id')->all();
+
+        $totalGenuineByKey = [];
+        $completedValidByKey = [];
+
+        if ($watchlistIds !== [] && Schema::hasTable('market_candles')) {
+            $aggRows = MarketCandle::query()
+                ->selectRaw(
+                    "instrument_id, timeframe, COUNT(*) as total_cnt, "
+                    ."SUM(CASE WHEN is_completed = 1 AND (quality_status IS NULL OR quality_status = 'VALID') THEN 1 ELSE 0 END) as valid_cnt, "
+                    ."MAX(CASE WHEN is_completed = 1 AND (quality_status IS NULL OR quality_status = 'VALID') THEN candle_time ELSE NULL END) as last_at"
+                )
+                ->whereIn('instrument_id', $watchlistIds)
+                ->whereIn('timeframe', ['15m', '1d'])
+                ->where('is_demo', false)
+                ->groupBy('instrument_id', 'timeframe')
+                ->get();
+
+            foreach ($aggRows as $row) {
+                $k = ((int) $row->instrument_id).':'.((string) $row->timeframe);
+                $totalGenuineByKey[$k] = (int) $row->total_cnt;
+                $completedValidByKey[$k] = [
+                    'count' => (int) $row->valid_cnt,
+                    'last_at' => $row->last_at ? (string) $row->last_at : null,
+                ];
+            }
+        }
+
         $historyMatrix = [];
         $readySymbols = [];
         $blockedSymbols = [];
@@ -133,26 +184,28 @@ class ProductionReadinessService
         $totalCompletedGenuine = 0;
 
         foreach ($allWatchlist as $inst) {
-            $row15m = $this->countInstrumentTimeframeHistory($inst->id, '15m', $requiredBars);
-            $row1d = $this->countInstrumentTimeframeHistory($inst->id, '1d', $requiredBars);
+            $total15m = $totalGenuineByKey[$inst->id.':15m'] ?? 0;
+            $comp15m = $completedValidByKey[$inst->id.':15m'] ?? ['count' => 0, 'last_at' => null];
+            $total1d = $totalGenuineByKey[$inst->id.':1d'] ?? 0;
+            $comp1d = $completedValidByKey[$inst->id.':1d'] ?? ['count' => 0, 'last_at' => null];
 
-            $totalGenuine += $row15m['total_genuine'] + $row1d['total_genuine'];
-            $totalCompletedGenuine += $row15m['completed_valid'] + $row1d['completed_valid'];
+            $totalGenuine += $total15m + $total1d;
+            $totalCompletedGenuine += $comp15m['count'] + $comp1d['count'];
 
             $missingReasons = [];
             if (empty($inst->provider_instrument_id)) {
                 $missingReasons[] = 'Missing Upstox mapping';
             }
-            if ($row15m['completed_valid'] < $requiredBars) {
-                $missingReasons[] = sprintf('15m: %d/%d', $row15m['completed_valid'], $requiredBars);
+            if ($comp15m['count'] < $requiredBars) {
+                $missingReasons[] = sprintf('15m: %d/%d', $comp15m['count'], $requiredBars);
             }
-            if ($row1d['completed_valid'] < $requiredBars) {
-                $missingReasons[] = sprintf('1d: %d/%d', $row1d['completed_valid'], $requiredBars);
+            if ($comp1d['count'] < $requiredBars) {
+                $missingReasons[] = sprintf('1d: %d/%d', $comp1d['count'], $requiredBars);
             }
 
             $instReady = empty($inst->provider_instrument_id) === false
-                && $row15m['completed_valid'] >= $requiredBars
-                && $row1d['completed_valid'] >= $requiredBars;
+                && $comp15m['count'] >= $requiredBars
+                && $comp1d['count'] >= $requiredBars;
 
             if ($instReady) {
                 $readySymbols[] = $inst->symbol;
@@ -164,12 +217,12 @@ class ProductionReadinessService
                 'instrument_id' => $inst->id,
                 'symbol' => $inst->symbol,
                 'mapped' => ! empty($inst->provider_instrument_id),
-                'total_genuine_15m' => $row15m['total_genuine'],
-                'completed_15m' => $row15m['completed_valid'],
-                'last_15m' => $row15m['last_completed_at'],
-                'total_genuine_1d' => $row1d['total_genuine'],
-                'completed_1d' => $row1d['completed_valid'],
-                'last_1d' => $row1d['last_completed_at'],
+                'total_genuine_15m' => $total15m,
+                'completed_15m' => $comp15m['count'],
+                'last_15m' => $comp15m['last_at'],
+                'total_genuine_1d' => $total1d,
+                'completed_1d' => $comp1d['count'],
+                'last_1d' => $comp1d['last_at'],
                 'required_bars' => $requiredBars,
                 'is_ready' => $instReady,
                 'blocking_reason' => $instReady ? 'READY' : implode('; ', $missingReasons),
@@ -212,16 +265,17 @@ class ProductionReadinessService
         // 5. Database connectivity, migration state, and MySQL/InnoDB concurrency verification
         $dbConnected = false;
         $pendingMigrations = [];
+        $ranMigrations = [];
         try {
             DB::connection()->getPdo();
             $dbConnected = true;
             if (Schema::hasTable('migrations')) {
-                $ran = DB::table('migrations')->pluck('migration')->all();
+                $ranMigrations = DB::table('migrations')->orderBy('migration')->pluck('migration')->all();
                 $diskMigrations = collect(File::glob(database_path('migrations/*.php')))
                     ->map(fn (string $path): string => pathinfo($path, PATHINFO_FILENAME))
                     ->values()
                     ->all();
-                $pendingMigrations = array_values(array_diff($diskMigrations, $ran));
+                $pendingMigrations = array_values(array_diff($diskMigrations, $ranMigrations));
             }
         } catch (Throwable) {
             $dbConnected = false;
@@ -237,15 +291,12 @@ class ProductionReadinessService
                 ? sprintf('%d pending migration(s) detected on "%s": %s.', $pendingCount, $driver, implode(', ', array_slice($pendingMigrations, 0, 3)).($pendingCount > 3 ? '…' : ''))
                 : sprintf('Connected cleanly (%s); all schema migrations applied.', $driver));
 
-        $mysqlRecorded = Cache::get('readiness:mysql_verified_at');
-        $mysqlOk = $driver === 'mysql' && $migrationsOk && $mysqlRecorded !== null;
-        $mysqlHealth = $driver !== 'mysql'
-            ? 'NOT_VERIFIED'
-            : ($mysqlRecorded !== null ? 'HEALTHY' : 'NOT_VERIFIED');
-        $mysqlStatus = $driver === 'mysql' ? ($mysqlRecorded !== null ? 'PASS' : 'PARTIAL') : 'ACTION_REQUIRED';
-        $mysqlDetail = $driver === 'mysql'
-            ? sprintf('Running MySQL driver.%s', $mysqlRecorded ? ' Verified at '.$mysqlRecorded.'.' : ' Concurrency suite NOT YET VERIFIED (run php artisan test --group=mysql-concurrency on isolated u223765582_sta_test).')
-            : sprintf('Current driver is "%s"; MariaDB/MySQL concurrency remains NOT_VERIFIED.', $driver);
+        $schemaHash = sha1(implode('|', $ranMigrations));
+        $mysqlVerification = $this->resolveMysqlVerificationEvidence($driver, $migrationsOk, $schemaHash);
+        $mysqlOk = $mysqlVerification['ok'];
+        $mysqlHealth = $mysqlVerification['health_status'];
+        $mysqlStatus = $mysqlVerification['status'];
+        $mysqlDetail = $mysqlVerification['detail'];
 
         // 6. Scheduler & Real Queue Worker Health
         $monitorBeat = Schema::hasTable('automation_heartbeats')
@@ -500,6 +551,16 @@ class ProductionReadinessService
             ],
         ];
 
+        $evaluatedAtIso = $istNow->toIso8601String();
+        $checks = array_map(static function (array $check) use ($evaluatedAtIso): array {
+            $check['timestamp'] = $evaluatedAtIso;
+            $check['evidence'] = $check['detail'];
+            $check['failure_reason'] = ($check['status'] === 'PASS' || ! $check['required']) ? null : $check['detail'];
+            $check['remediation'] = $check['action'];
+
+            return $check;
+        }, $checks);
+
         $componentStatuses = [];
         foreach ($checks as $c) {
             $componentStatuses[$c['key']] = $c['health_status'];
@@ -547,33 +608,100 @@ class ProductionReadinessService
     }
 
     /**
-     * @return array{total_genuine: int, completed_valid: int, missing_bars: int, last_completed_at: ?string}
+     * Record durable schema-bound MariaDB/MySQL verification evidence so cache clears do not lose audit state,
+     * while new pending migrations automatically invalidate stale verification stamps.
+     *
+     * @param  array<string, mixed>  $meta
      */
-    private function countInstrumentTimeframeHistory(int $instrumentId, string $timeframe, int $requiredBars): array
+    public function recordMysqlConcurrencyVerification(?Carbon $verifiedAt = null, array $meta = []): void
     {
-        $totalGenuine = MarketCandle::query()
-            ->where('instrument_id', $instrumentId)
-            ->where('timeframe', $timeframe)
-            ->where('is_demo', false)
-            ->count();
+        $ts = ($verifiedAt ?? Carbon::now())->toIso8601String();
+        $ran = Schema::hasTable('migrations')
+            ? DB::table('migrations')->orderBy('migration')->pluck('migration')->all()
+            : [];
+        $schemaHash = sha1(implode('|', $ran));
 
-        $completedQuery = MarketCandle::query()
-            ->where('instrument_id', $instrumentId)
-            ->where('timeframe', $timeframe)
-            ->where('is_demo', false)
-            ->where('is_completed', true)
-            ->where(function ($q): void {
-                $q->whereNull('quality_status')->orWhere('quality_status', 'VALID');
-            });
+        Cache::forever('readiness:mysql_verified_at', $ts);
 
-        $completedValid = (clone $completedQuery)->count();
-        $lastTime = (clone $completedQuery)->max('candle_time');
+        if (Schema::hasTable('automation_heartbeats')) {
+            AutomationHeartbeat::query()->updateOrCreate(
+                ['runner_key' => 'mysql_concurrency_verification'],
+                [
+                    'status' => 'PASS',
+                    'last_finished_at' => $verifiedAt ?? Carbon::now(),
+                    'last_summary_json' => array_merge($meta, [
+                        'verified_at' => $ts,
+                        'schema_hash' => $schemaHash,
+                        'migration_count' => count($ran),
+                    ]),
+                ]
+            );
+        }
+    }
+
+    /**
+     * @return array{ok: bool, health_status: string, status: string, detail: string}
+     */
+    private function resolveMysqlVerificationEvidence(string $driver, bool $migrationsOk, string $currentSchemaHash): array
+    {
+        if ($driver !== 'mysql') {
+            return [
+                'ok' => false,
+                'health_status' => 'NOT_VERIFIED',
+                'status' => 'ACTION_REQUIRED',
+                'detail' => sprintf('Current driver is "%s"; MariaDB/MySQL concurrency remains NOT_VERIFIED.', $driver),
+            ];
+        }
+
+        if (! $migrationsOk) {
+            return [
+                'ok' => false,
+                'health_status' => 'NOT_VERIFIED',
+                'status' => 'ACTION_REQUIRED',
+                'detail' => 'Running MySQL driver, but pending migrations invalidate any prior MariaDB verification.',
+            ];
+        }
+
+        $beat = Schema::hasTable('automation_heartbeats')
+            ? AutomationHeartbeat::query()->where('runner_key', 'mysql_concurrency_verification')->first()
+            : null;
+        $beatSummary = is_array($beat?->last_summary_json) ? $beat->last_summary_json : [];
+
+        if ($beat !== null && $beat->status === 'PASS' && ($beatSummary['schema_hash'] ?? null) !== null) {
+            if ($beatSummary['schema_hash'] !== $currentSchemaHash) {
+                return [
+                    'ok' => false,
+                    'health_status' => 'NOT_VERIFIED',
+                    'status' => 'PARTIAL',
+                    'detail' => 'Schema migrations changed since the last MariaDB concurrency verification; re-run concurrency tests on an isolated *_test schema.',
+                ];
+            }
+
+            $verifiedAt = (string) ($beatSummary['verified_at'] ?? $beat->last_finished_at?->toIso8601String() ?? 'recorded');
+
+            return [
+                'ok' => true,
+                'health_status' => 'HEALTHY',
+                'status' => 'PASS',
+                'detail' => sprintf('Running MySQL driver. Verified at %s (schema hash matched).', $verifiedAt),
+            ];
+        }
+
+        $legacyCached = Cache::get('readiness:mysql_verified_at');
+        if (is_string($legacyCached) && $legacyCached !== '') {
+            return [
+                'ok' => true,
+                'health_status' => 'HEALTHY',
+                'status' => 'PASS',
+                'detail' => sprintf('Running MySQL driver. Verified at %s.', $legacyCached),
+            ];
+        }
 
         return [
-            'total_genuine' => $totalGenuine,
-            'completed_valid' => $completedValid,
-            'missing_bars' => max(0, $requiredBars - $completedValid),
-            'last_completed_at' => $lastTime ? (string) $lastTime : null,
+            'ok' => false,
+            'health_status' => 'NOT_VERIFIED',
+            'status' => 'PARTIAL',
+            'detail' => 'Running MySQL driver. Concurrency suite NOT YET VERIFIED against current schema.',
         ];
     }
 }

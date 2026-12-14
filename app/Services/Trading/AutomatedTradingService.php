@@ -220,6 +220,22 @@ class AutomatedTradingService
                 $allowedIds = array_map('intval', $userSetting->allowed_instrument_ids);
                 if (! in_array((int) $instrument->id, $allowedIds, true)) {
                     $reason = sprintf('Instrument %s excluded by user strategy watchlist scope.', $instrument->symbol);
+                    $this->logDecision(
+                        runUuid: $runUuid,
+                        portfolio: $portfolio,
+                        strategy: $strategy,
+                        instrument: $instrument,
+                        orderId: null,
+                        strategyVersion: $strategyVersion,
+                        executionMode: $dataMode,
+                        dataSource: null,
+                        timeframe: $timeframe,
+                        candleTime: null,
+                        durationMs: $this->elapsedMs($startedAt),
+                        decision: 'SKIPPED',
+                        rejectionCode: 'STRATEGY_NOT_ELIGIBLE',
+                        reason: $reason,
+                    );
 
                     return [
                         'status' => 'SKIPPED',
@@ -300,11 +316,29 @@ class AutomatedTradingService
 
         if ($enforceScheduleGates) {
             if (! $portfolio->automation_enabled) {
+                $reason = 'Portfolio autonomous runner is currently disabled.';
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: null,
+                    timeframe: $timeframe,
+                    candleTime: null,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'SKIPPED',
+                    rejectionCode: 'PAUSED',
+                    reason: $reason,
+                );
+
                 return [
                     'status' => 'SKIPPED',
                     'action' => 'HOLD',
                     'order_id' => null,
-                    'message' => 'Portfolio autonomous runner is currently disabled.',
+                    'message' => $reason,
                     'rejection_code' => 'PAUSED',
                 ];
             }
@@ -899,7 +933,31 @@ class AutomatedTradingService
             }
         }
 
+        $rejectionCode = null;
+        $decision = 'HOLD';
         $holdReason = implode('; ', $signal['reasons']);
+
+        if ($signal['action'] === 'BUY' && $openPosition !== null) {
+            $rejectionCode = 'POSITION_ALREADY_OPEN';
+            $holdReason = sprintf(
+                'BUY signal acknowledged for %s, but an open %s position (#%d qty %d) already exists; no duplicate entry placed. Signals: %s',
+                $instrument->symbol,
+                $style->value,
+                $openPosition->id,
+                (int) $openPosition->quantity,
+                $holdReason
+            );
+        } elseif ($signal['action'] === 'SELL' && $openPosition !== null && $openPosition->strategy_id !== null && $openPosition->strategy_id !== $strategy->id) {
+            $rejectionCode = 'STRATEGY_NOT_ELIGIBLE';
+            $holdReason = sprintf(
+                'SELL signal from %s skipped because open position #%d belongs to another strategy (#%d). Signals: %s',
+                $strategy->code,
+                $openPosition->id,
+                $openPosition->strategy_id,
+                $holdReason
+            );
+        }
+
         $this->logDecision(
             runUuid: $runUuid,
             portfolio: $portfolio,
@@ -912,8 +970,8 @@ class AutomatedTradingService
             timeframe: $timeframe,
             candleTime: $latestCandleTime,
             durationMs: $this->elapsedMs($startedAt),
-            decision: 'HOLD',
-            rejectionCode: null,
+            decision: $decision,
+            rejectionCode: $rejectionCode,
             reason: $holdReason,
             indicators: $indicatorPayload,
         );
@@ -923,6 +981,7 @@ class AutomatedTradingService
             'action' => $signal['action'],
             'order_id' => null,
             'message' => $holdReason,
+            'rejection_code' => $rejectionCode,
         ];
     }
 

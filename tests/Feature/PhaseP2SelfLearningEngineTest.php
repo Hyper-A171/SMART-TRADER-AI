@@ -481,11 +481,11 @@ class PhaseP2SelfLearningEngineTest extends TestCase
         $this->assertTrue(Schema::hasTable('learning_hypotheses'));
         $this->assertTrue(Schema::hasTable('strategy_performance_snapshots'));
 
-        Artisan::call('migrate:rollback', ['--step' => 1]);
+        Artisan::call('migrate:rollback', ['--path' => 'database/migrations/2026_01_09_000001_phase_p2_1_learning_integrity_and_dedup.php']);
         $this->assertFalse(Schema::hasColumn('learning_hypotheses', 'owner_scope_id'));
         $this->assertFalse(Schema::hasColumn('learning_alerts', 'owner_scope_id'));
 
-        Artisan::call('migrate:rollback', ['--step' => 1]);
+        Artisan::call('migrate:rollback', ['--path' => 'database/migrations/2026_01_08_000001_phase_p2_self_learning_architecture.php']);
         $this->assertFalse(Schema::hasTable('trade_investigations'));
         $this->assertFalse(Schema::hasTable('trade_learning_insights'));
         $this->assertFalse(Schema::hasTable('learning_hypotheses'));

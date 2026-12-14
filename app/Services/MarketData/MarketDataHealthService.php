@@ -60,6 +60,19 @@ class MarketDataHealthService
             ? MarketQuote::query()->where('provider_code', $code)->latest('received_at')->first()
             : null;
 
+        $maxQuoteAge = max(10, (int) config('trading.market_data.max_quote_age_seconds', 120));
+        $quoteReceivedFresh = $latestQuote !== null
+            && $latestQuote->received_at !== null
+            && $latestQuote->exchange_timestamp !== null
+            && $latestQuote->received_at->gte(Carbon::now()->subSeconds($maxQuoteAge));
+
+        $feedMode = match (true) {
+            $status !== 'CONNECTED' => 'DISCONNECTED',
+            $latestQuote === null => 'REST_POLLING',
+            ! $quoteReceivedFresh => 'STALE',
+            default => (string) $latestQuote->freshness_status,
+        };
+
         $qualityIssuesToday = Schema::hasTable('market_data_quality_logs')
             ? MarketDataQualityLog::query()->where('detected_at', '>=', Carbon::now()->startOfDay())->count()
             : 0;
@@ -82,7 +95,7 @@ class MarketDataHealthService
             'cooldown_until' => $conn?->cooldown_until?->toIso8601String(),
             'in_cooldown' => $inCooldown,
             'entitlement_status' => $conn?->entitlement_status ?? 'UNKNOWN',
-            'feed_mode' => $latestQuote?->freshness_status ?? ($status === 'CONNECTED' ? 'REST_POLLING' : 'DISCONNECTED'),
+            'feed_mode' => $feedMode,
             'last_synced_at' => $conn?->last_synced_at?->toIso8601String(),
             'last_quote_at' => $conn?->last_quote_at?->toIso8601String(),
             'last_completed_candle_at' => $conn?->last_completed_candle_at?->toIso8601String(),

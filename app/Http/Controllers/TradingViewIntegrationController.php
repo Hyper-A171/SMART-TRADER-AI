@@ -10,6 +10,7 @@ use App\Services\TradingView\TradingViewSignalCrossValidationService;
 use Carbon\Carbon;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
@@ -30,26 +31,33 @@ class TradingViewIntegrationController extends Controller
         $authMode = (string) ($creds['auth_mode'] ?? config('trading.webhook.auth_mode', 'NATIVE_SECRET'));
         $hasSecret = trim((string) config('trading.webhook.secret', '')) !== '' || trim((string) ($creds['webhook_secret'] ?? '')) !== '';
 
-        $events = TradingViewWebhookEvent::query()->latest('id')->paginate(15, ['*'], 'events_page')->withQueryString();
+        $isAdmin = $user->isAdmin();
+
+        $events = $isAdmin
+            ? TradingViewWebhookEvent::query()->latest('id')->paginate(15, ['*'], 'events_page')->withQueryString()
+            : new LengthAwarePaginator([], 0, 15, 1, ['path' => request()->url(), 'pageName' => 'events_page']);
+
         $signalsQuery = ExternalStrategySignal::query()->with(['instrument', 'strategy']);
-        if (! $user->isAdmin()) {
+        if (! $isAdmin) {
             $signalsQuery->where('user_id', $user->id);
         }
         $signals = $signalsQuery->latest('id')->paginate(15, ['*'], 'signals_page')->withQueryString();
 
         $counts = [
-            'accepted' => TradingViewWebhookEvent::query()->where('auth_status', 'ACCEPTED')->count(),
-            'rejected' => TradingViewWebhookEvent::query()->where('processing_status', 'REJECTED')->count(),
-            'duplicate' => TradingViewWebhookEvent::query()->where('processing_status', 'DUPLICATE')->count(),
+            'accepted' => $isAdmin ? TradingViewWebhookEvent::query()->where('auth_status', 'ACCEPTED')->count() : 0,
+            'rejected' => $isAdmin ? TradingViewWebhookEvent::query()->where('processing_status', 'REJECTED')->count() : 0,
+            'duplicate' => $isAdmin ? TradingViewWebhookEvent::query()->where('processing_status', 'DUPLICATE')->count() : 0,
             'agreed' => (clone $signalsQuery)->where('cross_validation_status', 'AGREED')->count(),
             'disagreed' => (clone $signalsQuery)->where('cross_validation_status', 'DISAGREED')->count(),
         ];
 
-        $lastEvent = TradingViewWebhookEvent::query()->latest('id')->first();
-        $lastError = TradingViewWebhookEvent::query()
-            ->where(fn ($q) => $q->whereNotNull('error_message')->orWhereNotNull('rejection_reason'))
-            ->latest('id')
-            ->first();
+        $lastEvent = $isAdmin ? TradingViewWebhookEvent::query()->latest('id')->first() : null;
+        $lastError = $isAdmin
+            ? TradingViewWebhookEvent::query()
+                ->where(fn ($q) => $q->whereNotNull('error_message')->orWhereNotNull('rejection_reason'))
+                ->latest('id')
+                ->first()
+            : null;
 
         $pinePath = base_path('docs/pinescript/ema_rsi_momentum_v6.pine');
         $pineScript = file_exists($pinePath) ? (string) file_get_contents($pinePath) : '';
@@ -84,7 +92,7 @@ class TradingViewIntegrationController extends Controller
         $conn = MarketDataProviderConnection::query()->firstOrNew(['provider_code' => 'tradingview_webhook']);
         $creds = is_array($conn->encrypted_credentials_json) ? $conn->encrypted_credentials_json : [];
 
-        $creds['shadow_mode'] = (bool) ($validated['shadow_mode'] ?? true);
+        $creds['shadow_mode'] = $request->boolean('shadow_mode');
         $creds['auth_mode'] = $validated['auth_mode'];
 
         $rotatedSecret = null;
@@ -97,18 +105,18 @@ class TradingViewIntegrationController extends Controller
 
         $conn->display_name = 'TradingView Alert Webhook';
         $conn->auth_mode = $validated['auth_mode'];
-        $conn->is_enabled = (bool) ($validated['is_enabled'] ?? false);
+        $conn->is_enabled = $request->boolean('is_enabled');
         $conn->connection_status = $conn->is_enabled ? 'CONNECTED' : 'DISABLED';
         $conn->encrypted_credentials_json = $creds;
         $conn->updated_by = Auth::id();
         $conn->save();
 
-        $msg = 'TradingView integration settings updated (shadow mode enforced by default).';
+        $redirect = back()->with('status', 'TradingView integration settings updated.');
         if ($rotatedSecret !== null) {
-            $msg .= ' New rotated secret generated — copy immediately from this one-time alert: '.$rotatedSecret;
+            $redirect->with('tv_rotated_secret', $rotatedSecret);
         }
 
-        return back()->with('status', $msg);
+        return $redirect;
     }
 
     public function sendTestWebhook(Request $request): RedirectResponse

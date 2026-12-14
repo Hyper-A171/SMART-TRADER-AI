@@ -17,6 +17,9 @@ class RunStrategyBacktestJob implements ShouldQueue
         public readonly int $instrumentId,
         public readonly string $timeframe = '1d',
         public readonly bool $outOfSampleOnly = false,
+        public readonly ?int $userId = null,
+        public readonly ?bool $onlyDemo = null,
+        public readonly ?string $dataMode = null,
     ) {}
 
     public function handle(BacktestService $backtestService): void
@@ -28,6 +31,14 @@ class RunStrategyBacktestJob implements ShouldQueue
             return;
         }
 
-        $backtestService->run($strategy, $instrument, $this->timeframe, outOfSampleOnly: $this->outOfSampleOnly);
+        $backtestService->run(
+            strategy: $strategy,
+            instrument: $instrument,
+            timeframe: $this->timeframe,
+            outOfSampleOnly: $this->outOfSampleOnly,
+            userId: $this->userId,
+            onlyDemo: $this->onlyDemo,
+            dataMode: $this->dataMode,
+        );
     }
 }

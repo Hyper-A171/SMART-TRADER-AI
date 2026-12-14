@@ -14,7 +14,7 @@
                     @csrf
                     <div class="mb-3">
                         <label for="email" class="form-label fw-semibold">Email</label>
-                        <input id="email" type="email" name="email" value="{{ old('email', 'trader@smarttrader.ai') }}"
+                        <input id="email" type="email" name="email" value="{{ old('email', app()->environment('local') ? 'trader@smarttrader.ai' : '') }}"
                                class="form-control" required autofocus>
                     </div>
                     <div class="mb-3">

@@ -104,7 +104,7 @@ class PhaseP21IntegrityAndValidationTest extends TestCase
                 'timeframe' => '15m',
                 'candle_time' => $tIst->format('Y-m-d H:i:s'),
                 'open' => 795.0,
-                'high' => 797.0,
+                'high' => 798.5 + ($j * 0.1),
                 'low' => 794.0,
                 'close' => 796.0 + ($j * 0.1),
                 'volume' => 80000,
@@ -119,7 +119,7 @@ class PhaseP21IntegrityAndValidationTest extends TestCase
                 'timeframe' => '15m',
                 'candle_time' => $ts,
                 'open' => 798.0,
-                'high' => 800.0,
+                'high' => 801.0 + ($k * 0.5),
                 'low' => 797.0,
                 'close' => 799.0 + ($k * 0.5),
                 'volume' => 90000,
@@ -681,7 +681,7 @@ class PhaseP21IntegrityAndValidationTest extends TestCase
             ->assertSessionHasErrors('experiment');
 
         $this->assertTrue(Schema::hasColumn('learning_hypotheses', 'owner_scope_id'));
-        Artisan::call('migrate:rollback', ['--step' => 1]);
+        Artisan::call('migrate:rollback', ['--path' => 'database/migrations/2026_01_09_000001_phase_p2_1_learning_integrity_and_dedup.php']);
         $this->assertFalse(Schema::hasColumn('learning_hypotheses', 'owner_scope_id'));
         Artisan::call('migrate');
         $this->assertTrue(Schema::hasColumn('learning_hypotheses', 'owner_scope_id'));

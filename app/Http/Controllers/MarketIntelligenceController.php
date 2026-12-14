@@ -25,13 +25,15 @@ class MarketIntelligenceController extends Controller
             'instrument_id' => ['required', 'integer', 'exists:instruments,id'],
             'timeframe' => ['nullable', 'string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
             'limit' => ['nullable', 'integer', 'min:30', 'max:300'],
+            'portfolio_id' => ['nullable', 'integer'],
         ]);
 
         $instrument = Instrument::query()->findOrFail((int) $validated['instrument_id']);
         $timeframe = $validated['timeframe'] ?? '1d';
         $limit = (int) ($validated['limit'] ?? 90);
         $user = Auth::user();
-        $portfolio = $user !== null ? $portfolioService->getOrCreateDefaultPortfolio($user) : null;
+        $portfolioId = isset($validated['portfolio_id']) ? (int) $validated['portfolio_id'] : null;
+        $portfolio = $user !== null ? $portfolioService->resolveForUser($user, $portfolioId) : null;
 
         if (! $accessService->isAuthorizedOwner($user)) {
             if ($portfolio?->data_mode === 'LIVE_MARKET_PAPER' || $request->boolean('only_live')) {
@@ -57,15 +59,23 @@ class MarketIntelligenceController extends Controller
         $validated = $request->validate([
             'instrument_id' => ['required', 'integer', 'exists:instruments,id'],
             'timeframe' => ['nullable', 'string', Rule::in(MarketDataService::SUPPORTED_TIMEFRAMES)],
+            'portfolio_id' => ['nullable', 'integer'],
         ]);
 
         $instrument = Instrument::query()->findOrFail((int) $validated['instrument_id']);
         $timeframe = $validated['timeframe'] ?? '1d';
         $user = Auth::user();
-        $portfolio = $user !== null ? $portfolioService->getOrCreateDefaultPortfolio($user) : null;
+        $portfolioId = isset($validated['portfolio_id']) ? (int) $validated['portfolio_id'] : null;
+        $portfolio = $user !== null ? $portfolioService->resolveForUser($user, $portfolioId) : null;
 
-        if (! $accessService->isAuthorizedOwner($user) && $portfolio?->data_mode === 'LIVE_MARKET_PAPER') {
-            return response()->json(['error' => $accessService->denialReason()], 403);
+        if (! $accessService->isAuthorizedOwner($user)) {
+            if ($portfolio?->data_mode === 'LIVE_MARKET_PAPER' || $request->boolean('only_live')) {
+                return response()->json(['error' => $accessService->denialReason()], 403);
+            }
+
+            if (! $instrument->is_demo_data && MarketCandle::query()->where('instrument_id', $instrument->id)->where('is_demo', false)->exists()) {
+                return response()->json(['error' => $accessService->denialReason()], 403);
+            }
         }
 
         $saved = $intelligenceService->persistSnapshot($instrument, $timeframe, $user, $portfolio);

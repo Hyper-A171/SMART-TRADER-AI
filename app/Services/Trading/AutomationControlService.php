@@ -131,6 +131,10 @@ class AutomationControlService
             throw new InvalidArgumentException('Paper-only safeguards forbid starting automation on non-paper portfolios.');
         }
 
+        if (! $this->isEnvironmentRunnerEnabled()) {
+            throw new InvalidArgumentException($this->environmentRunnerBlockedReason());
+        }
+
         if ($this->isGlobalEmergencyStopped() || $portfolio->emergency_stop_active) {
             throw new InvalidArgumentException('Emergency stop is active. Clear the emergency stop explicitly before starting automation.');
         }
@@ -154,6 +158,10 @@ class AutomationControlService
 
     public function resumeAutomation(PaperPortfolio $portfolio): PaperPortfolio
     {
+        if (! $this->isEnvironmentRunnerEnabled()) {
+            throw new InvalidArgumentException($this->environmentRunnerBlockedReason());
+        }
+
         if ($this->isGlobalEmergencyStopped() || $portfolio->emergency_stop_active) {
             throw new InvalidArgumentException('Cannot resume while Emergency Stop is active. Clear Emergency Stop explicitly first.');
         }
@@ -433,7 +441,8 @@ class AutomationControlService
         $buyCount = (clone $logsQuery)->where('decision', 'BUY')->count();
         $sellCount = (clone $logsQuery)->where('decision', 'SELL')->count();
         $holdCount = (clone $logsQuery)->where('decision', 'HOLD')->count();
-        $rejectedCount = (clone $logsQuery)->whereIn('decision', ['REJECTED', 'NO_TRADE'])->count();
+        $queuedCount = (clone $logsQuery)->where('decision', 'QUEUED_NEXT_SESSION')->count();
+        $rejectedCount = (clone $logsQuery)->whereIn('decision', ['REJECTED', 'NO_TRADE', 'BLOCKED'])->count();
         $executedCount = (clone $logsQuery)->whereNotNull('order_id')->count();
 
         $latestDataLog = AutomationLog::query()
@@ -460,8 +469,12 @@ class AutomationControlService
             && $schedulerBeat->last_finished_at !== null
             && $schedulerBeat->last_finished_at->lt(Carbon::now()->subMinutes(5));
 
+        $envRunnerEnabled = $this->isEnvironmentRunnerEnabled();
+        $envBlockedReason = $this->environmentRunnerBlockedReason();
+
         $agentStatus = match (true) {
             $globalEmergency || $portfolio->emergency_stop_active => 'EMERGENCY_STOP',
+            ! $envRunnerEnabled => 'DISABLED',
             $summary['daily_loss_halted'] => 'RISK_LIMIT_REACHED',
             $portfolio->automation_paused => 'PAUSED',
             ($latestDataLog?->rejection_code ?? null) === 'STALE_MARKET_DATA' => 'DATA_UNAVAILABLE',
@@ -479,12 +492,14 @@ class AutomationControlService
 
         $providerHealth = $this->healthService->getHealthSnapshot();
 
-        if (strtoupper((string) $portfolio->data_mode) === 'LIVE_MARKET_PAPER' && ! ($providerHealth['is_usable'] ?? false)) {
+        if ($envRunnerEnabled && strtoupper((string) $portfolio->data_mode) === 'LIVE_MARKET_PAPER' && ! ($providerHealth['is_usable'] ?? false)) {
             $agentStatus = 'DATA_UNAVAILABLE';
         }
 
         return [
             'agent_status' => $agentStatus,
+            'environment_runner_enabled' => $envRunnerEnabled,
+            'environment_blocked_reason' => $envBlockedReason !== '' ? $envBlockedReason : null,
             'provider_health' => $providerHealth,
             'automation_enabled' => (bool) $portfolio->automation_enabled,
             'automation_paused' => (bool) $portfolio->automation_paused,
@@ -508,6 +523,7 @@ class AutomationControlService
                 'buy_signals' => $buyCount,
                 'sell_signals' => $sellCount,
                 'hold_decisions' => $holdCount,
+                'queued_signals' => $queuedCount,
                 'rejected_signals' => $rejectedCount,
                 'executed_orders' => $executedCount,
                 'open_positions' => $summary['open_positions_count'],

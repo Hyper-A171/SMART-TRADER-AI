@@ -361,20 +361,68 @@ class MarketIntelligenceService
      */
     private function computeWatchlistBreadth(string $timeframe, ?bool $onlyDemo): array
     {
-        $watchlist = Instrument::query()->active()->watchlist()->limit(20)->get();
+        $watchlist = Instrument::query()->active()->watchlist()->limit(20)->get(['id']);
         $evaluated = 0;
         $advancing = 0;
         $declining = 0;
         $aboveSma20 = 0;
 
-        foreach ($watchlist as $stock) {
-            $bars = $this->marketDataService->getCandles($stock, $timeframe, 25, null, $onlyDemo);
-            if ($bars->count() < 2) {
+        if ($watchlist->isEmpty()) {
+            return [
+                'watchlist_evaluated' => 0,
+                'advancing' => 0,
+                'declining' => 0,
+                'above_sma20' => 0,
+                'breadth_ratio' => 0.0,
+            ];
+        }
+
+        $ids = $watchlist->pluck('id')->all();
+        $rows = MarketCandle::query()
+            ->whereIn('instrument_id', $ids)
+            ->where('timeframe', $timeframe)
+            ->when($onlyDemo === true, fn ($q) => $q->where('is_demo', true))
+            ->when($onlyDemo === false, fn ($q) => $q->where('is_demo', false))
+            ->orderBy('candle_time', 'asc')
+            ->get(['instrument_id', 'candle_time', 'close', 'source', 'is_demo']);
+
+        $sourcePriority = static function (string $source, bool $isDemo): int {
+            if ($source === 'upstox' || (! $isDemo && $source !== 'demo_simulated')) {
+                return 3;
+            }
+            if ($source === 'csv_upload') {
+                return 2;
+            }
+
+            return 1;
+        };
+
+        $byInstrument = [];
+        foreach ($rows as $row) {
+            $instId = (int) $row->instrument_id;
+            $timeKey = (string) $row->candle_time;
+            $prio = $sourcePriority((string) $row->source, (bool) $row->is_demo);
+
+            if (! isset($byInstrument[$instId][$timeKey]) || $prio > $byInstrument[$instId][$timeKey]['prio']) {
+                $byInstrument[$instId][$timeKey] = [
+                    'close' => (float) $row->close,
+                    'prio' => $prio,
+                ];
+            }
+        }
+
+        foreach ($ids as $instId) {
+            $series = array_values($byInstrument[(int) $instId] ?? []);
+            if (count($series) > 25) {
+                $series = array_slice($series, -25);
+            }
+
+            $cnt = count($series);
+            if ($cnt < 2) {
                 continue;
             }
 
-            $closes = $bars->pluck('close')->map(fn ($v): float => (float) $v)->all();
-            $cnt = count($closes);
+            $closes = array_column($series, 'close');
             $evaluated++;
 
             if ($closes[$cnt - 1] > $closes[$cnt - 2]) {

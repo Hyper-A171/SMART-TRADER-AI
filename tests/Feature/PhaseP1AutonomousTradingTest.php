@@ -128,7 +128,7 @@ class PhaseP1AutonomousTradingTest extends TestCase
 
         $this->assertSame('Asia/Kolkata', $scanner15->timezone);
         $this->assertTrue($scanner15->withoutOverlapping);
-        $this->assertSame('*/15 * * * *', $scanner15->expression);
+        $this->assertSame('2,17,32,47 * * * *', $scanner15->expression);
         $this->assertStringContainsString('--queued', (string) $scanner15->command);
 
         $this->assertStringContainsString('--queued', (string) $scanner1d->command);

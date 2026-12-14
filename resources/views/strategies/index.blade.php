@@ -213,7 +213,7 @@
             <div class="d-flex gap-3 small mono">
                 <span>Final: <strong>₹{{ number_format((float) $selectedBacktest->final_capital, 2) }}</strong></span>
                 <span>Win Rate: <strong>{{ number_format((float) $selectedBacktest->win_rate, 1) }}%</strong></span>
-                <span>PF: <strong>{{ number_format((float) $selectedBacktest->profit_factor, 2) }}</strong></span>
+                <span>PF: <strong>{{ $selectedBacktest->profit_factor !== null ? number_format((float) $selectedBacktest->profit_factor, 2) : (($selectedBacktest->metrics_json['gross_profit'] ?? 0) > 0 ? '∞ (No Loss)' : '0.00') }}</strong></span>
                 <span>MDD: <strong>{{ number_format((float) $selectedBacktest->max_drawdown_pct, 2) }}%</strong></span>
                 <span>Sharpe: <strong>{{ number_format((float) $selectedBacktest->sharpe_ratio, 2) }}</strong></span>
             </div>
@@ -294,7 +294,7 @@
                         ₹{{ number_format((float) $bt->final_capital, 2) }}
                     </td>
                     <td class="text-end mono">{{ number_format((float) $bt->win_rate, 1) }}%</td>
-                    <td class="text-end mono">{{ number_format((float) $bt->profit_factor, 2) }}</td>
+                    <td class="text-end mono">{{ $bt->profit_factor !== null ? number_format((float) $bt->profit_factor, 2) : (($bt->metrics_json['gross_profit'] ?? 0) > 0 ? '∞' : '0.00') }}</td>
                     <td class="text-end mono">{{ number_format((float) $bt->max_drawdown_pct, 2) }}%</td>
                     <td class="text-end mono">₹{{ number_format((float) $bt->expectancy, 2) }}</td>
                     <td class="text-end mono">{{ number_format((float) $bt->sharpe_ratio, 2) }}</td>

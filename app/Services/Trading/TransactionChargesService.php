@@ -8,8 +8,23 @@ use App\Enums\TradingStyle;
 
 class TransactionChargesService
 {
+    public function alignToTick(float $price, ?float $tickSize = null): float
+    {
+        $tick = ($tickSize !== null && $tickSize > 0.0)
+            ? $tickSize
+            : (float) config('trading.default_tick_size', 0.05);
+
+        if ($tick <= 0.0) {
+            return round(max(0.01, $price), 4);
+        }
+
+        $aligned = round($price / $tick) * $tick;
+
+        return round(max($tick, $aligned), 4);
+    }
+
     /**
-     * Simulate realistic NSE execution price including market slippage.
+     * Simulate realistic NSE execution price including configured slippage and instrument tick alignment.
      *
      * @return array{executed_price: float, slippage_per_unit: float, slippage_amount: float}
      */
@@ -19,27 +34,53 @@ class TransactionChargesService
         float $marketPrice,
         int $quantity,
         ?float $limitPrice = null,
+        ?float $tickSize = null,
+        bool $applyMarketableLimitSlippage = false,
     ): array {
+        $slippageBps = (float) config('trading.charges.market_slippage_bps', 5.0);
+        $slippageRate = $slippageBps / 10000.0;
+
         if ($orderType === OrderType::Limit && $limitPrice !== null) {
-            // Limit orders fill at the limit price or better without adverse market slippage.
+            $isMarketable = ($side === OrderSide::Buy && $limitPrice >= $marketPrice)
+                || ($side === OrderSide::Sell && $limitPrice <= $marketPrice);
+
+            if ($applyMarketableLimitSlippage && $isMarketable) {
+                $rawSlip = $marketPrice * $slippageRate;
+                $rawExec = $side === OrderSide::Buy
+                    ? min($limitPrice, $marketPrice + $rawSlip)
+                    : max($limitPrice, max(0.01, $marketPrice - $rawSlip));
+                $executedPrice = $tickSize !== null ? $this->alignToTick($rawExec, $tickSize) : round($rawExec, 4);
+                if ($side === OrderSide::Buy) {
+                    $executedPrice = min($limitPrice, $executedPrice);
+                } else {
+                    $executedPrice = max($limitPrice, $executedPrice);
+                }
+                $effectiveSlip = round(abs($executedPrice - $marketPrice), 4);
+
+                return [
+                    'executed_price' => round($executedPrice, 4),
+                    'slippage_per_unit' => $effectiveSlip,
+                    'slippage_amount' => round($effectiveSlip * $quantity, 4),
+                ];
+            }
+
+            // Passive or default limit orders fill at limit price or better without adverse slippage.
             $executedPrice = $side === OrderSide::Buy
                 ? min($marketPrice, $limitPrice)
                 : max($marketPrice, $limitPrice);
 
             return [
-                'executed_price' => round($executedPrice, 4),
+                'executed_price' => $tickSize !== null ? $this->alignToTick($executedPrice, $tickSize) : round($executedPrice, 4),
                 'slippage_per_unit' => 0.0000,
                 'slippage_amount' => 0.0000,
             ];
         }
 
-        $slippageBps = (float) config('trading.charges.market_slippage_bps', 5.0);
-        $slippageRate = $slippageBps / 10000.0;
-        $slippagePerUnit = round($marketPrice * $slippageRate, 4);
-
-        $executedPrice = $side === OrderSide::Buy
-            ? round($marketPrice + $slippagePerUnit, 4)
-            : round(max(0.05, $marketPrice - $slippagePerUnit), 4);
+        $rawExec = $side === OrderSide::Buy
+            ? $marketPrice + ($marketPrice * $slippageRate)
+            : max(0.05, $marketPrice - ($marketPrice * $slippageRate));
+        $executedPrice = $tickSize !== null ? $this->alignToTick($rawExec, $tickSize) : round($rawExec, 4);
+        $slippagePerUnit = round(abs($executedPrice - $marketPrice), 4);
 
         return [
             'executed_price' => $executedPrice,

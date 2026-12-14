@@ -19,15 +19,17 @@ class DatabaseSeeder extends Seeder
             TradingStrategySeeder::class,
         ]);
 
-        $demoTrader = User::query()->updateOrCreate(
-            ['email' => 'trader@smarttrader.ai'],
-            [
-                'name' => 'Demo Paper Trader',
-                'password' => Hash::make('password'),
-                'email_verified_at' => now(),
-            ]
-        );
+        if (app()->environment(['local', 'testing'])) {
+            $demoTrader = User::query()->updateOrCreate(
+                ['email' => 'trader@smarttrader.ai'],
+                [
+                    'name' => 'Demo Paper Trader',
+                    'password' => Hash::make('password'),
+                    'email_verified_at' => now(),
+                ]
+            );
 
-        app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($demoTrader);
+            app(VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($demoTrader);
+        }
     }
 }

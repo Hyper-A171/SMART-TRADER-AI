@@ -326,6 +326,20 @@ class PerformanceMathService
     }
 
     /**
+     * Resolve annualization periods per year for standard NSE session bars (09:15–15:30 IST = 375 min, 252 trading days).
+     */
+    public function periodsPerYearForTimeframe(string $timeframe): int
+    {
+        return match (strtolower(trim($timeframe))) {
+            '1m' => 252 * 375,
+            '5m' => 252 * 75,
+            '15m' => 252 * 25,
+            '1h' => 252 * 7,
+            default => 252,
+        };
+    }
+
+    /**
      * Sharpe Ratio (period and annualized).
      *
      * Formula:
@@ -376,15 +390,15 @@ class PerformanceMathService
      *
      * Formula:
      * - Downside deviation: sqrt(mean(min(0, r_i - target)^2))
-     * - Sortino = (mean_return - target) / downside_deviation
+     * - Sortino = (mean_return - target) / downside_deviation (returns null when downside deviation is zero)
      *
      * @param  array<int, float|int>  $periodReturns
      * @return array{
      *     mean_return: float,
      *     target_return: float,
      *     downside_deviation: float,
-     *     period_sortino: float,
-     *     annualized_sortino: float
+     *     period_sortino: ?float,
+     *     annualized_sortino: ?float
      * }
      */
     public function sortinoRatio(
@@ -414,8 +428,8 @@ class PerformanceMathService
                 'mean_return' => round($meanReturn, 8),
                 'target_return' => round($targetReturn, 8),
                 'downside_deviation' => 0.0,
-                'period_sortino' => $excess > 0.0 ? 999.0 : 0.0,
-                'annualized_sortino' => $excess > 0.0 ? 999.0 : 0.0,
+                'period_sortino' => null,
+                'annualized_sortino' => null,
             ];
         }
 

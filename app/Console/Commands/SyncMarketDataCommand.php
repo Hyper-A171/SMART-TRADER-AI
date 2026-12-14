@@ -131,6 +131,8 @@ class SyncMarketDataCommand extends Command
                 $upsertedTotal = 0;
                 $rejectedTotal = 0;
                 $backfilledSymbols = 0;
+                $failedSymbols = 0;
+                $rateLimited = false;
 
                 foreach ($watchlist as $inst) {
                     $completedCount = MarketCandle::query()
@@ -153,26 +155,49 @@ class SyncMarketDataCommand extends Command
                     $upsertedTotal += $run->records_upserted;
                     $rejectedTotal += $run->records_rejected;
 
+                    if (in_array($run->status, ['FAILED', 'PARTIAL'], true)) {
+                        $failedSymbols++;
+                    }
+
                     if ($run->status === 'RATE_LIMITED') {
+                        $rateLimited = true;
                         $this->handleRateLimitCooldown($connection, $run->status);
                         $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, 'RATE_LIMITED', [
                             'upserted' => $upsertedTotal,
                             'rejected' => $rejectedTotal,
+                            'failed_symbols' => $failedSymbols,
                         ]);
                         $this->warn('Rate limit reached during incremental candle sync; backing off cleanly.');
                         break;
                     }
                 }
 
-                $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, 'COMPLETED', [
-                    'upserted' => $upsertedTotal,
-                    'rejected' => $rejectedTotal,
-                    'initial_backfills' => $backfilledSymbols,
-                    'instruments' => $watchlist->count(),
-                ]);
-                $this->info(sprintf('Incremental %s candle sync completed: %d candle(s) upserted across %d stock(s).', $timeframe, $upsertedTotal, $watchlist->count()));
+                if (! $rateLimited) {
+                    $totalCount = $watchlist->count();
+                    $heartbeatStatus = match (true) {
+                        $totalCount > 0 && $failedSymbols === $totalCount && $upsertedTotal === 0 => 'FAILED',
+                        $failedSymbols > 0 || $rejectedTotal > 0 => 'PARTIAL',
+                        default => 'COMPLETED',
+                    };
 
-                return self::SUCCESS;
+                    $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, $heartbeatStatus, [
+                        'upserted' => $upsertedTotal,
+                        'rejected' => $rejectedTotal,
+                        'failed_symbols' => $failedSymbols,
+                        'initial_backfills' => $backfilledSymbols,
+                        'instruments' => $totalCount,
+                    ]);
+                    $this->info(sprintf(
+                        'Incremental %s candle sync %s: %d candle(s) upserted across %d stock(s) (%d symbol failures/partial).',
+                        $timeframe,
+                        strtolower($heartbeatStatus),
+                        $upsertedTotal,
+                        $totalCount,
+                        $failedSymbols
+                    ));
+                }
+
+                return ($failedSymbols > 0 && $upsertedTotal === 0) ? self::FAILURE : self::SUCCESS;
             }
 
             $this->error('Unsupported --mode option. Allowed: quotes, candles.');

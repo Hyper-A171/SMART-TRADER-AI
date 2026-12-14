@@ -329,8 +329,8 @@ class PhaseP05FixesAndIntegrityTest extends TestCase
     {
         $strategy = TradingStrategy::query()->where('code', 'EMA_RSI_MOMENTUM')->firstOrFail();
 
-        // Seed 45 candles on high-priced SBIN (₹785) where BUY signals fire but 1% risk (₹10) => qty = 0.
-        $this->seedBuySignalCandles($this->highPriceStock, '15m', 45, 760.0);
+        // Seed 45 candles on high-priced SBIN (₹850) where BUY signals fire but 1% risk (₹10) => qty = 0 under causal next-bar open.
+        $this->seedBuySignalCandles($this->highPriceStock, '15m', 45, 850.0);
 
         $backtest = app(BacktestService::class)->run($strategy, $this->highPriceStock, '15m', 1000.0, false, 0.30, $this->userA->id);
 
@@ -512,7 +512,7 @@ class PhaseP05FixesAndIntegrityTest extends TestCase
 
     public function test_ui_renders_diagnostics_learning_diffs_and_hides_disabled_demo_controls(): void
     {
-        $this->seedBuySignalCandles($this->highPriceStock, '15m', 45, 760.00);
+        $this->seedBuySignalCandles($this->highPriceStock, '15m', 45, 850.00);
         $momentum = TradingStrategy::query()->where('code', 'EMA_RSI_MOMENTUM')->firstOrFail();
 
         // Hide demo price override controls when config disables them (production default).

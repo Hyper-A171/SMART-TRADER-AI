@@ -10,6 +10,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 #[Fillable([
     'instrument_id',
     'timeframe',
+    'is_demo',
     'candle_time',
     'indicator_name',
     'params_hash',
@@ -26,6 +27,7 @@ class TechnicalIndicator extends Model
     protected function casts(): array
     {
         return [
+            'is_demo' => 'boolean',
             'candle_time' => 'datetime',
             'value' => 'decimal:6',
             'values_json' => 'array',

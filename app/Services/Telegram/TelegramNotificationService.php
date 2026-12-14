@@ -5,9 +5,13 @@ namespace App\Services\Telegram;
 use App\Jobs\SendTelegramNotificationJob;
 use App\Models\LearningAlert;
 use App\Models\PaperOrder;
+use App\Models\PaperPortfolio;
+use App\Models\PaperPosition;
 use App\Models\PaperTrade;
 use App\Models\TelegramLink;
 use App\Models\TelegramNotificationLog;
+use App\Services\Trading\VirtualPortfolioService;
+use Carbon\Carbon;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 
@@ -119,6 +123,72 @@ class TelegramNotificationService
             dedupKey: $dedupKey,
             messageText: $message,
         );
+    }
+
+    /**
+     * Dispatch opt-in post-close daily paper portfolio summary for a verified Telegram link.
+     */
+    public function dispatchDailySummaryForLink(TelegramLink $link, ?string $istDate = null): int
+    {
+        if (! (bool) config('telegram.enabled', false) || ! $link->wantsNotification('daily') || $link->user === null) {
+            return 0;
+        }
+
+        $tz = (string) config('trading.timezone', 'Asia/Kolkata');
+        $targetIstDay = $istDate !== null
+            ? Carbon::parse($istDate, $tz)
+            : Carbon::now($tz);
+        $dateKey = $targetIstDay->format('Y-m-d');
+        $dayStartUtc = $targetIstDay->copy()->startOfDay()->utc();
+        $dayEndUtc = $targetIstDay->copy()->endOfDay()->utc();
+
+        $portfolios = PaperPortfolio::query()
+            ->where('user_id', $link->user_id)
+            ->where('is_active', true)
+            ->where('is_paper_only', true)
+            ->orderBy('id')
+            ->get();
+
+        if ($portfolios->isEmpty()) {
+            return 0;
+        }
+
+        $portfolioService = app(VirtualPortfolioService::class);
+        $dispatched = 0;
+
+        foreach ($portfolios as $portfolio) {
+            $summary = $portfolioService->getSummary($portfolio);
+            $todayTrades = PaperTrade::query()
+                ->where('portfolio_id', $portfolio->id)
+                ->whereBetween('exited_at', [$dayStartUtc, $dayEndUtc])
+                ->count();
+            $openCount = PaperPosition::query()
+                ->where('portfolio_id', $portfolio->id)
+                ->where('status', 'OPEN')
+                ->count();
+
+            $message = implode("\n", [
+                sprintf('Daily Paper Summary (%s IST)', $dateKey),
+                sprintf('Portfolio #%d: %s (%s)', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode),
+                sprintf('Equity: ₹%.2f | Cash: ₹%.2f', $summary['total_portfolio_value'], $summary['available_cash']),
+                sprintf('Daily P&L: ₹%.2f | Realised Total: ₹%.2f | Unrealised: ₹%.2f', $summary['daily_pnl'], $summary['realised_pnl'], $summary['unrealised_pnl']),
+                sprintf('Today Closed Trades: %d | Open Positions: %d | Mode: PAPER ONLY', $todayTrades, $openCount),
+            ]);
+
+            $log = $this->queueNotification(
+                userId: (int) $link->user_id,
+                link: $link,
+                eventType: 'DAILY_PAPER_SUMMARY',
+                dedupKey: sprintf('tg:daily:%d:%d:%s', $link->user_id, $portfolio->id, $dateKey),
+                messageText: $message,
+            );
+
+            if ($log !== null) {
+                $dispatched++;
+            }
+        }
+
+        return $dispatched;
     }
 
     private function queueNotification(

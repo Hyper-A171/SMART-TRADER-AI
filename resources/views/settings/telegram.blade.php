@@ -160,6 +160,17 @@
     </div>
 @endif
 
+@php
+    $failedLogsCount = $logs->where('status', 'FAILED')->count();
+@endphp
+
+@if ($failedLogsCount > 0)
+    <div class="alert alert-danger shadow-sm mt-3 mb-0">
+        <strong>Telegram Delivery Failure Detected:</strong>
+        {{ $failedLogsCount }} recent notification(s) failed to deliver. Inspect the error detail column below to check chat permissions, bot block state, or network status.
+    </div>
+@endif
+
 <div class="card border-0 shadow-sm rounded-3 mt-3">
     <div class="card-header bg-white border-bottom py-3">
         <h5 class="mb-0 fw-bold">Recent Telegram Notification Delivery Audit</h5>
@@ -173,7 +184,7 @@
                     <th>Status</th>
                     <th>Attempts</th>
                     <th>HTTP</th>
-                    <th>Preview (Redacted)</th>
+                    <th>Preview / Error</th>
                 </tr>
             </thead>
             <tbody>
@@ -184,7 +195,12 @@
                         <td><span class="badge bg-{{ $log->status === 'SENT' ? 'success' : ($log->status === 'FAILED' ? 'danger' : 'secondary') }}">{{ $log->status }}</span></td>
                         <td>{{ $log->attempts }}</td>
                         <td>{{ $log->http_status ?? '—' }}</td>
-                        <td>{{ \Illuminate\Support\Str::limit($log->message_preview, 90) }}</td>
+                        <td>
+                            {{ \Illuminate\Support\Str::limit($log->message_preview, 90) }}
+                            @if ($log->error_message)
+                                <div class="text-danger small mt-1">{{ \Illuminate\Support\Str::limit($log->error_message, 120) }}</div>
+                            @endif
+                        </td>
                     </tr>
                 @empty
                     <tr>

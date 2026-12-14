@@ -4,6 +4,7 @@ namespace App\Services\Telegram;
 
 use App\Enums\PositionStatus;
 use App\Models\LearningAlert;
+use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
 use App\Models\TelegramLink;
 use App\Models\User;
@@ -106,19 +107,19 @@ class TelegramCommandService
                 'status' => 'PROCESSED',
                 'command' => '/status',
                 'user_id' => $user->id,
-                'reply' => $this->buildStatusMessage($user),
+                'reply' => $this->buildStatusMessage($user, $argument),
             ],
             '/portfolio' => [
                 'status' => 'PROCESSED',
                 'command' => '/portfolio',
                 'user_id' => $user->id,
-                'reply' => $this->buildPortfolioMessage($user),
+                'reply' => $this->buildPortfolioMessage($user, $argument),
             ],
             '/positions' => [
                 'status' => 'PROCESSED',
                 'command' => '/positions',
                 'user_id' => $user->id,
-                'reply' => $this->buildPositionsMessage($user),
+                'reply' => $this->buildPositionsMessage($user, $argument),
             ],
             '/alerts' => [
                 'status' => 'PROCESSED',
@@ -130,7 +131,7 @@ class TelegramCommandService
                 'status' => 'PROCESSED',
                 'command' => '/pause',
                 'user_id' => $user->id,
-                'reply' => $this->pauseOwnPortfolio($user),
+                'reply' => $this->pauseOwnPortfolio($user, $argument),
             ],
             '/unlink' => $this->handleUnlink($user),
             '/buy', '/sell', '/enable_real', '/run_auto', '/resume' => [
@@ -176,39 +177,84 @@ class TelegramCommandService
             'Real-money trading: PERMANENTLY DISABLED',
             '',
             'Supported commands:',
-            '/status — Paper safety & automation status',
-            '/portfolio — Active portfolio balance & P&L',
-            '/positions — Open paper positions with SL/Target',
+            '/status [live|demo|#id] — Paper safety & automation status',
+            '/portfolio [live|demo|#id] — Portfolio balance & P&L',
+            '/positions [live|demo|#id] — Open paper positions with SL/Target',
             '/alerts — Unread learning & system alerts',
-            '/pause — Pause new automated entries on your portfolio',
+            '/pause [live|demo|all|#id] — Pause new automated entries',
             '/unlink — Unlink this Telegram chat',
             '/help — Show this help message',
         ]);
     }
 
-    private function buildStatusMessage(User $user): string
+    private function resolveTargetPortfolio(User $user, string $argument = ''): ?PaperPortfolio
     {
-        $portfolio = $this->portfolioService->getOrCreateDefaultPortfolio($user);
+        $arg = strtolower(trim($argument));
+        if ($arg === '') {
+            return $this->portfolioService->getOrCreateDefaultPortfolio($user);
+        }
+
+        $baseQuery = $user->paperPortfolios()
+            ->where('is_active', true)
+            ->where('is_paper_only', true);
+
+        if (preg_match('/^#?(\d+)$/', $arg, $m) === 1) {
+            return (clone $baseQuery)->where('id', (int) $m[1])->first();
+        }
+
+        $modeMap = [
+            'live' => 'LIVE_MARKET_PAPER',
+            'live_market_paper' => 'LIVE_MARKET_PAPER',
+            'demo' => 'DEMO',
+            'replay' => 'HISTORICAL_REPLAY',
+            'historical_replay' => 'HISTORICAL_REPLAY',
+        ];
+
+        if (isset($modeMap[$arg])) {
+            return (clone $baseQuery)->where('data_mode', $modeMap[$arg])->orderBy('id')->first();
+        }
+
+        return null;
+    }
+
+    private function buildStatusMessage(User $user, string $argument = ''): string
+    {
+        $portfolio = $this->resolveTargetPortfolio($user, $argument);
+        if ($portfolio === null) {
+            return sprintf('No active owned paper portfolio matched "%s". Try /status live, /status demo, or /status.', $argument);
+        }
+
         $globalStop = $this->controlService->isGlobalEmergencyStopped();
         $envRunner = $this->controlService->isEnvironmentRunnerEnabled();
+        $portfolioCount = $user->paperPortfolios()->where('is_active', true)->where('is_paper_only', true)->count();
 
-        return implode("\n", [
-            sprintf('Status for %s (%s)', $user->name, $portfolio->name),
+        $lines = [
+            sprintf('Status for %s (#%d %s)', $user->name, $portfolio->id, $portfolio->name),
             sprintf('Data Mode: %s | Paper Only: %s', (string) $portfolio->data_mode, config('trading.paper_only', true) ? 'YES' : 'NO'),
             sprintf('Real Trading: %s', config('trading.real_trading_enabled', false) ? 'ENABLED' : 'DISABLED'),
             sprintf('Environment Runner: %s', $envRunner ? 'ENABLED' : 'STANDBY (OFF)'),
             sprintf('Portfolio Automation: %s', ($portfolio->automation_enabled && ! $portfolio->automation_paused) ? 'ACTIVE' : ($portfolio->automation_paused ? 'PAUSED' : 'OFF')),
             sprintf('Emergency Stop: %s', ($globalStop || $portfolio->emergency_stop_active) ? 'ACTIVE' : 'CLEAR'),
-        ]);
+        ];
+
+        if ($portfolioCount > 1 && trim($argument) === '') {
+            $lines[] = sprintf('Tip: You have %d active portfolios. Use /status live or /status demo to switch view.', $portfolioCount);
+        }
+
+        return implode("\n", $lines);
     }
 
-    private function buildPortfolioMessage(User $user): string
+    private function buildPortfolioMessage(User $user, string $argument = ''): string
     {
-        $portfolio = $this->portfolioService->getOrCreateDefaultPortfolio($user);
+        $portfolio = $this->resolveTargetPortfolio($user, $argument);
+        if ($portfolio === null) {
+            return sprintf('No active owned paper portfolio matched "%s".', $argument);
+        }
+
         $summary = $this->portfolioService->getSummary($portfolio);
 
         return implode("\n", [
-            sprintf('Portfolio: %s (%s)', $portfolio->name, (string) $portfolio->data_mode),
+            sprintf('Portfolio #%d: %s (%s)', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode),
             sprintf('Equity: ₹%.2f | Cash: ₹%.2f', $summary['total_portfolio_value'], $summary['available_cash']),
             sprintf('Invested: ₹%.2f | Reserved: ₹%.2f', $summary['invested_capital'], $summary['reserved_cash']),
             sprintf('Realised P&L: ₹%.2f | Unrealised P&L: ₹%.2f', $summary['realised_pnl'], $summary['unrealised_pnl']),
@@ -217,9 +263,13 @@ class TelegramCommandService
         ]);
     }
 
-    private function buildPositionsMessage(User $user): string
+    private function buildPositionsMessage(User $user, string $argument = ''): string
     {
-        $portfolio = $this->portfolioService->getOrCreateDefaultPortfolio($user);
+        $portfolio = $this->resolveTargetPortfolio($user, $argument);
+        if ($portfolio === null) {
+            return sprintf('No active owned paper portfolio matched "%s".', $argument);
+        }
+
         $positions = PaperPosition::query()
             ->with('instrument')
             ->where('portfolio_id', $portfolio->id)
@@ -229,10 +279,10 @@ class TelegramCommandService
             ->get();
 
         if ($positions->isEmpty()) {
-            return sprintf('No open paper positions in %s.', $portfolio->name);
+            return sprintf('No open paper positions in #%d %s (%s).', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode);
         }
 
-        $lines = [sprintf('Open Positions (%s):', $portfolio->name)];
+        $lines = [sprintf('Open Positions (#%d %s | %s):', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode)];
         foreach ($positions as $pos) {
             $symbol = $pos->instrument?->symbol ?? 'UNKNOWN';
             $sl = $pos->stop_loss_price !== null ? sprintf('₹%.2f', (float) $pos->stop_loss_price) : 'N/A';
@@ -272,12 +322,30 @@ class TelegramCommandService
         return implode("\n", $lines);
     }
 
-    private function pauseOwnPortfolio(User $user): string
+    private function pauseOwnPortfolio(User $user, string $argument = ''): string
     {
-        $portfolio = $this->portfolioService->getOrCreateDefaultPortfolio($user);
+        $arg = strtolower(trim($argument));
+        if ($arg === 'all') {
+            $portfolios = $user->paperPortfolios()
+                ->where('is_active', true)
+                ->where('is_paper_only', true)
+                ->get();
+
+            foreach ($portfolios as $portfolio) {
+                $this->controlService->pauseNewEntries($portfolio, 'Paused defensively by authenticated owner via Telegram /pause all.');
+            }
+
+            return sprintf('New automated paper entries paused across all %d active portfolio(s). Existing SL/Target protections remain active.', $portfolios->count());
+        }
+
+        $portfolio = $this->resolveTargetPortfolio($user, $argument);
+        if ($portfolio === null) {
+            return sprintf('No active owned paper portfolio matched "%s". Try /pause all, /pause live, or /pause.', $argument);
+        }
+
         $this->controlService->pauseNewEntries($portfolio, 'Paused defensively by authenticated owner via Telegram /pause.');
 
-        return sprintf('New automated paper entries paused for portfolio "%s". Existing SL/Target protections remain active.', $portfolio->name);
+        return sprintf('New automated paper entries paused for portfolio "#%d %s" (%s). Existing SL/Target protections remain active.', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode);
     }
 
     /**

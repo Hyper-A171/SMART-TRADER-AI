@@ -417,7 +417,7 @@
                         <th>Style</th>
                         <th class="text-end">Qty</th>
                         <th class="text-end">Avg Entry</th>
-                        <th class="text-end">LTP (Demo)</th>
+                        <th class="text-end">LTP ({{ $portfolio->data_mode === 'LIVE_MARKET_PAPER' ? 'Live Quote' : ($portfolio->data_mode === 'HISTORICAL_REPLAY' ? 'Replay' : 'Demo') }})</th>
                         <th class="text-end">SL / Target</th>
                         <th class="text-end">Unrealised P&L</th>
                         <th class="text-end">Action</th>
@@ -472,10 +472,18 @@
             </div>
         </div>
 
+        @php
+            $uiMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        @endphp
         <div class="card border-0 shadow-sm rounded-3">
             <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
-                <h5 class="mb-0 fw-bold">NSE Watchlist (Simulated Demo Quotes)</h5>
-                <span class="badge bg-warning-subtle text-warning-emphasis">DEMO DATA</span>
+                <h5 class="mb-0 fw-bold">
+                    NSE Watchlist
+                    ({{ $uiMode === 'LIVE_MARKET_PAPER' ? 'Live Market Paper Quotes' : ($uiMode === 'HISTORICAL_REPLAY' ? 'Historical Replay Quotes' : 'Simulated Demo Quotes') }})
+                </h5>
+                <span class="badge {{ $uiMode === 'LIVE_MARKET_PAPER' ? 'bg-success-subtle text-success-emphasis' : ($uiMode === 'HISTORICAL_REPLAY' ? 'bg-info-subtle text-info-emphasis' : 'bg-warning-subtle text-warning-emphasis') }}">
+                    {{ $uiMode === 'LIVE_MARKET_PAPER' ? 'LIVE QUOTE' : ($uiMode === 'HISTORICAL_REPLAY' ? 'REPLAY DATA' : 'DEMO DATA') }}
+                </span>
             </div>
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0 small">
@@ -483,7 +491,7 @@
                     <tr>
                         <th>Symbol</th>
                         <th>Company</th>
-                        <th class="text-end">Demo LTP</th>
+                        <th class="text-end">{{ $uiMode === 'LIVE_MARKET_PAPER' ? 'Live LTP' : 'Demo LTP' }}</th>
                         <th class="text-end">Prev Close</th>
                         @if (config('trading.allow_demo_price_override'))
                             <th class="text-end">Simulate Price</th>
@@ -493,13 +501,22 @@
                     </thead>
                     <tbody>
                     @foreach ($instruments as $inst)
+                        @php
+                            $quoteMissing = (bool) $inst->getAttribute('quote_unavailable');
+                        @endphp
                         <tr>
                             <td class="fw-bold">{{ $inst->symbol }}</td>
                             <td>
                                 {{ $inst->name }}
                                 <span class="text-muted">({{ $inst->sector }})</span>
                             </td>
-                            <td class="text-end mono fw-semibold">₹{{ number_format((float) $inst->last_price, 2) }}</td>
+                            <td class="text-end mono fw-semibold">
+                                @if ($quoteMissing)
+                                    <span class="badge bg-danger-subtle text-danger-emphasis">Unavailable</span>
+                                @else
+                                    ₹{{ number_format((float) $inst->last_price, 2) }}
+                                @endif
+                            </td>
                             <td class="text-end mono text-muted">₹{{ number_format((float) $inst->previous_close, 2) }}</td>
                             @if (config('trading.allow_demo_price_override'))
                                 <td class="text-end">
@@ -736,7 +753,7 @@
                         @forelse ($recentOrders as $order)
                             <tr>
                                 <td class="mono">#{{ $order->id }}</td>
-                                <td class="text-muted">{{ $order->created_at->format('d M H:i:s') }}</td>
+                                <td class="text-muted">{{ $order->created_at?->timezone('Asia/Kolkata')->format('d M H:i:s \I\S\T') }}</td>
                                 <td class="fw-semibold">{{ $order->instrument->symbol }}</td>
                                 <td>
                                     <span class="badge {{ $order->side->value === 'BUY' ? 'bg-primary' : 'bg-danger' }}">
@@ -756,15 +773,17 @@
                                 <td class="text-end mono">₹{{ number_format((float) $order->total_charges, 2) }}</td>
                                 <td>
                                     @php
-                                        $badgeClass = match ($order->status->value) {
+                                        $displayOrderStatus = $order->displayStatus();
+                                        $badgeClass = match ($displayOrderStatus) {
                                             'FILLED' => 'bg-success',
+                                            'PARTIALLY_FILLED' => 'bg-primary',
                                             'OPEN' => 'bg-info text-dark',
                                             'CANCELLED' => 'bg-secondary',
                                             'REJECTED' => 'bg-danger',
                                             default => 'bg-warning text-dark',
                                         };
                                     @endphp
-                                    <span class="badge {{ $badgeClass }}">{{ $order->status->value }}</span>
+                                    <span class="badge {{ $badgeClass }}">{{ $displayOrderStatus }}</span>
                                     @if ($order->rejection_reason)
                                         <div class="text-danger small">{{ $order->rejection_reason }}</div>
                                     @endif
@@ -814,7 +833,7 @@
                         @forelse ($completedTrades as $trade)
                             <tr>
                                 <td class="mono">#{{ $trade->id }}</td>
-                                <td class="text-muted">{{ $trade->exited_at->format('d M H:i:s') }}</td>
+                                <td class="text-muted">{{ $trade->exited_at?->timezone('Asia/Kolkata')->format('d M H:i:s \I\S\T') }}</td>
                                 <td class="fw-semibold">{{ $trade->instrument->symbol }}</td>
                                 <td>{{ $trade->trading_style->value }}</td>
                                 <td class="text-end mono">{{ $trade->quantity }}</td>
@@ -852,7 +871,7 @@
                         <tbody>
                         @forelse ($decisionLogs as $log)
                             <tr>
-                                <td class="text-muted">{{ $log->logged_at->format('d M H:i:s') }}</td>
+                                <td class="text-muted">{{ $log->logged_at?->timezone('Asia/Kolkata')->format('d M H:i:s \I\S\T') }}</td>
                                 <td><code>{{ $log->event_type }}</code></td>
                                 <td>
                                     <span class="badge {{ $log->decision === 'REJECTED' ? 'bg-danger' : ($log->decision === 'EXECUTED' ? 'bg-success' : 'bg-secondary') }}">
@@ -1015,13 +1034,40 @@
 
         function mapLwcSeries(candles, values) {
             const out = [];
-            for (let i = 0; i < candles.length; i++) {
-                const v = values && values[i] !== undefined ? values[i] : null;
+        function normalizeCandlesForLwc(rawCandles, rawIndicators) {
+            const seenTimes = new Map();
+            (rawCandles || []).forEach((c, idx) => {
+                const sec = Math.floor(Number(c.x) / 1000);
+                if (!Number.isFinite(sec)) return;
+                seenTimes.set(sec, { candle: c, idx: idx, sec: sec });
+            });
+            const ordered = Array.from(seenTimes.values()).sort((a, b) => a.sec - b.sec);
+            return { ordered, rawIndicators };
+        }
+
+        function mapLwcSeriesFromOrdered(ordered, values) {
+            const out = [];
+            for (const entry of ordered) {
+                const v = values && values[entry.idx] !== undefined ? values[entry.idx] : null;
                 if (v !== null && Number.isFinite(Number(v))) {
-                    out.push({ time: Math.floor(Number(candles[i].x) / 1000), value: Number(v) });
+                    out.push({ time: entry.sec, value: Number(v) });
                 }
             }
             return out;
+        }
+
+        function mapLwcSeries(candles, values) {
+            const out = [];
+            const seen = new Set();
+            for (let i = 0; i < candles.length; i++) {
+                const sec = Math.floor(Number(candles[i].x) / 1000);
+                const v = values && values[i] !== undefined ? values[i] : null;
+                if (v !== null && Number.isFinite(Number(v)) && Number.isFinite(sec) && !seen.has(sec)) {
+                    seen.add(sec);
+                    out.push({ time: sec, value: Number(v) });
+                }
+            }
+            return out.sort((a, b) => a.time - b.time);
         }
 
         function renderExternalTradingViewWidget() {
@@ -1121,8 +1167,10 @@
                     wickUpColor: '#198754',
                     wickDownColor: '#dc3545',
                 });
-                const lwcCandles = candles.map(c => ({
-                    time: Math.floor(Number(c.x) / 1000),
+                const normalized = normalizeCandlesForLwc(candles, ind);
+                const ordered = normalized.ordered;
+                const lwcCandles = ordered.map(({ candle: c, sec }) => ({
+                    time: sec,
                     open: Number(c.o),
                     high: Number(c.h),
                     low: Number(c.l),
@@ -1131,7 +1179,8 @@
                 candleSeries.setData(lwcCandles);
 
                 if (Array.isArray(payload.trade_markers) && payload.trade_markers.length) {
-                    candleSeries.setMarkers(payload.trade_markers);
+                    const sortedMarkers = [...payload.trade_markers].sort((a, b) => Number(a.time) - Number(b.time));
+                    candleSeries.setMarkers(sortedMarkers);
                 }
 
                 const volSeries = lwcChart.addHistogramSeries({
@@ -1139,46 +1188,47 @@
                     priceScaleId: '',
                 });
                 lwcChart.priceScale('').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
-                volSeries.setData(candles.map(c => ({
-                    time: Math.floor(Number(c.x) / 1000),
+                volSeries.setData(ordered.map(({ candle: c, sec }) => ({
+                    time: sec,
                     value: Number(c.volume || 0),
                     color: Number(c.c) >= Number(c.o) ? 'rgba(25,135,84,0.28)' : 'rgba(220,53,69,0.28)',
                 })));
 
                 if (document.getElementById('toggleSma20').checked && ind.sma_20) {
                     const s = lwcChart.addLineSeries({ color: '#0d6efd', lineWidth: 1.5, title: 'SMA 20' });
-                    s.setData(mapLwcSeries(candles, ind.sma_20));
+                    s.setData(mapLwcSeriesFromOrdered(ordered, ind.sma_20));
                 }
                 if (document.getElementById('toggleEma9').checked && ind.ema_9) {
                     const s = lwcChart.addLineSeries({ color: '#fd7e14', lineWidth: 1.5, title: 'EMA 9' });
-                    s.setData(mapLwcSeries(candles, ind.ema_9));
+                    s.setData(mapLwcSeriesFromOrdered(ordered, ind.ema_9));
                 }
                 if (document.getElementById('toggleVwap').checked && ind.vwap) {
                     const s = lwcChart.addLineSeries({ color: '#6f42c1', lineWidth: 1.5, lineStyle: 2, title: 'VWAP' });
-                    s.setData(mapLwcSeries(candles, ind.vwap));
+                    s.setData(mapLwcSeriesFromOrdered(ordered, ind.vwap));
                 }
                 if (document.getElementById('toggleBollinger').checked && ind.bollinger) {
                     const bu = lwcChart.addLineSeries({ color: 'rgba(13, 202, 240, 0.8)', lineWidth: 1, title: 'BB Upper' });
-                    bu.setData(mapLwcSeries(candles, ind.bollinger.upper));
+                    bu.setData(mapLwcSeriesFromOrdered(ordered, ind.bollinger.upper));
                     const bl = lwcChart.addLineSeries({ color: 'rgba(13, 202, 240, 0.8)', lineWidth: 1, title: 'BB Lower' });
-                    bl.setData(mapLwcSeries(candles, ind.bollinger.lower));
+                    bl.setData(mapLwcSeriesFromOrdered(ordered, ind.bollinger.lower));
                 }
                 if (document.getElementById('toggleSupertrend')?.checked && ind.supertrend && ind.supertrend.line) {
                     const st = lwcChart.addLineSeries({ color: '#198754', lineWidth: 2, lineStyle: 0, title: 'Supertrend (10,3)' });
-                    st.setData(mapLwcSeries(candles, ind.supertrend.line));
+                    st.setData(mapLwcSeriesFromOrdered(ordered, ind.supertrend.line));
                 }
 
-                // Overlay open position Entry / Stop-Loss / Target horizontal levels
-                const pos = openPositionsData.find(p => Number(p.instrument_id) === Number(payload.instrument.id));
-                if (pos) {
-                    candleSeries.createPriceLine({ price: pos.average_entry_price, color: '#0d6efd', lineWidth: 1, lineStyle: 0, title: 'Entry (' + pos.quantity + ')' });
+                // Overlay ALL open positions for this symbol (INTRADAY & SWING Entry / SL / Target levels)
+                const matchingPositions = openPositionsData.filter(p => Number(p.instrument_id) === Number(payload.instrument.id));
+                matchingPositions.forEach((pos) => {
+                    const styleTag = pos.trading_style ? pos.trading_style + ' ' : '';
+                    candleSeries.createPriceLine({ price: pos.average_entry_price, color: '#0d6efd', lineWidth: 1, lineStyle: 0, title: styleTag + 'Entry (' + pos.quantity + ')' });
                     if (pos.stop_loss_price) {
-                        candleSeries.createPriceLine({ price: pos.stop_loss_price, color: '#dc3545', lineWidth: 1, lineStyle: 2, title: 'Stop-Loss' });
+                        candleSeries.createPriceLine({ price: pos.stop_loss_price, color: '#dc3545', lineWidth: 1, lineStyle: 2, title: styleTag + 'SL' });
                     }
                     if (pos.target_price) {
-                        candleSeries.createPriceLine({ price: pos.target_price, color: '#198754', lineWidth: 1, lineStyle: 2, title: 'Target' });
+                        candleSeries.createPriceLine({ price: pos.target_price, color: '#198754', lineWidth: 1, lineStyle: 2, title: styleTag + 'Tgt' });
                     }
-                }
+                });
 
                 lwcChart.timeScale().fitContent();
                 renderOscillatorChart();
@@ -1343,7 +1393,8 @@
         }
 
         async function loadChartData() {
-            const url = `{{ route('market-data.candles') }}?instrument_id=${chartInstEl.value}&timeframe=${chartTfEl.value}`;
+            const activePortfolioId = {{ (int) $portfolio->id }};
+            const url = `{{ route('market-data.candles') }}?instrument_id=${chartInstEl.value}&timeframe=${chartTfEl.value}&portfolio_id=${activePortfolioId}`;
             const resp = await fetch(url, { headers: { 'Accept': 'application/json' } });
             if (resp.ok) {
                 const payload = await resp.json();
@@ -1351,7 +1402,7 @@
             }
 
             try {
-                const intelUrl = `{{ route('intelligence.snapshot') }}?instrument_id=${chartInstEl.value}&timeframe=${chartTfEl.value}`;
+                const intelUrl = `{{ route('intelligence.snapshot') }}?instrument_id=${chartInstEl.value}&timeframe=${chartTfEl.value}&portfolio_id=${activePortfolioId}`;
                 const iResp = await fetch(intelUrl, { headers: { 'Accept': 'application/json' } });
                 if (iResp.ok) {
                     const intel = await iResp.json();
@@ -1364,7 +1415,8 @@
                     const sr = document.getElementById('p3Sortino');
                     if (intel.ok) {
                         if (reg) reg.textContent = intel.behaviour.regime;
-                        if (fg) fg.textContent = `${Number(intel.behaviour.fear_greed_index).toFixed(1)} (${intel.behaviour.fear_greed_label})`;
+                        const fgVal = intel.behaviour.fear_greed_index ?? intel.behaviour.fear_greed_score ?? 50;
+                        if (fg) fg.textContent = `${Number(fgVal).toFixed(1)} (${intel.behaviour.fear_greed_label})`;
                         if (st) st.textContent = intel.indicators.supertrend_label;
                         if (zm) zm.textContent = `${Number(intel.statistics.z_score_close_20).toFixed(2)} / ₹${Number(intel.statistics.median_20).toFixed(2)}`;
                         if (br) br.textContent = `${intel.breadth.advancing}/${intel.breadth.watchlist_evaluated} Adv`;
@@ -1407,7 +1459,7 @@
         async function refreshAgentTelemetry() {
             if (document.hidden) return;
             try {
-                const resp = await fetch('{{ route('automation.status') }}', { headers: { 'Accept': 'application/json' } });
+                const resp = await fetch('{{ route('automation.status') }}?portfolio_id={{ (int) $portfolio->id }}', { headers: { 'Accept': 'application/json' } });
                 if (!resp.ok) return;
                 const d = await resp.json();
                 const statusEl = document.getElementById('agentStatusBadge');

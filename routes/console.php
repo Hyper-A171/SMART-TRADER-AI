@@ -35,7 +35,7 @@ Schedule::command('trading:monitor-positions --queued')
     ->name('nse-paper-monitor');
 
 Schedule::command('trading:run-automation --timeframe=15m --queued')
-    ->everyFifteenMinutes()
+    ->cron('2,17,32,47 * * * *')
     ->timezone($timezone)
     ->withoutOverlapping(5)
     ->name('nse-paper-scanner-15m');
@@ -63,3 +63,9 @@ Schedule::command('trading:telegram-sync')
     ->timezone($timezone)
     ->withoutOverlapping(5)
     ->name('telegram-webhook-auto-sync');
+
+Schedule::command('trading:telegram-daily-summary')
+    ->dailyAt('15:45')
+    ->timezone($timezone)
+    ->withoutOverlapping(10)
+    ->name('telegram-daily-summary');

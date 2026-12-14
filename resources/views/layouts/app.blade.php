@@ -50,39 +50,44 @@
                 PAPER ONLY
             </span>
         </a>
-        @auth
-            <div class="navbar-nav flex-row gap-3 ms-3">
-                <a class="nav-link {{ request()->routeIs('dashboard') ? 'active fw-semibold text-white' : 'text-secondary' }}"
-                   href="{{ route('dashboard') }}">Dashboard</a>
-                <a class="nav-link {{ request()->routeIs('strategies.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
-                   href="{{ route('strategies.index') }}">Strategies &amp; Backtests</a>
-                <a class="nav-link {{ request()->routeIs('learning.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
-                   href="{{ route('learning.index') }}">Self-Learning &amp; Alerts</a>
-                <a class="nav-link {{ request()->routeIs('automation.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
-                   href="{{ route('automation.logs') }}">Agent Logs</a>
-                <a class="nav-link {{ request()->routeIs('tradingview.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
-                   href="{{ route('tradingview.index') }}">TradingView</a>
-                <a class="nav-link {{ request()->routeIs('settings.telegram*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
-                   href="{{ route('settings.telegram') }}">Telegram</a>
-                @if (Auth::user()?->isAdmin())
-                    <a class="nav-link {{ request()->routeIs('settings.integrations*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
-                       href="{{ route('settings.integrations') }}">Integrations</a>
-                    <a class="nav-link {{ request()->routeIs('market-data.connections*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
-                       href="{{ route('market-data.connections') }}">Market Data</a>
-                @endif
-            </div>
-        @endauth
-        <div class="d-flex align-items-center gap-3 ms-auto">
-            <span class="badge bg-danger text-white d-none d-md-inline-block">
-                REAL TRADING DISABLED
-            </span>
+        <button class="navbar-toggler ms-2" type="button" data-bs-toggle="collapse" data-bs-target="#mainNavCollapse" aria-controls="mainNavCollapse" aria-expanded="false" aria-label="Toggle navigation">
+            <span class="navbar-toggler-icon"></span>
+        </button>
+        <div class="collapse navbar-collapse" id="mainNavCollapse">
             @auth
-                <span class="text-light small d-none d-sm-inline">{{ Auth::user()->name }}</span>
-                <form method="POST" action="{{ route('logout') }}" class="m-0">
-                    @csrf
-                    <button type="submit" class="btn btn-outline-light btn-sm">Logout</button>
-                </form>
+                <div class="navbar-nav gap-lg-3 ms-lg-3 my-2 my-lg-0">
+                    <a class="nav-link {{ request()->routeIs('dashboard') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                       href="{{ route('dashboard') }}">Dashboard</a>
+                    <a class="nav-link {{ request()->routeIs('strategies.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                       href="{{ route('strategies.index') }}">Strategies &amp; Backtests</a>
+                    <a class="nav-link {{ request()->routeIs('learning.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                       href="{{ route('learning.index') }}">Self-Learning &amp; Alerts</a>
+                    <a class="nav-link {{ request()->routeIs('automation.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                       href="{{ route('automation.logs') }}">Agent Logs</a>
+                    <a class="nav-link {{ request()->routeIs('tradingview.*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                       href="{{ route('tradingview.index') }}">TradingView</a>
+                    <a class="nav-link {{ request()->routeIs('settings.telegram*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                       href="{{ route('settings.telegram') }}">Telegram</a>
+                    @if (Auth::user()?->isAdmin())
+                        <a class="nav-link {{ request()->routeIs('settings.integrations*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                           href="{{ route('settings.integrations') }}">Integrations</a>
+                        <a class="nav-link {{ request()->routeIs('market-data.connections*') ? 'active fw-semibold text-white' : 'text-secondary' }}"
+                           href="{{ route('market-data.connections') }}">Market Data</a>
+                    @endif
+                </div>
             @endauth
+            <div class="d-flex align-items-center gap-3 ms-auto mt-2 mt-lg-0">
+                <span class="badge bg-danger text-white d-none d-md-inline-block">
+                    REAL TRADING DISABLED
+                </span>
+                @auth
+                    <span class="text-light small d-none d-sm-inline">{{ Auth::user()->name }}</span>
+                    <form method="POST" action="{{ route('logout') }}" class="m-0">
+                        @csrf
+                        <button type="submit" class="btn btn-outline-light btn-sm">Logout</button>
+                    </form>
+                @endauth
+            </div>
         </div>
     </div>
 </nav>

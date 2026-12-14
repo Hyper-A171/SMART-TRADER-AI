@@ -20,10 +20,12 @@ use InvalidArgumentException;
 class AutomationController extends Controller
 {
     public function status(
+        Request $request,
         VirtualPortfolioService $portfolioService,
         AutomationControlService $controlService,
     ): JsonResponse {
-        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $requestedId = $request->query('portfolio_id') !== null ? (int) $request->query('portfolio_id') : null;
+        $portfolio = $portfolioService->resolveForUser(Auth::user(), $requestedId);
         $portfolio = $portfolioService->refreshPortfolioValuation($portfolio);
 
         return response()->json($controlService->getAgentStatusSnapshot($portfolio));
@@ -65,10 +67,12 @@ class AutomationController extends Controller
     }
 
     public function start(
+        Request $request,
         VirtualPortfolioService $portfolioService,
         AutomationControlService $controlService,
     ): RedirectResponse {
-        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $requestedId = $request->input('portfolio_id') !== null ? (int) $request->input('portfolio_id') : null;
+        $portfolio = $portfolioService->resolveForUser(Auth::user(), $requestedId);
 
         try {
             $controlService->startAutomation($portfolio);
@@ -86,19 +90,23 @@ class AutomationController extends Controller
     ): RedirectResponse {
         $validated = $request->validate([
             'reason' => ['nullable', 'string', 'max:200'],
+            'portfolio_id' => ['nullable', 'integer'],
         ]);
 
-        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $requestedId = isset($validated['portfolio_id']) ? (int) $validated['portfolio_id'] : null;
+        $portfolio = $portfolioService->resolveForUser(Auth::user(), $requestedId);
         $controlService->pauseNewEntries($portfolio, $validated['reason'] ?? 'New entries paused manually from Agent Control Center.');
 
         return back()->with('status', 'New automated BUY entries paused (open positions and SL/Target monitoring remain active).');
     }
 
     public function resume(
+        Request $request,
         VirtualPortfolioService $portfolioService,
         AutomationControlService $controlService,
     ): RedirectResponse {
-        $portfolio = $portfolioService->getOrCreateDefaultPortfolio(Auth::user());
+        $requestedId = $request->input('portfolio_id') !== null ? (int) $request->input('portfolio_id') : null;
+        $portfolio = $portfolioService->resolveForUser(Auth::user(), $requestedId);
 
         try {
             $controlService->resumeAutomation($portfolio);

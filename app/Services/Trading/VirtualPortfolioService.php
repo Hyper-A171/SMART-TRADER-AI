@@ -93,6 +93,31 @@ class VirtualPortfolioService
     }
 
     /**
+     * Resolve an authorized active paper portfolio for a user (rejecting cross-user access).
+     */
+    public function resolveForUser(User $user, ?int $portfolioId = null): PaperPortfolio
+    {
+        if ($portfolioId === null || $portfolioId <= 0) {
+            return $this->getOrCreateDefaultPortfolio($user);
+        }
+
+        $portfolio = PaperPortfolio::query()
+            ->where('user_id', $user->id)
+            ->where('id', $portfolioId)
+            ->where('is_active', true)
+            ->where('is_paper_only', true)
+            ->first();
+
+        if ($portfolio === null) {
+            abort(403, 'You are not authorized to access the requested paper portfolio.');
+        }
+
+        $this->resetDailyLossTrackingIfNewDay($portfolio);
+
+        return $portfolio;
+    }
+
+    /**
      * List all active paper portfolios owned by the user in deterministic ID order.
      *
      * @return Collection<int, PaperPortfolio>
@@ -236,7 +261,7 @@ class VirtualPortfolioService
     /**
      * Build dashboard summary metrics for the virtual portfolio.
      *
-     * @return array<string, float|int|string|bool>
+     * @return array<string, float|int|string|bool|null>
      */
     public function getSummary(PaperPortfolio $portfolio): array
     {
@@ -253,7 +278,7 @@ class VirtualPortfolioService
         $grossLosses = abs((float) $losingTrades->sum('net_pnl'));
         $profitFactor = $grossLosses > 0.0
             ? round($grossWins / $grossLosses, 2)
-            : ($grossWins > 0.0 ? 99.99 : 0.0);
+            : null;
 
         $maxDrawdownPct = $this->calculateMaxDrawdownPct(
             (float) $portfolio->starting_capital,
@@ -340,12 +365,17 @@ class VirtualPortfolioService
                 ->latest('received_at')
                 ->first();
 
-            if ($quote === null || in_array($quote->freshness_status, ['STALE', 'DISCONNECTED', 'UNAVAILABLE'], true)) {
+            if (
+                $quote === null
+                || $quote->exchange_timestamp === null
+                || $quote->received_at === null
+                || ! in_array(strtoupper((string) $quote->freshness_status), ['FRESH', 'REALTIME'], true)
+            ) {
                 return 0.0;
             }
 
             $maxQuoteAgeSec = (int) config('trading.market_data.max_quote_age_seconds', 120);
-            if ($quote->received_at !== null && $quote->received_at->lt(Carbon::now()->subSeconds($maxQuoteAgeSec))) {
+            if ($quote->received_at->lt(Carbon::now()->subSeconds($maxQuoteAgeSec))) {
                 return 0.0;
             }
 

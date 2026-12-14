@@ -48,6 +48,7 @@ class RiskManagementService
         float $referencePrice,
         ?float $limitPrice,
         float $stopLossPrice,
+        ?float $tickSize = null,
     ): array {
         $entrySim = $this->chargesService->simulateExecutionPrice(
             side: $side,
@@ -55,6 +56,8 @@ class RiskManagementService
             marketPrice: $referencePrice,
             quantity: max(1, $quantity),
             limitPrice: $limitPrice,
+            tickSize: $tickSize,
+            applyMarketableLimitSlippage: true,
         );
 
         $expectedEntry = $entrySim['executed_price'];
@@ -73,6 +76,7 @@ class RiskManagementService
             marketPrice: $stopLossPrice,
             quantity: max(1, $quantity),
             limitPrice: null,
+            tickSize: $tickSize,
         );
 
         $expectedStopExit = $slExitSim['executed_price'];
@@ -138,6 +142,7 @@ class RiskManagementService
         float $otherEntryToSlRisk = 0.0,
         float $otherCurrentToSlDownside = 0.0,
         ?array $existingPositionState = null,
+        ?float $tickSize = null,
     ): array {
         $safeQty = max(1, $quantity);
         $execSim = $this->chargesService->simulateExecutionPrice(
@@ -146,6 +151,8 @@ class RiskManagementService
             marketPrice: $referencePrice,
             quantity: $safeQty,
             limitPrice: $limitPrice,
+            tickSize: $tickSize,
+            applyMarketableLimitSlippage: true,
         );
         $chargesPreview = $this->chargesService->calculateCharges(
             side: OrderSide::Buy,
@@ -396,7 +403,7 @@ class RiskManagementService
             );
         }
 
-        if ($chargesPreview['net_value'] > ($availableCash + 0.0001)) {
+        if ($chargesPreview['net_value'] > (float) $availableCash) {
             return $buildResult(
                 false,
                 'INSUFFICIENT_CAPITAL',
@@ -849,11 +856,16 @@ class RiskManagementService
                 continue;
             }
 
+            $remainingQty = max(0, (int) $limitOrder->quantity - (int) $limitOrder->filled_quantity);
+            if ($remainingQty <= 0) {
+                continue;
+            }
+
             $limitRisk = $this->calculateSlippageAdjustedOrderRisk(
                 side: OrderSide::Buy,
                 orderType: OrderType::Limit,
                 style: $limitOrder->trading_style,
-                quantity: $limitOrder->quantity,
+                quantity: $remainingQty,
                 referencePrice: (float) $limitOrder->limit_price,
                 limitPrice: (float) $limitOrder->limit_price,
                 stopLossPrice: (float) $limitOrder->stop_loss_price,

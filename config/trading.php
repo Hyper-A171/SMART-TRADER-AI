@@ -172,9 +172,12 @@ return [
     |--------------------------------------------------------------------------
     | Simulated NSE Slippage & Transaction Charges
     |--------------------------------------------------------------------------
-    | Realistic paper-trading fee model for NSE equities (INR).
+    | Configurable paper-trading fee schedule assumptions (INR). Verify against
+    | current SEBI/NSE/broker circulars before relying on them for live estimates.
     */
+    'default_tick_size' => 0.05,
     'charges' => [
+        'schedule_version' => '2024-10_PAPER_ASSUMPTION',
         'market_slippage_bps' => (float) env('TRADING_SLIPPAGE_BPS', 5.0), // 0.05%
         'intraday_brokerage_pct' => 0.0003, // 0.03% capped at Rs 20 per order
         'swing_brokerage_pct' => 0.0000, // 0% delivery brokerage

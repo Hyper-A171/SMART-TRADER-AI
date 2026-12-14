@@ -85,13 +85,26 @@ class MarketDataService
                 continue;
             }
 
+            if (
+                ! is_numeric($cols[$openCol]) || ! is_numeric($cols[$highCol])
+                || ! is_numeric($cols[$lowCol]) || ! is_numeric($cols[$closeCol])
+            ) {
+                $skipped++;
+
+                continue;
+            }
+
             $open = (float) $cols[$openCol];
             $high = (float) $cols[$highCol];
             $low = (float) $cols[$lowCol];
             $close = (float) $cols[$closeCol];
-            $volume = $volCol !== null && isset($cols[$volCol]) ? max(0, (int) $cols[$volCol]) : 0;
+            $volume = $volCol !== null && isset($cols[$volCol]) && is_numeric($cols[$volCol]) ? max(0, (int) $cols[$volCol]) : 0;
 
-            if ($open <= 0.0 || $high <= 0.0 || $low <= 0.0 || $close <= 0.0 || $high < $low || $high < max($open, $close) || $low > min($open, $close)) {
+            if (
+                ! is_finite($open) || ! is_finite($high) || ! is_finite($low) || ! is_finite($close)
+                || $open <= 0.0 || $high <= 0.0 || $low <= 0.0 || $close <= 0.0
+                || $high < $low || $high < max($open, $close) || $low > min($open, $close)
+            ) {
                 $skipped++;
 
                 continue;
@@ -109,6 +122,8 @@ class MarketDataService
                 'volume' => $volume,
                 'source' => $source,
                 'is_demo' => $isDemo,
+                'is_completed' => true,
+                'quality_status' => 'VALID',
                 'created_at' => $now,
                 'updated_at' => $now,
             ];
@@ -128,11 +143,11 @@ class MarketDataService
                 MarketCandle::query()->upsert(
                     $chunk,
                     ['instrument_id', 'timeframe', 'candle_time', 'is_demo', 'source'],
-                    ['open', 'high', 'low', 'close', 'volume', 'updated_at']
+                    ['open', 'high', 'low', 'close', 'volume', 'is_completed', 'quality_status', 'updated_at']
                 );
             }
 
-            if ($latestClose !== null && $latestTime !== null) {
+            if ($latestClose !== null && $latestTime !== null && (! $isDemo || $instrument->is_demo_data)) {
                 $instrument->update([
                     'last_price' => round($latestClose, 4),
                     'is_demo_data' => $isDemo,
@@ -249,11 +264,31 @@ class MarketDataService
 
         $query->where('is_completed', true);
 
-        return $query
+        $rows = $query
             ->orderByDesc('candle_time')
-            ->limit($limit)
-            ->get()
-            ->reverse()
+            ->limit(max($limit, $limit * 2))
+            ->get();
+
+        if ($onlyDemo === null && $rows->contains(fn (MarketCandle $c): bool => ! (bool) $c->is_demo)) {
+            $rows = $rows->filter(fn (MarketCandle $c): bool => ! (bool) $c->is_demo);
+        }
+
+        $sourcePriority = static function (MarketCandle $c): int {
+            $src = strtolower((string) $c->source);
+
+            return match ($src) {
+                'upstox' => 0,
+                'csv_upload' => 1,
+                'demo_simulated' => 3,
+                default => 2,
+            };
+        };
+
+        return $rows
+            ->sortBy($sourcePriority)
+            ->unique(fn (MarketCandle $c): string => $c->candle_time->format('Y-m-d H:i:s'))
+            ->sortBy(fn (MarketCandle $c): int => $c->candle_time->getTimestamp())
+            ->slice(-$limit)
             ->values();
     }
 
@@ -405,9 +440,23 @@ class MarketDataService
         $dataSource = (string) $latest->source;
         $isDemoFeed = (bool) $latest->is_demo;
 
-        if ($validateStaleness) {
+        if ($validateStaleness && $mode !== 'DEMO') {
             $maxStaleMinutes = (int) config("trading.automation.max_candle_staleness_minutes.{$timeframe}", 90);
-            $ageMinutes = (int) $latestTime->diffInMinutes($effectiveAsOf, false);
+            $staleRefTime = $effectiveAsOf->copy();
+
+            // On closed NSE sessions/holidays in LIVE_MARKET_PAPER, measure age against the most recent completed trading close.
+            if ($mode === 'LIVE_MARKET_PAPER' && ! $this->calendarService->isMarketOpen($effectiveAsOf)) {
+                $sessionProbe = $effectiveAsOf->copy();
+                for ($d = 0; $d < 10; $d++) {
+                    if ($this->calendarService->isTradingDay($sessionProbe) && ($d > 0 || $sessionProbe->format('H:i') >= '15:30')) {
+                        $staleRefTime = $sessionProbe->copy()->setTime(15, 30, 0);
+                        break;
+                    }
+                    $sessionProbe->subDay()->setTime(15, 30, 0);
+                }
+            }
+
+            $ageMinutes = (int) $latestTime->diffInMinutes($staleRefTime, false);
             if ($ageMinutes > $maxStaleMinutes) {
                 return [
                     'ok' => false,
@@ -600,9 +649,9 @@ class MarketDataService
             'regression_r2' => $regression['r_squared'] ?? null,
         ];
 
-        $this->persistLatestIndicators($instrument, $timeframe, $latest);
-
         $isDemoCandles = $candles->contains(fn (MarketCandle $c): bool => (bool) $c->is_demo);
+
+        $this->persistLatestIndicators($instrument, $timeframe, $latest, $isDemoCandles);
 
         $tradeMarkers = [];
         if ($portfolio !== null && $candleList !== []) {
@@ -664,7 +713,7 @@ class MarketDataService
      *
      * @param  array<string, mixed>  $latest
      */
-    private function persistLatestIndicators(Instrument $instrument, string $timeframe, array $latest): void
+    private function persistLatestIndicators(Instrument $instrument, string $timeframe, array $latest, bool $isDemo = true): void
     {
         if (empty($latest['candle_time'])) {
             return;
@@ -722,6 +771,7 @@ class MarketDataService
             $upsertRows[] = [
                 'instrument_id' => $instrument->id,
                 'timeframe' => $timeframe,
+                'is_demo' => $isDemo,
                 'candle_time' => $candleTime,
                 'indicator_name' => $rec['name'],
                 'params_hash' => hash('sha256', json_encode($rec['params'], JSON_THROW_ON_ERROR)),
@@ -735,7 +785,7 @@ class MarketDataService
         if ($upsertRows !== []) {
             TechnicalIndicator::query()->upsert(
                 $upsertRows,
-                ['instrument_id', 'timeframe', 'candle_time', 'indicator_name', 'params_hash'],
+                ['instrument_id', 'timeframe', 'is_demo', 'candle_time', 'indicator_name', 'params_hash'],
                 ['value', 'values_json', 'updated_at']
             );
         }

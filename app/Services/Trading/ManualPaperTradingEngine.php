@@ -69,7 +69,11 @@ class ManualPaperTradingEngine
             throw new InvalidArgumentException('Manual orders currently support MARKET and LIMIT order types.');
         }
 
-        $quantity = (int) $payload['quantity'];
+        $rawQuantity = $payload['quantity'] ?? null;
+        $isValidIntegerQty = is_int($rawQuantity)
+            || (is_string($rawQuantity) && preg_match('/^\d+$/', trim($rawQuantity)) === 1)
+            || (is_float($rawQuantity) && is_finite($rawQuantity) && floor($rawQuantity) === $rawQuantity && $rawQuantity >= 1.0);
+        $quantity = $isValidIntegerQty ? (int) $rawQuantity : 0;
         $limitPrice = isset($payload['limit_price']) && $payload['limit_price'] !== ''
             ? round((float) $payload['limit_price'], 4)
             : null;
@@ -79,7 +83,8 @@ class ManualPaperTradingEngine
         $targetPrice = isset($payload['target_price']) && $payload['target_price'] !== ''
             ? round((float) $payload['target_price'], 4)
             : null;
-        $idempotencyKey = $payload['idempotency_key'] ?? (string) Str::uuid();
+        $rawIdempotencyKey = isset($payload['idempotency_key']) ? trim((string) $payload['idempotency_key']) : '';
+        $idempotencyKey = $rawIdempotencyKey !== '' ? $rawIdempotencyKey : (string) Str::uuid();
         $strategyId = isset($payload['strategy_id']) ? (int) $payload['strategy_id'] : null;
         $notes = $payload['notes'] ?? null;
         $exitReason = $payload['exit_reason'] ?? 'MANUAL_SELL';
@@ -94,6 +99,7 @@ class ManualPaperTradingEngine
                 $side,
                 $orderType,
                 $style,
+                $rawQuantity,
                 $quantity,
                 $limitPrice,
                 $stopLossPrice,
@@ -113,6 +119,32 @@ class ManualPaperTradingEngine
                     ->whereKey($portfolio->id)
                     ->lockForUpdate()
                     ->firstOrFail();
+
+                if (! $lockedPortfolio->is_active || ! $lockedPortfolio->is_paper_only) {
+                    $rejectionMessage = 'Orders are only permitted on active PAPER_ONLY portfolios.';
+
+                    return null;
+                }
+
+                if ($quantity < 1) {
+                    TradeDecisionLog::query()->create([
+                        'portfolio_id' => $lockedPortfolio->id,
+                        'instrument_id' => isset($payload['instrument_id']) ? (int) $payload['instrument_id'] : null,
+                        'strategy_id' => $strategyId,
+                        'event_type' => 'INVALID_ORDER_QUANTITY',
+                        'decision' => 'REJECTED',
+                        'reason' => 'Quantity must be a positive whole integer share count.',
+                        'risk_snapshot' => [
+                            'attempted_quantity' => $rawQuantity,
+                            'idempotency_key' => $idempotencyKey,
+                        ],
+                        'logged_at' => Carbon::now(),
+                    ]);
+
+                    $rejectionMessage = 'Quantity must be a positive whole integer share count (minimum 1).';
+
+                    return null;
+                }
 
                 $portfolioDataMode = strtoupper((string) ($lockedPortfolio->data_mode ?: 'DEMO'));
                 if ($replayExecutionPriceOverride !== null) {
@@ -163,6 +195,8 @@ class ManualPaperTradingEngine
                     marketPrice: $marketPrice,
                     quantity: max(1, $quantity),
                     limitPrice: $limitPrice,
+                    tickSize: (float) ($instrument->tick_size ?? config('trading.default_tick_size', 0.05)),
+                    applyMarketableLimitSlippage: true,
                 );
 
                 $chargesPreview = $this->chargesService->calculateCharges(
@@ -320,8 +354,8 @@ class ManualPaperTradingEngine
             throw $e;
         }
 
-        if ($rejectedOrder !== null) {
-            throw new PaperOrderRejectedException((string) $rejectionMessage, $rejectedOrder);
+        if ($rejectedOrder !== null || $rejectionMessage !== null) {
+            throw new PaperOrderRejectedException((string) ($rejectionMessage ?? 'Order rejected.'), $rejectedOrder);
         }
 
         return $resultOrder;
@@ -477,6 +511,8 @@ class ManualPaperTradingEngine
                 marketPrice: $marketPrice,
                 quantity: $execQty,
                 limitPrice: $limitPrice,
+                tickSize: (float) ($instrument->tick_size ?? config('trading.default_tick_size', 0.05)),
+                applyMarketableLimitSlippage: false,
             );
 
             $charges = $this->chargesService->calculateCharges(
@@ -811,6 +847,14 @@ class ManualPaperTradingEngine
             ]);
         }
 
+        if ($netDebit > (float) $portfolio->available_cash) {
+            throw new PaperOrderRejectedException(sprintf(
+                'Insufficient available cash (₹%.2f) for BUY fill debit (₹%.2f).',
+                (float) $portfolio->available_cash,
+                $netDebit
+            ));
+        }
+
         $portfolio->available_cash = DecimalMath::sub((float) $portfolio->available_cash, $netDebit);
         $portfolio->total_charges = DecimalMath::add((float) $portfolio->total_charges, $totalCharges);
         $this->recomputePortfolioAggregateBalances($portfolio);
@@ -838,6 +882,9 @@ class ManualPaperTradingEngine
                 'last_price' => $marketPrice,
                 'slippage_amount' => $execSim['slippage_amount'],
                 'is_demo_data' => (bool) $instrument->is_demo_data,
+                'fill_quantity' => $fillQuantity,
+                'fill_price' => $executedPrice,
+                'fill_charges' => $totalCharges,
             ],
             'logged_at' => $now,
         ]);
@@ -948,9 +995,28 @@ class ManualPaperTradingEngine
         $sellCharges = $charges['total_charges'];
         $netCredit = $charges['net_value'];
 
-        $proportionClosed = DecimalMath::div($sellQty, max(1, (int) $openPosition->quantity), 8);
-        $entryCostClosed = DecimalMath::mul((float) $openPosition->invested_value, $proportionClosed);
-        $entryChargesClosed = DecimalMath::mul((float) $openPosition->total_charges, $proportionClosed);
+        $buyAllocations = $this->computeFifoBuyAllocations($openPosition, $sellQty);
+
+        if ($buyAllocations !== [] && array_sum(array_column($buyAllocations, 'quantity')) === $sellQty) {
+            $entryCostClosed = 0.0;
+            $entryChargesClosed = 0.0;
+            foreach ($buyAllocations as $allocation) {
+                $entryCostClosed = DecimalMath::add(
+                    $entryCostClosed,
+                    DecimalMath::mul((int) $allocation['quantity'], (float) $allocation['executed_price'])
+                );
+                $entryChargesClosed = DecimalMath::add(
+                    $entryChargesClosed,
+                    (float) ($allocation['charges_allocated'] ?? 0.0)
+                );
+            }
+            $fifoEntryPrice = DecimalMath::div($entryCostClosed, max(1, $sellQty));
+        } else {
+            $proportionClosed = DecimalMath::div($sellQty, max(1, (int) $openPosition->quantity), 8);
+            $entryCostClosed = DecimalMath::mul((float) $openPosition->invested_value, $proportionClosed);
+            $entryChargesClosed = DecimalMath::mul((float) $openPosition->total_charges, $proportionClosed);
+            $fifoEntryPrice = (float) $openPosition->average_entry_price;
+        }
 
         $grossPnl = DecimalMath::sub($grossSaleValue, $entryCostClosed);
         $combinedTradeCharges = DecimalMath::add($entryChargesClosed, $sellCharges);
@@ -989,7 +1055,6 @@ class ManualPaperTradingEngine
         }
         $order->save();
 
-        $buyAllocations = $this->computeFifoBuyAllocations($openPosition, $sellQty);
         $primaryBuyOrderId = $buyAllocations[0]['buy_order_id'] ?? PaperOrder::query()
             ->where('portfolio_id', $portfolio->id)
             ->where('instrument_id', $instrument->id)
@@ -1011,7 +1076,7 @@ class ManualPaperTradingEngine
             'strategy_id' => $order->strategy_id ?? $openPosition->strategy_id,
             'trading_style' => $style->value,
             'quantity' => $sellQty,
-            'entry_price' => $openPosition->average_entry_price,
+            'entry_price' => $fifoEntryPrice,
             'exit_price' => $executedPrice,
             'stop_loss_price' => $openPosition->stop_loss_price,
             'target_price' => $openPosition->target_price,
@@ -1045,10 +1110,15 @@ class ManualPaperTradingEngine
         } else {
             $openPosition->quantity = $remainingQty;
             $openPosition->reserved_quantity = min((int) ($openPosition->reserved_quantity ?? 0), $remainingQty);
-            $openPosition->invested_value = DecimalMath::sub((float) $openPosition->invested_value, $entryCostClosed);
-            $openPosition->total_charges = DecimalMath::sub((float) $openPosition->total_charges, $entryChargesClosed);
+            $remainingInvested = max(0.0, DecimalMath::sub((float) $openPosition->invested_value, $entryCostClosed));
+            $openPosition->invested_value = $remainingInvested;
+            $openPosition->average_entry_price = DecimalMath::div($remainingInvested, $remainingQty);
+            $openPosition->total_charges = max(0.0, DecimalMath::sub((float) $openPosition->total_charges, $entryChargesClosed));
             $openPosition->current_price = $marketPrice;
-            $openPosition->unrealised_pnl = DecimalMath::mul(DecimalMath::sub($marketPrice, (float) $openPosition->average_entry_price), $remainingQty);
+            $openPosition->unrealised_pnl = DecimalMath::mul(
+                DecimalMath::sub($marketPrice, (float) $openPosition->average_entry_price),
+                $remainingQty
+            );
         }
         $openPosition->save();
 
@@ -1114,33 +1184,67 @@ class ManualPaperTradingEngine
      */
     private function computeFifoBuyAllocations(PaperPosition $position, int $sellQty): array
     {
-        $positionOrderIds = TradeDecisionLog::query()
+        $positionFillLogs = TradeDecisionLog::query()
+            ->with('order:id,side')
             ->where('position_id', $position->id)
             ->whereIn('event_type', ['ORDER_FILLED', 'ORDER_PARTIALLY_FILLED'])
             ->where('decision', 'EXECUTED')
             ->whereNotNull('order_id')
-            ->pluck('order_id')
-            ->unique()
-            ->all();
+            ->orderBy('id')
+            ->get()
+            ->filter(static fn (TradeDecisionLog $log): bool => $log->order?->side === OrderSide::Buy)
+            ->values();
 
-        $buyOrders = $positionOrderIds !== []
-            ? PaperOrder::query()
-                ->whereIn('id', $positionOrderIds)
-                ->where('side', OrderSide::Buy->value)
-                ->where('filled_quantity', '>', 0)
-                ->orderBy('id')
-                ->get()
-            : PaperOrder::query()
-                ->where('portfolio_id', $position->portfolio_id)
-                ->where('instrument_id', $position->instrument_id)
-                ->where('trading_style', $position->trading_style->value)
-                ->where('side', OrderSide::Buy->value)
-                ->where('filled_quantity', '>', 0)
-                ->where('placed_at', '>=', $position->opened_at->copy()->subSecond())
-                ->orderBy('id')
-                ->get();
+        $buyLots = [];
 
-        if ($buyOrders->isEmpty()) {
+        $hasCompleteTrancheMetadata = $positionFillLogs->isNotEmpty()
+            && $positionFillLogs->every(static fn (TradeDecisionLog $log): bool => isset($log->market_snapshot['fill_quantity'], $log->market_snapshot['fill_price']));
+
+        if ($hasCompleteTrancheMetadata) {
+            foreach ($positionFillLogs as $log) {
+                $trancheQty = (int) ($log->market_snapshot['fill_quantity'] ?? 0);
+                if ($trancheQty <= 0) {
+                    continue;
+                }
+
+                $buyLots[] = [
+                    'buy_order_id' => (int) $log->order_id,
+                    'quantity' => $trancheQty,
+                    'executed_price' => (float) $log->market_snapshot['fill_price'],
+                    'total_charges' => (float) ($log->market_snapshot['fill_charges'] ?? 0.0),
+                ];
+            }
+        } else {
+            $positionOrderIds = $positionFillLogs->pluck('order_id')->unique()->all();
+
+            $buyOrders = $positionOrderIds !== []
+                ? PaperOrder::query()
+                    ->whereIn('id', $positionOrderIds)
+                    ->where('side', OrderSide::Buy->value)
+                    ->where('filled_quantity', '>', 0)
+                    ->orderBy('id')
+                    ->get()
+                : PaperOrder::query()
+                    ->where('portfolio_id', $position->portfolio_id)
+                    ->where('instrument_id', $position->instrument_id)
+                    ->where('trading_style', $position->trading_style->value)
+                    ->where('side', OrderSide::Buy->value)
+                    ->where('filled_quantity', '>', 0)
+                    ->where('placed_at', '>=', $position->opened_at->copy()->subSecond())
+                    ->orderBy('id')
+                    ->get();
+
+            foreach ($buyOrders as $buyOrder) {
+                $buyLots[] = [
+                    'buy_order_id' => (int) $buyOrder->id,
+                    'quantity' => (int) $buyOrder->filled_quantity,
+                    'executed_price' => (float) ($buyOrder->executed_price ?? $position->average_entry_price),
+                    'total_charges' => (float) $buyOrder->total_charges,
+                ];
+            }
+        }
+
+        if ($buyLots === []) {
             return [];
         }
 
@@ -1152,8 +1256,8 @@ class ManualPaperTradingEngine
         $needed = $sellQty;
         $allocations = [];
 
-        foreach ($buyOrders as $buyOrder) {
-            $lotQty = (int) $buyOrder->filled_quantity;
+        foreach ($buyLots as $lot) {
+            $lotQty = (int) $lot['quantity'];
             if ($skipRemaining >= $lotQty) {
                 $skipRemaining -= $lotQty;
 
@@ -1169,14 +1273,14 @@ class ManualPaperTradingEngine
             }
 
             $chargesAllocated = DecimalMath::mul(
-                (float) $buyOrder->total_charges,
+                (float) $lot['total_charges'],
                 DecimalMath::div($takeQty, max(1, $lotQty), 8)
             );
 
             $allocations[] = [
-                'buy_order_id' => (int) $buyOrder->id,
+                'buy_order_id' => (int) $lot['buy_order_id'],
                 'quantity' => $takeQty,
-                'executed_price' => (float) ($buyOrder->executed_price ?? $position->average_entry_price),
+                'executed_price' => (float) $lot['executed_price'],
                 'charges_allocated' => $chargesAllocated,
             ];
 

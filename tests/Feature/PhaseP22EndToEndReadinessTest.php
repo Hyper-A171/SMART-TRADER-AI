@@ -648,15 +648,21 @@ class PhaseP22EndToEndReadinessTest extends TestCase
 
         Carbon::setTestNow(Carbon::parse('2026-12-11 10:15:00', 'Asia/Kolkata'));
         try {
-            // Confirm scheduler marks monitor & 15m scanner due at 10:15 IST (child OS procs cannot read SQLite :memory:, so dispatch due commands in-process).
+            // Confirm scheduler marks monitor & diagnostic due at 10:15 IST and staggered 15m scanner due at 10:17 IST.
             $dueCommands = collect(Schedule::events())
                 ->filter(fn ($event): bool => $event->isDue($this->app))
                 ->map(fn ($event): string => (string) $event->command)
                 ->implode(' | ');
 
             $this->assertStringContainsString('trading:monitor-positions --queued', $dueCommands);
-            $this->assertStringContainsString('trading:run-automation --timeframe=15m --queued', $dueCommands);
             $this->assertStringContainsString('trading:queue-diagnostic', $dueCommands);
+
+            Carbon::setTestNow(Carbon::parse('2026-12-11 10:17:00', 'Asia/Kolkata'));
+            $dueCommandsStaggered = collect(Schedule::events())
+                ->filter(fn ($event): bool => $event->isDue($this->app))
+                ->map(fn ($event): string => (string) $event->command)
+                ->implode(' | ');
+            $this->assertStringContainsString('trading:run-automation --timeframe=15m --queued', $dueCommandsStaggered);
 
             Artisan::call('trading:monitor-positions', ['--queued' => true]);
             Artisan::call('trading:run-automation', ['--timeframe' => '15m', '--queued' => true]);

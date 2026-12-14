@@ -29,18 +29,22 @@ class DashboardController extends Controller
     ): View {
         $user = Auth::user();
         $isAuthorizedOwner = $accessService->isAuthorizedOwner($user);
-        $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
+        $requestedPortfolioId = $request->query('portfolio_id') !== null ? (int) $request->query('portfolio_id') : null;
+        $portfolio = $portfolioService->resolveForUser($user, $requestedPortfolioId);
         $portfolio = $portfolioService->refreshPortfolioValuation($portfolio);
         $portfolios = $portfolioService->getUserPortfolios($user);
         $summary = $portfolioService->getSummary($portfolio);
 
+        $portfolioMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
         $instruments = Instrument::query()
             ->active()
             ->watchlist()
             ->orderBy('symbol')
             ->get()
-            ->map(function (Instrument $instrument) use ($portfolioService, $user, $portfolio): Instrument {
-                $instrument->setAttribute('last_price', $portfolioService->resolveMarketPrice($instrument, $user->id, $portfolio));
+            ->map(function (Instrument $instrument) use ($portfolioService, $user, $portfolio, $portfolioMode): Instrument {
+                $resolvedPrice = $portfolioService->resolveMarketPrice($instrument, $user->id, $portfolio);
+                $instrument->setAttribute('last_price', $resolvedPrice);
+                $instrument->setAttribute('quote_unavailable', $portfolioMode === 'LIVE_MARKET_PAPER' && $resolvedPrice <= 0.0);
 
                 return $instrument;
             });
@@ -75,9 +79,12 @@ class DashboardController extends Controller
             ? (string) $request->query('timeframe', '1d')
             : '1d';
 
-        $onlyDemo = ! $isAuthorizedOwner
-            ? true
-            : ($portfolio->data_mode === 'LIVE_MARKET_PAPER' ? false : null);
+        $mode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        $onlyDemo = match (true) {
+            ! $isAuthorizedOwner || $mode === 'DEMO' => true,
+            $mode === 'LIVE_MARKET_PAPER' => false,
+            default => null,
+        };
         $chartPayload = $chartInstrument !== null
             ? $marketDataService->buildChartAndIndicatorPayload($chartInstrument, $chartTimeframe, 90, $onlyDemo, $portfolio)
             : null;

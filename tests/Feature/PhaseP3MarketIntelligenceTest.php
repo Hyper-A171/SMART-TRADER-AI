@@ -141,14 +141,15 @@ class PhaseP3MarketIntelligenceTest extends TestCase
             $day = $baseDay->copy()->addDays($i);
             $d1 = ($i === 44) ? 2.5 : (($i % 3 === 0) ? -0.3 : 0.4);
             $p1 = round($p1 + $d1, 2);
+            $open = round($p1 - ($d1 * 0.6), 2);
             MarketCandle::query()->create([
                 'instrument_id' => $this->nhpc->id,
                 'timeframe' => '1d',
                 'candle_time' => $day->format('Y-m-d H:i:s'),
                 'candle_end_time' => $day->format('Y-m-d H:i:s'),
-                'open' => round($p1 - ($d1 * 0.6), 2),
-                'high' => round($p1 + 0.4, 2),
-                'low' => round($p1 - 0.5, 2),
+                'open' => $open,
+                'high' => round(max($p1, $open) + 0.4, 2),
+                'low' => round(min($p1, $open) - 0.5, 2),
                 'close' => $p1,
                 'volume' => $i === 44 ? 450000 : 120000, // RVOL spike for FOMO proxy check
                 'source' => 'demo_simulated',

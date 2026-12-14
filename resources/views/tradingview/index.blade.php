@@ -18,6 +18,14 @@
     </div>
 </div>
 
+@if (session('tv_rotated_secret') && Auth::user()?->isAdmin())
+    <div class="alert alert-warning border-warning shadow-sm small mb-4">
+        <div class="fw-bold mb-1">One-Time Rotated TradingView Webhook Secret (Shown Once)</div>
+        <code class="d-block p-2 bg-dark text-white rounded small mono">{{ session('tv_rotated_secret') }}</code>
+        <div class="text-muted mt-1">Copy this secret into your TradingView Alert webhook JSON payload immediately. It will not be displayed again.</div>
+    </div>
+@endif
+
 <div class="alert alert-info py-2 small mb-4">
     <strong>OPTIONAL ADVANCED INTEGRATION (NOT REQUIRED):</strong> TradingView Pine Script alert webhooks require a paid TradingView plan. Smart Trader AI's Free-First core architecture (<strong>Upstox Analytics Token + Lightweight Charts™ + Internal Laravel Strategy Engine</strong>) runs completely independently at ₹0 additional cost with webhooks disabled.
 </div>
@@ -45,9 +53,14 @@
     </div>
     <div class="col-md-3">
         <div class="kpi-card p-3 h-100">
-            <div class="kpi-label">Accepted / Rejected / Dup Events</div>
-            <div class="kpi-value mono">{{ $counts['accepted'] }} / {{ $counts['rejected'] }} / {{ $counts['duplicate'] }}</div>
-            <div class="text-muted">Last Alert: {{ $lastEvent?->received_at?->format('d M H:i:s') ?? 'Never' }}</div>
+            <div class="kpi-label">{{ Auth::user()?->isAdmin() ? 'Accepted / Rejected / Dup Events' : 'Your Cross-Validated Signals' }}</div>
+            @if (Auth::user()?->isAdmin())
+                <div class="kpi-value mono">{{ $counts['accepted'] }} / {{ $counts['rejected'] }} / {{ $counts['duplicate'] }}</div>
+                <div class="text-muted">Last Alert: {{ $lastEvent?->received_at?->timezone('Asia/Kolkata')->format('d M H:i:s') ?? 'Never' }} IST</div>
+            @else
+                <div class="kpi-value mono">{{ $signals->total() }} Signal(s)</div>
+                <div class="text-muted">Global webhook logs are restricted to administrators.</div>
+            @endif
         </div>
     </div>
     <div class="col-md-3">
@@ -167,7 +180,7 @@
             <tbody>
             @forelse ($signals as $sig)
                 <tr>
-                    <td class="mono text-muted">{{ $sig->created_at->format('d M H:i:s') }}</td>
+                    <td class="mono text-muted">{{ $sig->created_at->timezone('Asia/Kolkata')->format('d M H:i:s') }}</td>
                     <td class="fw-semibold">{{ $sig->instrument?->symbol }} / {{ $sig->timeframe }}</td>
                     <td>{{ $sig->strategy?->code }}</td>
                     <td class="mono">{{ $sig->external_action }} vs {{ $sig->internal_action ?? 'N/A' }}</td>
@@ -190,6 +203,7 @@
 
 {{-- Webhook Audit Events + Pine Script v6 Reference --}}
 <div class="row g-4">
+    @if (Auth::user()?->isAdmin())
     <div class="col-lg-6">
         <div class="card border-0 shadow-sm rounded-3">
             <div class="card-header bg-white border-bottom py-3">
@@ -224,8 +238,9 @@
             <div class="card-footer bg-white py-2">{{ $events->links() }}</div>
         </div>
     </div>
+    @endif
 
-    <div class="col-lg-6">
+    <div class="{{ Auth::user()?->isAdmin() ? 'col-lg-6' : 'col-12' }}">
         <div class="card border-0 shadow-sm rounded-3">
             <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
                 <h5 class="mb-0 fw-bold">Pine Script v6 Reference (`EMA_RSI_MOMENTUM`)</h5>

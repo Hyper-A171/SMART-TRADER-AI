@@ -20,7 +20,7 @@ class StatisticsMathService
     {
         $series = $this->normalizeNumericSeries($values, 1, 'mean');
 
-        return round(array_sum($series) / count($series), 8);
+        return array_sum($series) / count($series);
     }
 
     /**
@@ -47,7 +47,7 @@ class StatisticsMathService
 
         $divisor = $sample ? ($count - 1) : $count;
 
-        return round($sumSquaredDiffs / $divisor, 8);
+        return $sumSquaredDiffs / $divisor;
     }
 
     /**
@@ -59,7 +59,7 @@ class StatisticsMathService
      */
     public function standardDeviation(array $values, bool $sample = false): float
     {
-        return round(sqrt($this->variance($values, $sample)), 8);
+        return sqrt($this->variance($values, $sample));
     }
 
     /**
@@ -101,7 +101,7 @@ class StatisticsMathService
 
         $r = $cov / sqrt($varX * $varY);
 
-        return round(max(-1.0, min(1.0, $r)), 8);
+        return max(-1.0, min(1.0, $r));
     }
 
     /**
@@ -155,10 +155,10 @@ class StatisticsMathService
         $predictedNext = ($slope * $nextX) + $intercept;
 
         return [
-            'slope' => round($slope, 8),
-            'intercept' => round($intercept, 8),
-            'r_squared' => round(max(0.0, min(1.0, $rSquared)), 8),
-            'predicted_next' => round($predictedNext, 8),
+            'slope' => $slope,
+            'intercept' => $intercept,
+            'r_squared' => max(0.0, min(1.0, $rSquared)),
+            'predicted_next' => $predictedNext,
         ];
     }
 
@@ -189,10 +189,10 @@ class StatisticsMathService
         $mid = intdiv($count, 2);
 
         if ($count % 2 === 1) {
-            return round($series[$mid], 8);
+            return $series[$mid];
         }
 
-        return round(($series[$mid - 1] + $series[$mid]) / 2.0, 8);
+        return ($series[$mid - 1] + $series[$mid]) / 2.0;
     }
 
     /**
@@ -224,7 +224,7 @@ class StatisticsMathService
 
         $divisor = $sample ? ($count - 1) : $count;
 
-        return round($sumProduct / $divisor, 8);
+        return $sumProduct / $divisor;
     }
 
     /**
@@ -246,7 +246,7 @@ class StatisticsMathService
 
         $value = $target ?? $series[count($series) - 1];
 
-        return round(($value - $mean) / $stdDev, 8);
+        return ($value - $mean) / $stdDev;
     }
 
     /**
@@ -264,7 +264,7 @@ class StatisticsMathService
             if ($series[$i - 1] <= 0.0) {
                 throw new InvalidArgumentException('Prices must be strictly positive for percentage returns.');
             }
-            $returns[] = round((($series[$i] - $series[$i - 1]) / $series[$i - 1]) * 100.0, 8);
+            $returns[] = (($series[$i] - $series[$i - 1]) / $series[$i - 1]) * 100.0;
         }
 
         return $returns;
@@ -285,7 +285,7 @@ class StatisticsMathService
             if ($series[$i - 1] <= 0.0 || $series[$i] <= 0.0) {
                 throw new InvalidArgumentException('Prices must be strictly positive for log returns.');
             }
-            $returns[] = round(log($series[$i] / $series[$i - 1]), 8);
+            $returns[] = log($series[$i] / $series[$i - 1]);
         }
 
         return $returns;

@@ -454,8 +454,14 @@ class ExperimentValidationService
         $candCapital = (float) $candidateResult->final_capital;
         $baseNetPnl = round($baseCapital - (float) $baselineResult->initial_capital, 4);
         $candNetPnl = round($candCapital - (float) $candidateResult->initial_capital, 4);
-        $basePf = (float) $baselineResult->profit_factor;
-        $candPf = (float) $candidateResult->profit_factor;
+        $basePfRaw = $baselineResult->profit_factor;
+        $candPfRaw = $candidateResult->profit_factor;
+        $baseGrossProfit = (float) ($baselineResult->metrics_json['gross_profit'] ?? 0.0);
+        $candGrossProfit = (float) ($candidateResult->metrics_json['gross_profit'] ?? 0.0);
+        $baseNoLoss = $baseTrades > 0 && $basePfRaw === null && $baseGrossProfit > 0.0;
+        $candNoLoss = $candTrades > 0 && $candPfRaw === null && $candGrossProfit > 0.0;
+        $basePf = (float) ($basePfRaw ?? 0.0);
+        $candPf = (float) ($candPfRaw ?? 0.0);
         $baseExp = (float) $baselineResult->expectancy;
         $candExp = (float) $candidateResult->expectancy;
         $baseMdd = (float) $baselineResult->max_drawdown_pct;
@@ -492,13 +498,20 @@ class ExperimentValidationService
             );
         }
 
-        $minRequiredPf = max(1.0, $basePf);
-        if ($candPf < $minRequiredPf) {
+        if ($baseNoLoss && ! $candNoLoss) {
             $rejectionReasons[] = sprintf(
-                'Candidate profit factor (%.2f) is below required %.2f.',
-                $candPf,
-                $minRequiredPf
+                'Candidate profit factor (%.2f) did not match zero-loss baseline.',
+                $candPf
             );
+        } elseif (! $candNoLoss) {
+            $minRequiredPf = max(1.0, $basePf);
+            if ($candPf < $minRequiredPf) {
+                $rejectionReasons[] = sprintf(
+                    'Candidate profit factor (%.2f) is below required %.2f.',
+                    $candPf,
+                    $minRequiredPf
+                );
+            }
         }
 
         if ($candExp <= $baseExp) {

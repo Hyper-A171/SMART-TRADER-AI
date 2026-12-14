@@ -38,9 +38,15 @@ class PaperOrderController extends Controller
                 ->withErrors(['order' => $e->getMessage()]);
         }
 
+        if ($order->status === \App\Enums\OrderStatus::Rejected) {
+            return back()
+                ->withInput()
+                ->withErrors(['order' => $order->rejection_reason ?? 'Paper order was rejected by risk or execution validation.']);
+        }
+
         $symbol = $order->instrument?->symbol ?? 'NSE';
-        $message = $order->status->value === 'FILLED'
-            ? sprintf(
+        $message = match (true) {
+            $order->status === \App\Enums\OrderStatus::Filled => sprintf(
                 'Paper %s %d %s (%s) FILLED at ₹%.2f | Charges: ₹%.2f',
                 $order->side->value,
                 $order->quantity,
@@ -48,14 +54,23 @@ class PaperOrderController extends Controller
                 $order->trading_style->value,
                 (float) $order->executed_price,
                 (float) $order->total_charges
-            )
-            : sprintf(
+            ),
+            (int) $order->filled_quantity > 0 => sprintf(
+                'Paper %s LIMIT order PARTIALLY FILLED (%d/%d %s at ₹%.2f); remaining open.',
+                $order->side->value,
+                (int) $order->filled_quantity,
+                (int) $order->quantity,
+                $symbol,
+                (float) ($order->executed_price ?? $order->limit_price)
+            ),
+            default => sprintf(
                 'Paper %s LIMIT order for %d %s placed (OPEN at ₹%.2f).',
                 $order->side->value,
                 $order->quantity,
                 $symbol,
                 (float) $order->limit_price
-            );
+            ),
+        };
 
         return redirect()->route('dashboard')->with('status', $message);
     }
@@ -135,6 +150,12 @@ class PaperOrderController extends Controller
     {
         $user = Auth::user();
         $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
+        $dataMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+
+        if ($dataMode !== 'DEMO') {
+            abort(403, sprintf('Only DEMO portfolios can be reset. Active portfolio "%s" is in %s mode and protected from deletion.', $portfolio->name, $dataMode));
+        }
+
         $initialCapital = (float) config('trading.initial_capital', 1000.00);
         $todayIst = Carbon::now(config('trading.timezone', 'Asia/Kolkata'))->toDateString();
 

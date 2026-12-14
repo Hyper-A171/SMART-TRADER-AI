@@ -630,6 +630,8 @@ class TechnicalIndicatorService
         }
 
         $normalized = [];
+        $prevTimestamp = null;
+
         foreach ($candles as $candle) {
             if (! is_array($candle) || ! isset($candle['high'], $candle['low'], $candle['close'])) {
                 throw new InvalidArgumentException(
@@ -637,14 +639,36 @@ class TechnicalIndicatorService
                 );
             }
 
+            if (
+                ! is_numeric($candle['high'])
+                || ! is_numeric($candle['low'])
+                || ! is_numeric($candle['close'])
+                || (isset($candle['open']) && ! is_numeric($candle['open']))
+                || (isset($candle['volume']) && ! is_numeric($candle['volume']))
+            ) {
+                throw new InvalidArgumentException(
+                    sprintf('All OHLCV values for %s must be finite numeric inputs.', $context)
+                );
+            }
+
             $high = (float) $candle['high'];
             $low = (float) $candle['low'];
             $close = (float) $candle['close'];
+            $open = isset($candle['open']) ? (float) $candle['open'] : $close;
             $volume = isset($candle['volume']) ? (float) $candle['volume'] : 0.0;
 
-            if ($high < $low) {
+            if (
+                ! is_finite($high) || ! is_finite($low) || ! is_finite($close) || ! is_finite($open) || ! is_finite($volume)
+                || $high <= 0.0 || $low <= 0.0 || $close <= 0.0 || $open <= 0.0
+            ) {
                 throw new InvalidArgumentException(
-                    sprintf('Invalid candle in %s: high (%.4f) cannot be less than low (%.4f).', $context, $high, $low)
+                    sprintf('Invalid candle in %s: OHLC values must be finite and strictly positive.', $context)
+                );
+            }
+
+            if ($high < $low || $high < max($open, $close) || $low > min($open, $close)) {
+                throw new InvalidArgumentException(
+                    sprintf('Invalid candle in %s: OHLC bounds violated (L=%.4f, H=%.4f).', $context, $low, $high)
                 );
             }
 
@@ -655,8 +679,22 @@ class TechnicalIndicatorService
             }
 
             $date = null;
-            if (isset($candle['candle_time']) && is_string($candle['candle_time']) && strlen($candle['candle_time']) >= 10) {
-                $date = substr($candle['candle_time'], 0, 10);
+            if (isset($candle['candle_time']) && is_string($candle['candle_time']) && trim($candle['candle_time']) !== '') {
+                $ts = strtotime($candle['candle_time']);
+                if ($ts === false) {
+                    throw new InvalidArgumentException(
+                        sprintf('Invalid candle_time timestamp "%s" in %s.', $candle['candle_time'], $context)
+                    );
+                }
+                if ($prevTimestamp !== null && $ts < $prevTimestamp) {
+                    throw new InvalidArgumentException(
+                        sprintf('Candles for %s must be sorted in non-decreasing chronological order.', $context)
+                    );
+                }
+                $prevTimestamp = $ts;
+                if (strlen($candle['candle_time']) >= 10) {
+                    $date = substr($candle['candle_time'], 0, 10);
+                }
             }
 
             $normalized[] = [

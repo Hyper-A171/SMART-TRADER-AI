@@ -9,7 +9,7 @@ class PaperOrderRejectedException extends RuntimeException
 {
     public function __construct(
         string $message,
-        public readonly PaperOrder $order,
+        public readonly ?PaperOrder $order = null,
     ) {
         parent::__construct($message);
     }
