@@ -3,6 +3,9 @@
 namespace App\Services\Trading;
 
 use App\Models\LearningAlert;
+use App\Models\Instrument;
+use App\Models\MarketDataSyncRun;
+use Illuminate\Support\Facades\Cache;
 use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
 use App\Services\MarketData\ExchangeCalendarService;
@@ -142,7 +145,33 @@ class PositionMonitoringStateService
     }
 
     /** @return list<array<string, mixed>> */
-    public function snapshot(PaperPortfolio $portfolio): array
+    public function quoteSnapshot(PaperPortfolio $portfolio): array
+    {
+        if (! $portfolio->is_paper_only || $portfolio->data_mode !== 'LIVE_MARKET_PAPER') {
+            return [];
+        }
+        $instruments = Instrument::query()->where(fn ($q) => $q->active()->watchlist())
+            ->orWhereIn('id', $portfolio->positions()->where('status', 'OPEN')->select('instrument_id'))->get();
+        $rows = [];
+        $samples = $this->prices->liveQuotes($instruments, $portfolio);
+        foreach ($instruments as $instrument) {
+            $sample = $samples[$instrument->id];
+            $quote = $sample['quote'];
+            $exchange = $quote?->exchange_timestamp;
+            $received = $quote?->received_at;
+            $age = $exchange && $received ? max($exchange->diffInSeconds(now(), false), $received->diffInSeconds(now(), false)) : null;
+            $rows[$instrument->id] = [
+                'symbol' => $instrument->symbol, 'reason' => $sample['reason'],
+                'price' => $sample['price'] > 0 ? $sample['price'] : null,
+                'exchange' => $exchange?->toIso8601String(), 'received' => $received?->toIso8601String(),
+                'age' => $age === null ? null : (int) ceil($age),
+            ];
+        }
+
+        return $rows;
+    }
+
+    public function snapshot(PaperPortfolio $portfolio, ?array $quotes = null): array
     {
         if (! $portfolio->is_paper_only || $portfolio->data_mode !== 'LIVE_MARKET_PAPER') {
             return [];
@@ -153,19 +182,27 @@ class PositionMonitoringStateService
         $states = $hasHistory
             ? DB::table('position_monitoring_states')->where($scope)->get()->keyBy('instrument_id')
             : collect();
+        $quotes ??= $this->quoteSnapshot($portfolio);
+        $job = Cache::get('paper-monitor:last:'.$portfolio->id);
+        $sync = MarketDataSyncRun::query()->where('provider_code', $scope['provider_code'])
+            ->where('sync_type', 'QUOTES')->where('status', 'OK')->latest('id')->first();
         $open = $this->calendar->isMarketOpen();
         $rows = [];
-        foreach ($portfolio->positions()->with('instrument')->where('status', 'OPEN')->get()->unique('instrument_id') as $position) {
+        foreach ($portfolio->positions()->with('instrument')->where('status', 'OPEN')->get() as $position) {
             $state = $states->get($position->instrument_id);
-            $sample = $this->prices->liveQuote($position->instrument, $portfolio);
-            $timestamp = $sample['quote']?->exchange_timestamp;
+            $sample = $quotes[$position->instrument_id] ?? ['reason' => 'MISSING_QUOTE'];
+            $valid = $state?->last_valid_quote_at ? Carbon::parse($state->last_valid_quote_at, 'UTC') : null;
             $checked = $state ? Carbon::parse($state->last_checked_at, 'UTC') : null;
             $status = match (true) {
                 ! $open => 'MARKET CLOSED',
-                $sample['reason'] !== null => $sample['reason'],
+                ($job['status'] ?? null) === 'FAILED' => 'MONITORING_INTERRUPTED',
+                $sample['reason'] === 'DELAYED' => 'DELAYED',
+                $sample['reason'] !== null => 'UNAVAILABLE',
                 ! $hasHistory => 'HISTORY UNAVAILABLE',
-                ! $checked || $checked->lt(now()->subMinutes(2)) => 'CHECK OVERDUE',
-                $state->status !== 'HEALTHY' => 'AWAITING CHECK',
+                ! $checked || $checked->lt(now()->subMinutes(2)) => 'MONITORING_INTERRUPTED',
+                $state->status !== 'HEALTHY' || ! $valid || $valid->toIso8601String() !== $sample['exchange']
+                    || $checked->lt(Carbon::parse($sample['received'])) => 'AWAITING CHECK',
+                ($job['status'] ?? null) !== 'COMPLETED' || $checked->gt(Carbon::parse($job['finished'])) => 'MONITORING_INTERRUPTED',
                 default => 'HEALTHY',
             };
             $rows[] = [
@@ -173,7 +210,16 @@ class PositionMonitoringStateService
                 'provider' => strtoupper($scope['provider_code']),
                 'status' => $status,
                 'last_valid' => $state?->last_valid_quote_at ? Carbon::parse($state->last_valid_quote_at, 'UTC')->toIso8601String() : null,
-                'age' => $timestamp ? (int) $timestamp->diffInSeconds(now(), false) : null,
+                'portfolio_id' => $portfolio->id, 'position_id' => $position->id,
+                'quantity' => $position->quantity, 'entry' => $position->average_entry_price,
+                'age' => $sample['age'] ?? null, 'exchange' => $sample['exchange'] ?? null,
+                'received' => $sample['received'] ?? null, 'job' => $job,
+                'last_sync' => $sync?->finished_at?->toIso8601String(),
+                'failures' => $state?->consecutive_failures ?? null,
+                'reason' => $sample['reason'] ?? ($status === 'HEALTHY' ? null : $status),
+                'incident' => $state?->status === 'UNAVAILABLE' ? $state->incident_id : null,
+                'sl_eligible' => $status === 'HEALTHY' && $position->stop_loss_price > 0,
+                'target_eligible' => $status === 'HEALTHY' && $position->target_price > 0,
                 'checked' => $checked?->toIso8601String(),
                 'outage' => $state?->status === 'UNAVAILABLE' && $state->outage_started_at ? Carbon::parse($state->outage_started_at, 'UTC')->toIso8601String() : null,
                 'recovered' => $state?->recovered_at ? Carbon::parse($state->recovered_at, 'UTC')->toIso8601String() : null,

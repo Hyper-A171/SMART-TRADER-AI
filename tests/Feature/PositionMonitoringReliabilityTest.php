@@ -66,9 +66,132 @@ class PositionMonitoringReliabilityTest extends TestCase
         app()->call([new MonitorPaperPositionsJob($this->portfolio->id), 'handle']);
     }
 
+    public function test_calendar_year_protection_and_incident_lifecycle(): void
+    {
+        $q = $this->buy('YEARTEST');
+        $service = app(PositionMonitoringStateService::class);
+        $calendar = app(\App\Services\MarketData\ExchangeCalendarService::class);
+        $day = Carbon::parse('2026-01-01 09:15:00', 'Asia/Kolkata');
+        $sessions = 0;
+        for (; $day->year === 2026; $day->addDay()) {
+            $expected = $day->isWeekday() && ! isset(config('trading.nse_calendar.holidays')[$day->toDateString()]);
+            $this->assertFalse($calendar->isMarketOpen($day->copy()->subSecond()));
+            $this->assertSame($expected, $calendar->isMarketOpen($day), $day->toDateString());
+            $this->assertFalse($calendar->isMarketOpen($day->copy()->setTime(15, 31)));
+            $this->travelTo($day->copy()->utc());
+            if (! $expected) {
+                $this->assertSame('MARKET CLOSED', $service->snapshot($this->portfolio)[0]['status']);
+                continue;
+            }
+            $sessions++;
+            foreach ([0, 15, 30, 45] as $sec) {
+                $this->travelTo($day->copy()->utc()->addSeconds($sec));
+                $q->update(['exchange_timestamp' => now(), 'received_at' => now(), 'last_price' => 90]);
+                if ($sec) {
+                    $this->assertSame('AWAITING CHECK', $service->snapshot($this->portfolio)[0]['status']);
+                }
+                app()->call([new MonitorPaperPositionsJob($this->portfolio->id, false, null, 'year', true), 'handle']);
+                $this->assertSame('HEALTHY', $service->snapshot($this->portfolio)[0]['status']);
+            }
+            $this->travel(31)->seconds();
+            $q->update(['last_price' => 82]);
+            $this->tick();
+            $down = $service->snapshot($this->portfolio)[0];
+            $this->assertSame('DELAYED', $down['status']);
+            $this->assertFalse($down['sl_eligible']);
+            $this->assertNotNull($down['incident']);
+            $this->travel(90)->seconds();
+            $this->tick();
+            $stale = $service->snapshot($this->portfolio)[0];
+            $this->assertSame('UNAVAILABLE', $stale['status']);
+            $this->assertSame($down['incident'], $stale['incident']);
+            $q->update(['exchange_timestamp' => now(), 'received_at' => now(), 'last_price' => 90]);
+            $this->tick();
+            $this->assertTrue($service->snapshot($this->portfolio)[0]['sl_eligible']);
+        }
+        $this->assertGreaterThan(230, $sessions);
+        foreach (['PROVIDER_DATA_UNAVAILABLE', 'PROVIDER_DATA_RECOVERED'] as $event) {
+            $this->assertSame($sessions, LearningAlert::where('alert_type', $event)->count());
+        }
+        $this->assertDatabaseCount('paper_trades', 0);
+        $this->assertDatabaseCount('paper_orders', 1);
+        Http::assertNothingSent();
+    }
+
+    public function test_worker_history_and_failed_monitor_do_not_claim_false_health(): void
+    {
+        $q = $this->buy('NHPC');
+        $this->tick();
+        $control = app(\App\Services\Trading\AutomationControlService::class);
+        \App\Models\AutomationHeartbeat::create(['runner_key' => 'queue_worker', 'status' => 'OK', 'last_finished_at' => now()]);
+        $failures = \Illuminate\Support\Facades\DB::table('failed_jobs');
+        $failures->insert(['uuid' => 'old', 'connection' => 'database', 'queue' => 'default',
+            'payload' => '{}', 'exception' => 'old', 'failed_at' => now()->subDay()]);
+        $snapshot = $control->getAgentStatusSnapshot($this->portfolio);
+        $this->assertSame('READY', $snapshot['worker_status']);
+        $this->assertSame(1, $snapshot['queue_failed_jobs']);
+        $this->assertSame(90.0, $snapshot['quotes'][$q->instrument_id]['price']);
+        $failures->update(['failed_at' => now()]);
+        \Illuminate\Support\Facades\Cache::put('paper-monitor:last:'.$this->portfolio->id, ['status' => 'FAILED']);
+        $snapshot = $control->getAgentStatusSnapshot($this->portfolio);
+        $this->assertSame('DEGRADED', $snapshot['worker_status']);
+        $this->assertSame('MONITORING_INTERRUPTED', $snapshot['position_monitoring'][0]['status']);
+        $this->assertFalse($snapshot['position_monitoring'][0]['target_eligible']);
+        $this->tick();
+        $q->update(['received_at' => now()->addSecond()]);
+        $this->assertSame('UNAVAILABLE', $q->fresh()->currentFreshness());
+    }
+
+    public function test_failed_provider_request_and_late_worker_keep_one_incident(): void
+    {
+        $q = $this->buy('NHPC');
+        $this->tick();
+        config(['trading.market_data.auto_sync_enabled' => true]);
+        MarketDataProviderConnection::query()->create([
+            'provider_code' => 'upstox', 'display_name' => 'Upstox', 'auth_mode' => 'analytics_token',
+            'owner_user_id' => $this->portfolio->user_id, 'is_enabled' => true, 'connection_status' => 'CONNECTED',
+            'encrypted_credentials_json' => ['analytics_token' => 'fake-token'],
+        ]);
+        Http::fake(['https://api.upstox.com/*' => Http::response([], 401)]);
+        $created = now()->timestamp;
+        $this->travel(59)->seconds();
+        $job = new MonitorPaperPositionsJob($this->portfolio->id);
+        $queue = \Mockery::mock(\Illuminate\Contracts\Queue\Job::class);
+        $queue->shouldReceive('payload')->andReturn(['createdAt' => $created]);
+        $queue->shouldReceive('attempts')->andReturn(2);
+        $job->setJob($queue);
+        app()->call([$job, 'handle']);
+        $row = app(PositionMonitoringStateService::class)->snapshot($this->portfolio)[0];
+        $this->assertSame(59, $row['job']['queue_delay_seconds']);
+        $this->assertSame(2, $row['job']['attempt']);
+        $this->assertFalse($row['target_eligible']);
+        $this->assertSame('FAILED', MarketDataSyncRun::where('sync_type', 'QUOTES')->sole()->status);
+        $this->tick();
+        $this->assertSame(1, LearningAlert::where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')->count());
+        $this->assertDatabaseCount('paper_trades', 0);
+        $this->assertSame('DELAYED', $q->fresh()->currentFreshness());
+    }
+
+    public function test_normal_and_fast_jobs_share_the_same_execution_lock(): void
+    {
+        $normal = new MonitorPaperPositionsJob($this->portfolio->id);
+        $fast = new MonitorPaperPositionsJob($this->portfolio->id, false, null, null, true);
+        $middleware = $normal->middleware()[0];
+        $this->assertSame($middleware->getLockKey($normal), $fast->middleware()[0]->getLockKey($fast));
+        $lock = \Illuminate\Support\Facades\Cache::lock($middleware->getLockKey($normal), 90);
+        $this->assertTrue($lock->get());
+        try {
+            $fast->withFakeQueueInteractions();
+            $fast->middleware()[0]->handle($fast, fn () => $this->fail('Overlapping job ran'));
+            $fast->assertReleased();
+        } finally {
+            $lock->release();
+        }
+    }
+
     public static function ages(): array
     {
-        return [[0, 'REALTIME'], [30, 'REALTIME'], [31, 'DELAYED'], [120, 'DELAYED'], [121, 'STALE'], [-1, 'UNAVAILABLE']];
+        return [[0, 'REALTIME'], [30, 'REALTIME'], [31, 'DELAYED'], [59, 'DELAYED'], [120, 'DELAYED'], [121, 'STALE'], [-1, 'UNAVAILABLE']];
     }
 
     #[DataProvider('ages')]

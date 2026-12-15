@@ -28,6 +28,31 @@ Schedule::command('trading:monitor-positions --queued')
     ->withoutOverlapping(2)
     ->name('nse-paper-monitor');
 
+// Supplement the normal minute cycle only for live-data paper positions.
+if (config('trading.market_data.fast_protection') && config('trading.market_data.auto_sync_enabled')) {
+    Schedule::call(function (): void {
+        if (now()->second < 12 || ! app(\App\Services\MarketData\ExchangeCalendarService::class)->isMarketOpen()
+            || ! app(\App\Services\Trading\AutomationControlService::class)->isEnvironmentRunnerEnabled()) {
+            return;
+        }
+        $ids = \App\Models\PaperPortfolio::query()->where('is_active', true)->where('is_paper_only', true)
+            ->where('data_mode', 'LIVE_MARKET_PAPER')
+            ->whereHas('positions', fn ($q) => $q->where('status', 'OPEN'))->pluck('id');
+        if ($ids->isEmpty()) {
+            return;
+        }
+        $run = (string) \Illuminate\Support\Str::uuid();
+        try {
+            Artisan::call('trading:sync-market-data', ['--mode' => 'quotes']);
+        } finally {
+            // A failed fetch still needs a monitoring check and an incident if unsafe.
+            foreach ($ids as $id) {
+                \App\Jobs\MonitorPaperPositionsJob::dispatch($id, false, null, $run, true);
+            }
+        }
+    })->name('nse-paper-protection-refresh')->everyFifteenSeconds()->withoutOverlapping(2);
+}
+
 Schedule::command('trading:sync-market-data --mode=candles --timeframe=15m')
     ->everyFifteenMinutes()
     ->timezone($timezone)

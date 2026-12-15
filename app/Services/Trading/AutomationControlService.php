@@ -489,10 +489,12 @@ class AutomationControlService
 
         $workerBeat = AutomationHeartbeat::query()->where('runner_key', 'queue_worker')->first();
         $workerMinutes = max(5, (int) config('trading.market_data.queue_worker_stale_minutes', 15));
+        $recentFailures = $failedJobs > 0
+            ? DB::table('failed_jobs')->where('failed_at', '>=', now()->subMinutes($workerMinutes))->count() : 0;
         $workerStatus = match (true) {
             $workerBeat?->last_finished_at === null => 'UNVERIFIED',
             $workerBeat->last_finished_at->lt(Carbon::now()->subMinutes($workerMinutes)) => 'STALE',
-            $failedJobs > 0 || in_array($workerBeat->status, ['FAILED', 'ERROR'], true) => 'DEGRADED',
+            $recentFailures > 0 || in_array($workerBeat->status, ['FAILED', 'ERROR'], true) => 'DEGRADED',
             default => 'READY',
         };
         $schedulerStatus = match (true) {
@@ -531,7 +533,12 @@ class AutomationControlService
             $agentStatus = 'DATA_UNAVAILABLE';
         }
 
+        $monitor = app(PositionMonitoringStateService::class);
+        $quotes = $monitor->quoteSnapshot($portfolio);
+
         return [
+            'snapshot_at' => now()->utc()->toIso8601String(),
+            'quotes' => $quotes,
             'agent_status' => $agentStatus,
             'enabled_strategy_count' => $strategyCount,
             'environment_runner_enabled' => $envRunnerEnabled,
@@ -547,7 +554,7 @@ class AutomationControlService
             'data_source' => $dataSource,
             'replay_cursor_at' => $portfolio->replay_cursor_at?->format('Y-m-d H:i:s'),
             'session' => $session,
-            'position_monitoring' => app(PositionMonitoringStateService::class)->snapshot($portfolio),
+            'position_monitoring' => $monitor->snapshot($portfolio, $quotes),
             'monitoring_history_available' => $portfolio->data_mode !== 'LIVE_MARKET_PAPER'
                 || app(PositionMonitoringStateService::class)->historyAvailable(),
             'scheduler_status' => $schedulerStatus,
@@ -556,6 +563,7 @@ class AutomationControlService
             'next_scan_at' => $scannerBeat?->next_due_at?->toIso8601String() ?? $schedulerBeat?->next_due_at?->toIso8601String(),
             'queue_pending_jobs' => $pendingJobs,
             'queue_failed_jobs' => $failedJobs,
+            'recent_failed_jobs' => $recentFailures,
             'worker_status' => $workerStatus,
             'metrics' => [
                 'evaluated_count' => $evaluatedCount,

@@ -506,7 +506,13 @@ class MarketDataIngestionService
                 }
 
                 $exchTs = Carbon::parse((string) $quote['exchange_timestamp'], 'Asia/Kolkata')->utc();
-                $provTs = ! empty($quote['provider_timestamp']) ? Carbon::parse((string) $quote['provider_timestamp'], 'Asia/Kolkata')->utc() : $now;
+                $provTs = ! empty($quote['provider_timestamp']) ? Carbon::parse((string) $quote['provider_timestamp'], 'Asia/Kolkata')->utc() : null;
+                $received = isset($quote['response_received_at'])
+                    ? Carbon::parse($quote['response_received_at'])->utc() : $now;
+                if ($received->gt($now)) {
+                    $rejected++;
+                    continue;
+                }
 
                 MarketQuote::query()->updateOrCreate(
                     [
@@ -529,7 +535,7 @@ class MarketDataIngestionService
                         'freshness_status' => $check['freshness_status'],
                         'exchange_timestamp' => $exchTs,
                         'provider_timestamp' => $provTs,
-                        'received_at' => $now,
+                        'received_at' => $received,
                         'is_demo' => $isDemo,
                     ]
                 );

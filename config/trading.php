@@ -121,6 +121,8 @@ return [
         'retry_attempts' => (int) env('MARKET_DATA_RETRY_ATTEMPTS', 2),
         'retry_backoff_ms' => (int) env('MARKET_DATA_RETRY_BACKOFF_MS', 400),
         'token_expiry_warning_days' => (int) env('MARKET_DATA_TOKEN_WARNING_DAYS', 14),
+        // Opt in only after validating rate limits and the sub-minute scheduler.
+        'fast_protection' => (bool) env('MARKET_DATA_FAST_PROTECTION', false),
         'max_quote_age_seconds' => (int) env('MARKET_DATA_MAX_QUOTE_AGE_SECONDS', 120),
         'delayed_quote_threshold_seconds' => (int) env('MARKET_DATA_DELAYED_QUOTE_SECONDS', 30),
         'history_lookback_days' => [

@@ -342,20 +342,34 @@ class VirtualPortfolioService
     /** @return array{price: float, reason: ?string, quote: ?MarketQuote} */
     public function liveQuote(Instrument $instrument, PaperPortfolio $portfolio): array
     {
+        return $this->liveQuotes([$instrument], $portfolio)[$instrument->id];
+    }
+
+    /** Load a single provider batch for the entire dashboard. */
+    public function liveQuotes(iterable $instruments, PaperPortfolio $portfolio): array
+    {
+        $items = collect($instruments)->keyBy('id');
         $portfolio->loadMissing('user');
-        $reason = match (true) {
+        $denial = match (true) {
             ! $portfolio->is_paper_only || $portfolio->data_mode !== 'LIVE_MARKET_PAPER' => 'MODE_MISMATCH',
             ! app(MarketDataAccessService::class)->isAuthorizedOwner($portfolio->user) => 'UNAUTHORIZED',
-            ! $instrument->provider_instrument_id => 'MAPPING_MISSING',
             default => null,
         };
-        if ($reason !== null) {
-            return ['price' => 0.0, 'reason' => $reason, 'quote' => null];
-        }
-
-        $quote = MarketQuote::query()->where('instrument_id', $instrument->id)
+        $quotes = $denial ? collect() : MarketQuote::query()->whereIn('instrument_id', $items->keys())
             ->where('is_demo', false)->where('provider_code', config('trading.market_data.primary_provider', 'upstox'))
-            ->first();
+            ->get()->keyBy('instrument_id');
+
+        return $items->map(function (Instrument $instrument) use ($denial, $quotes) {
+            if ($denial || ! $instrument->provider_instrument_id) {
+                return ['price' => 0.0, 'reason' => $denial ?? 'MAPPING_MISSING', 'quote' => null];
+            }
+
+            return $this->classifyLiveQuote($quotes->get($instrument->id));
+        })->all();
+    }
+
+    private function classifyLiveQuote(?MarketQuote $quote): array
+    {
         $reason = match (true) {
             ! $quote => 'MISSING_QUOTE',
             ! is_finite((float) $quote->last_price) || (float) $quote->last_price <= 0 => 'INVALID_PRICE',

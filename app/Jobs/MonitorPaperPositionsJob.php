@@ -35,11 +35,12 @@ class MonitorPaperPositionsJob implements ShouldBeUnique, ShouldQueue
         public readonly bool $includeIntradaySquareOff = true,
         public readonly ?string $asOfIso = null,
         public readonly ?string $runUuid = null,
+        public readonly bool $protectionOnly = false,
     ) {}
 
     public function uniqueId(): string
     {
-        return 'monitor:'.$this->portfolioId;
+        return 'monitor:'.$this->portfolioId.(($this->protectionOnly ?? false) ? ':protection' : '');
     }
 
     /**
@@ -63,6 +64,11 @@ class MonitorPaperPositionsJob implements ShouldBeUnique, ShouldQueue
             return;
         }
 
+        $protectionOnly = $this->protectionOnly ?? false;
+        if ($protectionOnly && ($portfolio->data_mode !== 'LIVE_MARKET_PAPER' || ! app(ExchangeCalendarService::class)->isMarketOpen())) {
+            return;
+        }
+
         $asOf = $this->asOfIso !== null ? Carbon::parse($this->asOfIso) : null;
 
         if ($portfolio->data_mode === 'LIVE_MARKET_PAPER') {
@@ -74,14 +80,34 @@ class MonitorPaperPositionsJob implements ShouldBeUnique, ShouldQueue
             }
 
             try {
-                $this->refreshDelayedQuotes($portfolio);
+                if (! $protectionOnly) {
+                    $this->refreshDelayedQuotes($portfolio);
+                }
             } catch (Throwable $error) {
                 // The monitor must still record the outage if synchronization failed.
                 report($error);
             }
         }
 
-        $automatedTrading->monitorOpenPositionsAndLimitOrders($portfolio, $asOf, $this->runUuid);
+        $started = now()->utc();
+        $meta = [
+            'run' => $this->runUuid,
+            'started' => $started->toIso8601String(),
+            'attempt' => $this->attempts(),
+            'queue_delay_seconds' => isset($this->job) && isset($this->job->payload()['createdAt'])
+                ? max(0, $started->timestamp - (int) $this->job->payload()['createdAt']) : null,
+        ];
+        $key = 'paper-monitor:last:'.$portfolio->id;
+        try {
+            $automatedTrading->monitorOpenPositionsAndLimitOrders($portfolio, $asOf, $this->runUuid, $protectionOnly);
+        } catch (Throwable $error) {
+            Cache::put($key, $meta + ['status' => 'FAILED', 'finished' => now()->toIso8601String()], 86400);
+            throw $error;
+        }
+        Cache::put($key, $meta + ['status' => 'COMPLETED', 'finished' => now()->toIso8601String()], 86400);
+        if ($protectionOnly) {
+            return;
+        }
         $automatedTrading->processQueuedNextSessionSignals($portfolio->fresh(), $asOf, $this->runUuid);
 
         if ($this->includeIntradaySquareOff) {

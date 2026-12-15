@@ -222,15 +222,18 @@
                 @endif
             </div>
         @elseif ($agentSnapshot['data_mode'] === 'LIVE_MARKET_PAPER' && ! ($marketDataHealth['is_usable'] ?? false))
-            <div class="alert alert-danger py-2 small mb-3">
+            <div id="feedNotice" class="alert alert-danger py-2 small mb-3">
                 <strong>PROVIDER DISCONNECTED ({{ $marketDataHealth['connection_status'] ?? 'NOT_CONNECTED' }}):</strong> Live market quotes are unavailable; entries remain blocked rather than substituting DEMO data.
             </div>
         @elseif (($marketDataHealth['feed_mode'] ?? '') === 'DELAYED' || ($marketDataHealth['feed_mode'] ?? '') === 'STALE')
-            <div class="alert alert-warning py-2 small mb-3">
+            <div id="feedNotice" class="alert alert-warning py-2 small mb-3">
                 <strong>{{ $marketDataHealth['feed_mode'] }} MARKET DATA:</strong> Latest quote freshness is {{ $marketDataHealth['feed_mode'] }}. Verify provider rate limits or session status.
             </div>
         @endif
 
+        @if ($portfolio->data_mode === 'LIVE_MARKET_PAPER' && ($marketDataHealth['is_usable'] ?? false) && !in_array($marketDataHealth['feed_mode'] ?? '', ['DELAYED','STALE']))
+            <div id="feedNotice" class="alert alert-warning py-2 small mb-3" hidden></div>
+        @endif
         @if (! ($agentSnapshot['session']['is_open'] ?? true))
             <div class="alert alert-secondary py-2 small mb-3">
                 <strong>NSE MARKET CLOSED:</strong> {{ $agentSnapshot['session']['reason'] }}
@@ -297,7 +300,7 @@
                     @endif
                 </form>
                 @if ($latestChartQuote !== null && $portfolio->data_mode === 'LIVE_MARKET_PAPER')
-                    <div class="text-muted mono mt-1">
+                    <div class="text-muted mono mt-1" data-live-price="{{ $chartInstrument?->id }}">
                         Quote {{ $chartInstrument?->symbol }}: ₹{{ number_format((float) $latestChartQuote->last_price, 2) }} ({{ $latestChartQuote->currentFreshness() }} @ {{ $latestChartQuote->exchange_timestamp?->timezone('Asia/Kolkata')->format('d M H:i:s').' IST' }})
                     </div>
                 @endif
@@ -321,10 +324,10 @@
                     @if (! ($agentSnapshot['monitoring_history_available'] ?? false))
                         <p class="alert alert-warning mt-2" role="alert">Monitoring history unavailable. Last checks cannot be confirmed until the database migration completes.</p>
                     @endif
-                    <p class="small text-muted mt-2 mb-2">Stop-loss and target checks require a fresh quote. Times are shown in IST.</p>
+                    <p class="small text-muted mt-2 mb-2">Stop-loss and target checks require a fresh quote. Times are shown in IST. <span id="quoteSnapshotTime"></span></p>
                     <div class="table-responsive">
                         <table class="table table-sm align-middle small mb-2">
-                            <thead><tr><th>Instrument</th><th>Feed</th><th>Quote age</th><th>Status</th><th>Last check</th><th>Last valid quote</th><th>Outage since</th><th>Last recovery</th></tr></thead>
+                            <thead><tr><th>Instrument</th><th>Feed</th><th>Quote age</th><th>Status</th><th>Last check</th><th>Last valid quote</th><th>Outage since</th><th>Last recovery</th><th>SL / Target</th><th>Diagnostics</th></tr></thead>
                             <tbody id="feedHealthRows"></tbody>
                         </table>
                     </div>
@@ -464,7 +467,7 @@
                                 @endif
                             </td>
                             <td class="text-end mono">₹{{ number_format((float) $pos->average_entry_price, 2) }}</td>
-                            <td class="text-end mono">₹{{ number_format((float) $pos->current_price, 2) }}</td>
+                            <td class="text-end mono" data-live-price="{{ $pos->instrument_id }}" data-last="{{ $pos->current_price }}" data-position="{{ $pos->id }}" data-entry="{{ $pos->average_entry_price }}" data-qty="{{ $pos->quantity }}">@if($portfolio->data_mode === 'LIVE_MARKET_PAPER')LAST KNOWN PRICE @endif₹{{ number_format((float) $pos->current_price, 2) }}</td>
                             <td class="text-end mono">
                                 ₹{{ number_format((float) $pos->stop_loss_price, 2) }} /
                                 {{ $pos->target_price ? '₹' . number_format((float) $pos->target_price, 2) : '—' }}
@@ -539,7 +542,7 @@
                                 {{ $inst->name }}
                                 <span class="text-muted">({{ $inst->sector }})</span>
                             </td>
-                            <td class="text-end mono fw-semibold">
+                            <td class="text-end mono fw-semibold" data-live-price="{{ $inst->id }}">
                                 @if ($quoteMissing)
                                     <span class="badge bg-danger-subtle text-danger-emphasis">Unavailable</span>
                                 @else
@@ -1531,7 +1534,7 @@
             }) : '-';
             if (!rows?.length) {
                 const cell = body.insertRow().insertCell();
-                cell.colSpan = 8;
+                cell.colSpan = 10;
                 cell.textContent = rows ? 'No open paper positions' : 'Monitoring status unavailable';
                 return;
             }
@@ -1544,9 +1547,53 @@
                 status.textContent = item.status.replaceAll('_', ' ');
                 status.className = 'fw-semibold ' + (item.status === 'HEALTHY' ? 'text-success' : item.status === 'MARKET CLOSED' ? 'text-secondary' : 'text-danger');
                 for (const value of [item.checked, item.last_valid, item.outage, item.recovered]) row.insertCell().textContent = time(value);
+                row.insertCell().textContent = [item.sl_eligible, item.target_eligible].map(ok => ok ? 'Eligible' : 'Inactive').join(' / ');
+                const details = document.createElement('details');
+                const summary = document.createElement('summary');
+                summary.textContent = '#' + item.portfolio_id + ' · ' + (item.reason || 'Checked');
+                details.append(summary);
+                for (const [key, value] of Object.entries({
+                    Exchange: time(item.exchange), Received: time(item.received), 'Last OK batch': time(item.last_sync),
+                    Job: item.job?.status, Run: item.job?.run, Attempt: item.job?.attempt, 'Queue delay (s)': item.job?.queue_delay_seconds,
+                    Failures: item.failures, Incident: item.incident
+                })) {
+                    const line = document.createElement('div');
+                    line.textContent = key + ' · ' + (value ?? '—');
+                    details.append(line);
+                }
+                row.insertCell().append(details);
             }
         }
+        function renderQuotes(quotes, rows) {
+            if (!document.getElementById('feedHealthRows')) return;
+            const money = n => '₹' + Number(n).toFixed(2);
+            for (const cell of document.querySelectorAll('[data-live-price]')) {
+                const q = quotes?.[cell.dataset.livePrice];
+                const pos = cell.dataset.position;
+                const match = rows?.find(r => String(r.position_id) === pos);
+                const current = !pos || (match && Number(match.quantity) === Number(cell.dataset.qty) && Number(match.entry) === Number(cell.dataset.entry));
+                const price = current && q?.price;
+                if (price) cell.dataset.last = price;
+                const label = cell.tagName === 'DIV' ? (q?.symbol || '') + ' ' : '';
+                cell.textContent = label + (!current ? 'Refresh positions' : price ? money(price)
+                    : (cell.dataset.last ? 'LAST KNOWN PRICE ' + money(cell.dataset.last) + ' · ' : '') + (q?.reason || 'Unavailable'));
+                if (pos) {
+                    const pnl = cell.nextElementSibling.nextElementSibling;
+                    const net = (price - Number(cell.dataset.entry)) * Number(cell.dataset.qty);
+                    pnl.textContent = price ? money(net) : '—';
+                    pnl.classList.toggle('text-success', !!price && net >= 0);
+                    pnl.classList.toggle('text-danger', !!price && net < 0);
+                }
+            }
+            for (const opt of instrumentEl.options) {
+                const q = quotes?.[opt.value];
+                opt.dataset.price = q?.price || 0;
+                opt.textContent = opt.dataset.symbol + ' · ' + (q?.price ? money(q.price) : q?.reason || 'Unavailable');
+            }
+            updateFormUi();
+        }
         renderFeedHealth(@json($agentSnapshot['position_monitoring'] ?? null));
+        renderQuotes(@json($agentSnapshot['quotes'] ?? []), @json($agentSnapshot['position_monitoring'] ?? []));
         async function refreshAgentTelemetry() {
             if (document.hidden || updating) return;
             updating = true;
@@ -1558,12 +1605,21 @@
                 if (!resp.ok) throw new Error('Status unavailable');
                 const d = await resp.json();
                 renderFeedHealth(d.position_monitoring);
+                renderQuotes(d.quotes, d.position_monitoring);
+                const notice = document.getElementById('feedNotice');
+                if (notice) {
+                    const mode = d.provider_health?.feed_mode;
+                    notice.hidden = !['DELAYED', 'STALE'].includes(mode) && !!d.provider_health?.is_usable;
+                    notice.textContent = 'Provider feed · ' + (mode || 'Unavailable') + ' · See individual position checks below.';
+                }
                 const ist = value => value ? new Date(value).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : 'Not recorded';
+                const stamp = document.getElementById('quoteSnapshotTime');
+                if (stamp) stamp.textContent = 'Updated ' + ist(d.snapshot_at);
                 document.getElementById('agentLastHeartbeat').textContent = ist(d.last_heartbeat_at);
                 document.getElementById('agentLastScan').textContent = ist(d.last_scan_at);
                 document.getElementById('agentNextScan').textContent = ist(d.next_scan_at);
                 document.getElementById('agentSessionBadge').textContent = d.session.status + ' (' + d.session.ist_time + ')';
-                document.getElementById('agentQueueSummary').textContent = 'Orders Exec: ' + d.metrics.executed_orders + ' · Queued Jobs: ' + d.queue_pending_jobs + ' · Failed Jobs: ' + d.queue_failed_jobs;
+                document.getElementById('agentQueueSummary').textContent = 'Orders Exec: ' + d.metrics.executed_orders + ' · Queued Jobs: ' + d.queue_pending_jobs + ' · Recent failures: ' + d.recent_failed_jobs + ' · All failures: ' + d.queue_failed_jobs;
                 const statusEl = document.getElementById('agentStatusBadge');
                 const schedEl = document.getElementById('agentSchedulerStatus');
                 const workerEl = document.getElementById('agentWorkerStatus');
@@ -1591,6 +1647,7 @@
                 warning.textContent = '';
             } catch (_) {
                 renderFeedHealth(null);
+                renderQuotes(null, null);
                 warning.textContent = 'Status refresh failed. Showing last known values.';
             } finally {
                 clearTimeout(timeout);

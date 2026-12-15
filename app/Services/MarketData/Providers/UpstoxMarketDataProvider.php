@@ -552,7 +552,8 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
                         'ask_qty' => is_array($sellDepth) && isset($sellDepth['quantity']) ? (int) $sellDepth['quantity'] : null,
                         'market_status' => $this->calendarService->isMarketOpen() ? 'OPEN' : 'CLOSED',
                         'exchange_timestamp' => $exchTs?->toIso8601String(),
-                        'provider_timestamp' => $nowIso,
+                        'provider_timestamp' => null,
+                        'response_received_at' => $nowIso,
                     ];
                 }
             } catch (Throwable $e) {

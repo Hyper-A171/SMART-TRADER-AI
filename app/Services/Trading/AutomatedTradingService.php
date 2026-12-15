@@ -995,6 +995,7 @@ class AutomatedTradingService
         PaperPortfolio $portfolio,
         ?Carbon $asOf = null,
         ?string $runUuid = null,
+        bool $protectionOnly = false,
     ): array {
         $stopLossExits = 0;
         $targetExits = 0;
@@ -1024,7 +1025,7 @@ class AutomatedTradingService
             || $portfolio->automation_paused
             || $this->controlService->isGlobalEmergencyStopped();
 
-        $openOrders = PaperOrder::query()
+        $openOrders = $protectionOnly ? [] : PaperOrder::query()
             ->with('instrument')
             ->where('portfolio_id', $portfolio->id)
             ->where('status', OrderStatus::Open->value)
