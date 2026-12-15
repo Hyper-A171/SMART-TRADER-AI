@@ -318,6 +318,9 @@
                         <h5 class="mb-0 fw-bold" id="feedHeading">Position monitoring</h5>
                         <span class="badge bg-primary-subtle text-primary-emphasis">PAPER</span>
                     </div>
+                    @if (! ($agentSnapshot['monitoring_history_available'] ?? false))
+                        <p class="alert alert-warning mt-2" role="alert">Monitoring history unavailable. Last checks cannot be confirmed until the database migration completes.</p>
+                    @endif
                     <p class="small text-muted mt-2 mb-2">Stop-loss and target checks require a fresh quote. Times are shown in IST.</p>
                     <div class="table-responsive">
                         <table class="table table-sm align-middle small mb-2">
@@ -1543,7 +1546,7 @@
                 for (const value of [item.checked, item.last_valid, item.outage, item.recovered]) row.insertCell().textContent = time(value);
             }
         }
-        renderFeedHealth(@json($agentSnapshot['position_monitoring']));
+        renderFeedHealth(@json($agentSnapshot['position_monitoring'] ?? null));
         async function refreshAgentTelemetry() {
             if (document.hidden || updating) return;
             updating = true;

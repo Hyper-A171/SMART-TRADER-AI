@@ -21,6 +21,7 @@ use App\Services\Trading\VirtualPortfolioService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
@@ -183,6 +184,32 @@ class PositionMonitoringReliabilityTest extends TestCase
         $this->assertSame('SKIPPED', $log->fresh()->status);
         $this->assertSame(0, $log->fresh()->attempts);
         $this->assertDatabaseCount('telegram_notification_logs', 1);
+    }
+
+    public function test_pending_monitoring_migration_does_not_break_dashboard_or_protective_checks(): void
+    {
+        $quote = $this->buy('NHPC');
+        $this->actingAs($this->portfolio->user);
+        $query = '?portfolio_id='.$this->portfolio->id;
+        Schema::rename('position_monitoring_states', 'pending_monitoring_states');
+        try {
+            $this->get('/dashboard'.$query)->assertOk()->assertSee('Monitoring history unavailable');
+            $this->getJson('/automation/status'.$query)->assertOk()
+                ->assertJsonPath('position_monitoring.0.status', 'HISTORY UNAVAILABLE');
+            $quote->update(['exchange_timestamp' => now()->subMinutes(5), 'last_price' => 82]);
+            $this->tick();
+            $this->tick();
+            $this->assertDatabaseCount('paper_trades', 0);
+            $this->assertSame(1, LearningAlert::where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')->count());
+        } finally {
+            Schema::rename('pending_monitoring_states', 'position_monitoring_states');
+        }
+        $this->tick();
+        $this->assertSame(1, LearningAlert::where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')->count());
+        $quote->update(['exchange_timestamp' => now()]);
+        $this->tick();
+        $this->assertDatabaseCount('paper_trades', 1);
+        $this->assertSame(1, LearningAlert::where('alert_type', 'PROVIDER_DATA_RECOVERED')->count());
     }
 
     public function test_withdrawn_target_signal_cannot_close_a_position(): void

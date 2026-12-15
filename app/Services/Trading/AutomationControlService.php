@@ -548,6 +548,8 @@ class AutomationControlService
             'replay_cursor_at' => $portfolio->replay_cursor_at?->format('Y-m-d H:i:s'),
             'session' => $session,
             'position_monitoring' => app(PositionMonitoringStateService::class)->snapshot($portfolio),
+            'monitoring_history_available' => $portfolio->data_mode !== 'LIVE_MARKET_PAPER'
+                || app(PositionMonitoringStateService::class)->historyAvailable(),
             'scheduler_status' => $schedulerStatus,
             'last_heartbeat_at' => $schedulerBeat?->last_finished_at?->toIso8601String(),
             'last_scan_at' => $scannerBeat?->last_finished_at?->toIso8601String(),

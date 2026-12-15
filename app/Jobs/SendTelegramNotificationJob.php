@@ -8,7 +8,7 @@ use App\Services\Telegram\TelegramApiClient;
 use Carbon\Carbon;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
-use Illuminate\Support\Facades\DB;
+use App\Services\Trading\PositionMonitoringStateService;
 use Throwable;
 
 class SendTelegramNotificationJob implements ShouldQueue
@@ -46,12 +46,7 @@ class SendTelegramNotificationJob implements ShouldQueue
 
         if (str_starts_with((string) $log->dedup_key, 'tg:incident:')) {
             $incident = substr($log->dedup_key, strlen('tg:incident:'));
-            $active = DB::table('position_monitoring_states as s')
-                ->join('paper_portfolios as p', 'p.id', '=', 's.portfolio_id')
-                ->join('paper_positions as pos', 'pos.portfolio_id', '=', 'p.id')
-                ->whereColumn('pos.instrument_id', 's.instrument_id')
-                ->where('pos.status', 'OPEN')->where('p.user_id', $log->user_id)
-                ->where('s.incident_id', $incident)->where('s.status', 'UNAVAILABLE')->exists();
+            $active = app(PositionMonitoringStateService::class)->warningStillRelevant((int) $log->user_id, $incident);
             if (! $active) {
                 $log->update(['status' => 'SKIPPED', 'error_message' => 'Monitoring incident no longer active.']);
 
