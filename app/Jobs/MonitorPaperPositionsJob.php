@@ -98,13 +98,14 @@ class MonitorPaperPositionsJob implements ShouldBeUnique, ShouldQueue
                 ? max(0, $started->timestamp - (int) $this->job->payload()['createdAt']) : null,
         ];
         $key = 'paper-monitor:last:'.$portfolio->id;
+        Cache::put($key, $meta + ['status' => 'RUNNING'], 86400);
         try {
             $automatedTrading->monitorOpenPositionsAndLimitOrders($portfolio, $asOf, $this->runUuid, $protectionOnly);
         } catch (Throwable $error) {
-            Cache::put($key, $meta + ['status' => 'FAILED', 'finished' => now()->toIso8601String()], 86400);
+            Cache::put($key, $meta + ['status' => 'FAILED', 'finished' => now()->utc()->toIso8601String()], 86400);
             throw $error;
         }
-        Cache::put($key, $meta + ['status' => 'COMPLETED', 'finished' => now()->toIso8601String()], 86400);
+        Cache::put($key, $meta + ['status' => 'COMPLETED', 'finished' => now()->utc()->toIso8601String()], 86400);
         if ($protectionOnly) {
             return;
         }

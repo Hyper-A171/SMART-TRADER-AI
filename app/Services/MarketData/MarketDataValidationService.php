@@ -325,9 +325,38 @@ class MarketDataValidationService
             ];
         }
 
+        $recvAgeSeconds = 0;
+        if (! empty($quote['response_received_at'])) {
+            try {
+                $recvTs = Carbon::parse((string) $quote['response_received_at'], $tz);
+            } catch (\Throwable) {
+                $this->recordQualityIssue($providerCode, $instrument, null, 'INVALID_MARKET_DATA', 'Malformed quote response_received_at timestamp.', $quote);
+
+                return [
+                    'ok' => false,
+                    'rejection_code' => 'INVALID_MARKET_DATA',
+                    'freshness_status' => 'UNAVAILABLE',
+                    'reason' => 'Malformed response timestamp.',
+                ];
+            }
+
+            if ($recvTs->gt($now)) {
+                $this->recordQualityIssue($providerCode, $instrument, null, 'INVALID_MARKET_DATA', 'Quote response_received_at is in the future.', $quote);
+
+                return [
+                    'ok' => false,
+                    'rejection_code' => 'INVALID_MARKET_DATA',
+                    'freshness_status' => 'UNAVAILABLE',
+                    'reason' => 'Future response timestamp rejected.',
+                ];
+            }
+
+            $recvAgeSeconds = $recvTs->diffInSeconds($now, false);
+        }
+
         $maxAgeSeconds = (int) config('trading.market_data.max_quote_age_seconds', 120);
         $delayedSeconds = (int) config('trading.market_data.delayed_quote_threshold_seconds', 30);
-        $ageSeconds = $exchTs->diffInSeconds($now, false);
+        $ageSeconds = max($exchTs->diffInSeconds($now, false), $recvAgeSeconds);
         $freshness = MarketQuote::classifyAge($ageSeconds);
         if ($freshness === 'STALE') {
             $this->recordQualityIssue(

@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\AutomationHeartbeat;
 use App\Models\Instrument;
+use App\Models\MarketDataQualityLog;
 use App\Models\PaperOrder;
 use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
@@ -92,6 +93,45 @@ class SyncMarketDataCommand extends Command
         $startedCarbon = Carbon::now();
 
         try {
+            if ($mode === 'quotes') {
+                $livePortfolios = PaperPortfolio::query()->select('id')
+                    ->where('is_active', true)
+                    ->where('is_paper_only', true)
+                    ->where('data_mode', 'LIVE_MARKET_PAPER');
+
+                $unmappedLiveIds = PaperPosition::query()->select('instrument_id')
+                    ->whereIn('portfolio_id', clone $livePortfolios)
+                    ->where('status', 'OPEN')
+                    ->get()
+                    ->pluck('instrument_id')
+                    ->merge(
+                        PaperOrder::query()->select('instrument_id')
+                            ->whereIn('portfolio_id', clone $livePortfolios)
+                            ->where('status', 'OPEN')
+                            ->pluck('instrument_id')
+                    )
+                    ->unique();
+
+                if ($unmappedLiveIds->isNotEmpty()) {
+                    $unmappedInstruments = Instrument::query()
+                        ->whereIn('id', $unmappedLiveIds->all())
+                        ->whereNull('provider_instrument_id')
+                        ->get();
+
+                    foreach ($unmappedInstruments as $missingInst) {
+                        MarketDataQualityLog::query()->create([
+                            'provider_code' => $connection->provider_code,
+                            'instrument_id' => $missingInst->id,
+                            'symbol' => $missingInst->symbol,
+                            'timeframe' => null,
+                            'rejection_code' => 'SYMBOL_MAPPING_MISSING',
+                            'reason' => sprintf('Open LIVE_MARKET_PAPER position/order on %s has no provider_instrument_id mapping; excluded from quote sync.', $missingInst->symbol),
+                            'detected_at' => Carbon::now(),
+                        ]);
+                    }
+                }
+            }
+
             $watchlist = Instrument::query()
                 ->where(function (Builder $query) use ($mode): void {
                     $query->where(fn (Builder $stocks) => $stocks->active()->watchlist());

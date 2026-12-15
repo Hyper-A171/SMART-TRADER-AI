@@ -25,6 +25,7 @@ use App\Services\MarketData\MarketDataHealthService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Strategy\StrategySignalEvaluator;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Throwable;
@@ -1168,6 +1169,19 @@ class AutomatedTradingService
                     reason: $e->getMessage(),
                 );
             }
+        }
+
+        $existingJobMeta = Cache::get('paper-monitor:last:'.$portfolio->id);
+        if (($existingJobMeta['status'] ?? null) !== 'RUNNING') {
+            $finishedIso = Carbon::now()->utc()->toIso8601String();
+            Cache::put('paper-monitor:last:'.$portfolio->id, [
+                'run' => $runUuid,
+                'started' => $finishedIso,
+                'attempt' => 1,
+                'queue_delay_seconds' => 0,
+                'status' => 'COMPLETED',
+                'finished' => $finishedIso,
+            ], 86400);
         }
 
         return [

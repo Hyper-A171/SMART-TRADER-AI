@@ -69,6 +69,7 @@ class MarketDataHealthService
         $qualityIssuesToday = Schema::hasTable('market_data_quality_logs')
             ? MarketDataQualityLog::query()->where('detected_at', '>=', Carbon::now()->startOfDay())->count()
             : 0;
+        $timestampAnomalies = $this->detectHistoricalTimestampAnomalies($code);
 
         $rawAuthMode = strtolower((string) ($conn?->auth_mode ?? config('trading.market_data.default_auth_mode', 'analytics_token')));
         $safeAuthMode = in_array($rawAuthMode, ['analytics_token', 'oauth2', 'token'], true) ? $rawAuthMode : 'analytics_token';
@@ -99,7 +100,43 @@ class MarketDataHealthService
             'last_latency_ms' => $conn?->last_latency_ms,
             'last_error' => $conn?->last_error,
             'quality_issues_today' => $qualityIssuesToday,
+            'timestamp_anomalies' => $timestampAnomalies,
             'capabilities' => $caps,
+        ];
+    }
+
+    /**
+     * Read-only detector for legacy timezone mismatches where stored exchange_timestamp exceeds received_at.
+     * Never modifies existing database records.
+     *
+     * @return array{count: int, symbols: array<int, string>}
+     */
+    public function detectHistoricalTimestampAnomalies(?string $providerCode = null): array
+    {
+        if (! Schema::hasTable('market_quotes')) {
+            return ['count' => 0, 'symbols' => []];
+        }
+
+        $query = MarketQuote::query()
+            ->with('instrument:id,symbol')
+            ->whereNotNull('exchange_timestamp')
+            ->whereNotNull('received_at')
+            ->whereColumn('exchange_timestamp', '>', 'received_at');
+
+        if ($providerCode !== null && $providerCode !== '') {
+            $query->where('provider_code', strtolower($providerCode));
+        }
+
+        $rows = $query->get();
+
+        return [
+            'count' => $rows->count(),
+            'symbols' => $rows
+                ->map(static fn (MarketQuote $q): ?string => $q->instrument?->symbol)
+                ->filter()
+                ->unique()
+                ->values()
+                ->all(),
         ];
     }
 }

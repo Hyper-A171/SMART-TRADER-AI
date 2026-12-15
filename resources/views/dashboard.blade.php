@@ -1590,6 +1590,10 @@
                 opt.dataset.price = q?.price || 0;
                 opt.textContent = opt.dataset.symbol + ' · ' + (q?.price ? money(q.price) : q?.reason || 'Unavailable');
             }
+            for (const btn of document.querySelectorAll('.select-instrument-btn')) {
+                const q = quotes?.[btn.dataset.id];
+                btn.dataset.price = q?.price || 0;
+            }
             updateFormUi();
         }
         renderFeedHealth(@json($agentSnapshot['position_monitoring'] ?? null));
@@ -1609,7 +1613,8 @@
                 const notice = document.getElementById('feedNotice');
                 if (notice) {
                     const mode = d.provider_health?.feed_mode;
-                    notice.hidden = !['DELAYED', 'STALE'].includes(mode) && !!d.provider_health?.is_usable;
+                    const sessionOpen = !!d.session?.is_open;
+                    notice.hidden = !sessionOpen || (!['DELAYED', 'STALE'].includes(mode) && !!d.provider_health?.is_usable);
                     notice.textContent = 'Provider feed · ' + (mode || 'Unavailable') + ' · See individual position checks below.';
                 }
                 const ist = value => value ? new Date(value).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : 'Not recorded';

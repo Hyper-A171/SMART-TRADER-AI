@@ -18,6 +18,7 @@ use App\Models\UserStrategySetting;
 use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\MarketData\MarketDataHealthService;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -480,6 +481,26 @@ class AutomationControlService
             ->latest('id')
             ->first();
 
+        $lastMonitorJob = Cache::get('paper-monitor:last:'.$portfolio->id);
+        $workerMinutes = max(5, (int) config('trading.market_data.queue_worker_stale_minutes', 15));
+        $monitorBeat = AutomationHeartbeat::query()->where('runner_key', 'monitor')->first();
+        $activeLatestError = null;
+        if ($latestErrorLog !== null && $latestErrorLog->created_at !== null && $latestErrorLog->created_at->gte(Carbon::now()->subMinutes($workerMinutes))) {
+            $recoveredByJob = ($lastMonitorJob['status'] ?? null) === 'COMPLETED'
+                && ! empty($lastMonitorJob['finished'])
+                && Carbon::parse((string) $lastMonitorJob['finished'], 'UTC')->gt($latestErrorLog->created_at);
+            $recoveredByBeat = $monitorBeat !== null
+                && $monitorBeat->status === 'OK'
+                && $monitorBeat->last_finished_at !== null
+                && $monitorBeat->last_finished_at->gt($latestErrorLog->created_at);
+
+            if (! ($latestErrorLog->execution_mode === 'MONITOR' && ($recoveredByJob || $recoveredByBeat))) {
+                $activeLatestError = $latestErrorLog->error_message;
+            }
+        }
+        $beatError = ($scannerBeat !== null && in_array($scannerBeat->status, ['FAILED', 'ERROR'], true) ? $scannerBeat->last_error : null)
+            ?? ($schedulerBeat !== null && in_array($schedulerBeat->status, ['FAILED', 'ERROR'], true) ? $schedulerBeat->last_error : null);
+
         $summary = $this->portfolioService->getSummary($portfolio);
         $openRisk = $this->riskService->computeOtherOpenExposure($portfolio)['entry_to_sl_risk'];
         $maxRiskBudget = round($portfolio->totalPortfolioValue() * ((float) config('trading.max_aggregate_open_risk_pct', 3.0) / 100.0), 2);
@@ -565,6 +586,7 @@ class AutomationControlService
             'queue_failed_jobs' => $failedJobs,
             'recent_failed_jobs' => $recentFailures,
             'worker_status' => $workerStatus,
+            'last_monitor_job' => $lastMonitorJob,
             'metrics' => [
                 'evaluated_count' => $evaluatedCount,
                 'buy_signals' => $buyCount,
@@ -581,7 +603,7 @@ class AutomationControlService
                 'max_aggregate_risk' => $maxRiskBudget,
                 'risk_utilization_pct' => $riskUtilizationPct,
             ],
-            'latest_error' => $latestErrorLog?->error_message ?? $scannerBeat?->last_error ?? $schedulerBeat?->last_error,
+            'latest_error' => $activeLatestError ?? $beatError,
         ];
     }
 }

@@ -193,16 +193,30 @@ class PositionMonitoringStateService
             $sample = $quotes[$position->instrument_id] ?? ['reason' => 'MISSING_QUOTE'];
             $valid = $state?->last_valid_quote_at ? Carbon::parse($state->last_valid_quote_at, 'UTC') : null;
             $checked = $state ? Carbon::parse($state->last_checked_at, 'UTC') : null;
+            $sampleExchange = ! empty($sample['exchange']) ? Carbon::parse((string) $sample['exchange'], 'UTC') : null;
+            $sampleReceived = ! empty($sample['received']) ? Carbon::parse((string) $sample['received'], 'UTC') : null;
+            $jobFailed = ($job['status'] ?? null) === 'FAILED';
+            $jobFinished = ! empty($job['finished']) ? Carbon::parse((string) $job['finished'], 'UTC') : null;
+            $jobStaleRunning = ($job['status'] ?? null) === 'RUNNING'
+                && ! empty($job['started'])
+                && Carbon::parse((string) $job['started'], 'UTC')->lt(now()->subSeconds(90));
+            $jobOutOfOrder = is_array($job) && ! $jobFailed && (
+                ($job['status'] ?? null) !== 'COMPLETED'
+                || ($jobFinished !== null && $checked !== null && $checked->gt($jobFinished->copy()->addSecond()))
+            );
             $status = match (true) {
                 ! $open => 'MARKET CLOSED',
-                ($job['status'] ?? null) === 'FAILED' => 'MONITORING_INTERRUPTED',
+                $jobFailed || $jobStaleRunning => 'MONITORING_INTERRUPTED',
                 $sample['reason'] === 'DELAYED' => 'DELAYED',
                 $sample['reason'] !== null => 'UNAVAILABLE',
                 ! $hasHistory => 'HISTORY UNAVAILABLE',
                 ! $checked || $checked->lt(now()->subMinutes(2)) => 'MONITORING_INTERRUPTED',
-                $state->status !== 'HEALTHY' || ! $valid || $valid->toIso8601String() !== $sample['exchange']
-                    || $checked->lt(Carbon::parse($sample['received'])) => 'AWAITING CHECK',
-                ($job['status'] ?? null) !== 'COMPLETED' || $checked->gt(Carbon::parse($job['finished'])) => 'MONITORING_INTERRUPTED',
+                $state->status !== 'HEALTHY'
+                    || ! $valid
+                    || ! $sampleExchange
+                    || ! $valid->equalTo($sampleExchange)
+                    || ($sampleReceived !== null && $checked->lt($sampleReceived)) => 'AWAITING CHECK',
+                $jobOutOfOrder => 'MONITORING_INTERRUPTED',
                 default => 'HEALTHY',
             };
             $rows[] = [
