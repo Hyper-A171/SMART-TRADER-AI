@@ -2,11 +2,15 @@
 
 namespace Tests\Feature;
 
+use App\Jobs\SendTelegramNotificationJob;
+use App\Models\LearningAlert;
 use App\Models\PaperPortfolio;
 use App\Models\TelegramLink;
 use App\Models\TelegramNotificationLog;
 use App\Models\User;
+use App\Services\Telegram\TelegramApiClient;
 use App\Services\Telegram\TelegramCommandService;
+use App\Services\Telegram\TelegramNotificationService;
 use App\Services\Trading\VirtualPortfolioService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
@@ -15,6 +19,40 @@ use Tests\TestCase;
 class MasterRemediationTelegramTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_recovery_stays_in_dashboard_even_for_pending_jobs_but_outage_alerts_still_send(): void
+    {
+        config(['telegram.enabled' => true, 'telegram.bot_token' => 'fake-test', 'queue.default' => 'sync']);
+        Http::fake(['*' => Http::response(['ok' => true, 'result' => ['message_id' => 1]])]);
+        $user = User::factory()->create();
+        $link = TelegramLink::query()->create([
+            'user_id' => $user->id, 'telegram_chat_id' => '12345', 'telegram_user_id' => '12345',
+            'verified_at' => now(), 'is_active' => true, 'notify_system_alerts' => true,
+        ]);
+        $recovery = LearningAlert::query()->create([
+            'user_id' => $user->id, 'alert_type' => 'PROVIDER_DATA_RECOVERED', 'severity' => 'INFO',
+            'dedup_key' => 'recovered-1', 'title' => 'Feed recovered', 'message' => 'Quote restored',
+        ]);
+        $service = app(TelegramNotificationService::class);
+        $this->assertNull($service->dispatchForLearningAlert($recovery));
+        $this->assertModelExists($recovery);
+        $this->assertDatabaseCount('telegram_notification_logs', 0);
+
+        $pending = TelegramNotificationLog::query()->create([
+            'user_id' => $user->id, 'telegram_link_id' => $link->id, 'event_type' => $recovery->alert_type,
+            'dedup_key' => 'old-recovery', 'status' => 'QUEUED', 'message_preview' => 'Quote restored',
+        ]);
+        (new SendTelegramNotificationJob($pending->id, 'Quote restored'))->handle(app(TelegramApiClient::class));
+        $this->assertSame('SKIPPED', $pending->fresh()->status);
+        Http::assertNothingSent();
+
+        $warning = LearningAlert::query()->create([
+            'user_id' => $user->id, 'alert_type' => 'PROVIDER_DATA_UNAVAILABLE', 'severity' => 'HIGH',
+            'dedup_key' => 'outage-2', 'title' => 'Unmonitored position', 'message' => 'Quote unavailable',
+        ]);
+        $this->assertSame('SENT', $service->dispatchForLearningAlert($warning)?->fresh()->status);
+        Http::assertSentCount(1);
+    }
 
     #[\PHPUnit\Framework\Attributes\TestWith([200, 'SENT'])]
     #[\PHPUnit\Framework\Attributes\TestWith([403, 'FAILED'])]

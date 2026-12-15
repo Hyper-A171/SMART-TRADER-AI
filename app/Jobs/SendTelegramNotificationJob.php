@@ -37,6 +37,12 @@ class SendTelegramNotificationJob implements ShouldQueue
             return;
         }
 
+        if (TelegramNotificationLog::isDashboardOnly((string) $log->event_type)) {
+            $log->update(['status' => 'SKIPPED', 'error_message' => 'Recovery recorded in dashboard only.']);
+
+            return;
+        }
+
         $link = $log->link;
         if ($link === null || ! $link->isVerified()) {
             $log->update([

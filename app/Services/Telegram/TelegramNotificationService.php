@@ -27,7 +27,8 @@ class TelegramNotificationService
 
     public function dispatchForLearningAlert(LearningAlert $alert): ?TelegramNotificationLog
     {
-        if (! (bool) config('telegram.enabled', false) || $alert->user_id === null) {
+        if (! (bool) config('telegram.enabled', false) || $alert->user_id === null
+            || TelegramNotificationLog::isDashboardOnly((string) $alert->alert_type)) {
             return null;
         }
 
