@@ -52,27 +52,32 @@ class MarketQuote extends Model
         ];
     }
 
+    public static function classifyAge(float $seconds): string
+    {
+        return match (true) {
+            $seconds < 0 => 'UNAVAILABLE',
+            $seconds > (int) config('trading.market_data.max_quote_age_seconds', 120) => 'STALE',
+            $seconds > (int) config('trading.market_data.delayed_quote_threshold_seconds', 30) => 'DELAYED',
+            default => 'REALTIME',
+        };
+    }
+
     public function currentFreshness(): string
     {
         $now = now();
-        $status = strtoupper((string) $this->freshness_status);
-        foreach ([$this->exchange_timestamp, $this->received_at] as $timestamp) {
-            if ($timestamp === null || $timestamp->gt($now)) {
-                return 'UNAVAILABLE';
-            }
-
-            $age = $timestamp->diffInSeconds($now);
-            if ($age > (int) config('trading.market_data.max_quote_age_seconds', 120)) {
-                return 'STALE';
-            }
-
-            if ($age > (int) config('trading.market_data.delayed_quote_threshold_seconds', 30)
-                && in_array($status, ['FRESH', 'REALTIME'], true)) {
-                $status = 'DELAYED';
-            }
+        if (! $this->exchange_timestamp || ! $this->received_at
+            || $this->exchange_timestamp->gt($now) || $this->received_at->gt($now)) {
+            return 'UNAVAILABLE';
         }
 
-        return $status;
+        $age = max($this->exchange_timestamp->diffInSeconds($now), $this->received_at->diffInSeconds($now));
+        $current = self::classifyAge($age);
+        $stored = strtoupper((string) $this->freshness_status);
+        if ($current === 'STALE' || $stored === 'STALE') {
+            return 'STALE';
+        }
+
+        return in_array($stored, ['FRESH', 'REALTIME'], true) ? $current : $stored;
     }
 
     public function instrument(): BelongsTo

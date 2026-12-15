@@ -3,6 +3,7 @@
 namespace App\Services\MarketData;
 
 use App\Models\Instrument;
+use App\Models\MarketQuote;
 use App\Models\MarketDataQualityLog;
 use Carbon\Carbon;
 
@@ -70,11 +71,11 @@ class MarketDataValidationService
             }
             $seenTimes[$key] = true;
 
-            $rawOpen = $bar['open'];
-            $rawHigh = $bar['high'];
-            $rawLow = $bar['low'];
-            $rawClose = $bar['close'];
-            $rawVol = $bar['volume'] ?? 0;
+            $rawOpen = $bar['open'] ?? null;
+            $rawHigh = $bar['high'] ?? null;
+            $rawLow = $bar['low'] ?? null;
+            $rawClose = $bar['close'] ?? null;
+            $rawVol = $bar['volume'] ?? null;
 
             if (
                 ! is_numeric($rawOpen) || ! is_numeric($rawHigh) || ! is_numeric($rawLow) || ! is_numeric($rawClose) || ! is_numeric($rawVol)
@@ -96,7 +97,7 @@ class MarketDataValidationService
                 ! is_finite($open) || ! is_finite($high) || ! is_finite($low) || ! is_finite($close)
                 || $open <= 0.0 || $high <= 0.0 || $low <= 0.0 || $close <= 0.0
                 || $high < $low || $high < max($open, $close) || $low > min($open, $close)
-                || $volume < 0
+                || ! is_finite((float) $rawVol) || (float) $rawVol < 0 || (float) $rawVol !== (float) $volume
             ) {
                 $this->recordQualityIssue(
                     $providerCode,
@@ -260,14 +261,14 @@ class MarketDataValidationService
             ];
         }
 
-        if (isset($quote['volume']) && (! is_numeric($quote['volume']) || (int) $quote['volume'] < 0)) {
-            $this->recordQualityIssue($providerCode, $instrument, null, 'INVALID_MARKET_DATA', 'Negative quote volume rejected.', $quote);
+        if (isset($quote['volume']) && (! is_numeric($quote['volume']) || ! is_finite((float) $quote['volume']) || (float) $quote['volume'] < 0 || (float) $quote['volume'] !== (float) (int) $quote['volume'])) {
+            $this->recordQualityIssue($providerCode, $instrument, null, 'INVALID_MARKET_DATA', 'Invalid quote volume rejected.', $quote);
 
             return [
                 'ok' => false,
                 'rejection_code' => 'INVALID_MARKET_DATA',
                 'freshness_status' => 'UNAVAILABLE',
-                'reason' => 'Negative quote volume.',
+                'reason' => 'Invalid quote volume.',
             ];
         }
 
@@ -313,7 +314,7 @@ class MarketDataValidationService
             ];
         }
 
-        if ($exchTs->gt($now->copy()->addSeconds(30))) {
+        if ($exchTs->gt($now)) {
             $this->recordQualityIssue($providerCode, $instrument, null, 'INVALID_MARKET_DATA', 'Quote exchange_timestamp is in the future.', $quote);
 
             return [
@@ -324,11 +325,11 @@ class MarketDataValidationService
             ];
         }
 
-        $maxAgeSeconds = max(10, (int) config('trading.market_data.max_quote_age_seconds', 120));
-        $delayedSeconds = max(5, (int) config('trading.market_data.delayed_quote_threshold_seconds', 30));
-
-        $ageSeconds = (int) $exchTs->diffInSeconds($now, false);
-        if ($ageSeconds > $maxAgeSeconds) {
+        $maxAgeSeconds = (int) config('trading.market_data.max_quote_age_seconds', 120);
+        $delayedSeconds = (int) config('trading.market_data.delayed_quote_threshold_seconds', 30);
+        $ageSeconds = $exchTs->diffInSeconds($now, false);
+        $freshness = MarketQuote::classifyAge($ageSeconds);
+        if ($freshness === 'STALE') {
             $this->recordQualityIssue(
                 $providerCode,
                 $instrument,
@@ -345,8 +346,6 @@ class MarketDataValidationService
                 'reason' => sprintf('Quote is %d seconds old.', $ageSeconds),
             ];
         }
-
-        $freshness = $ageSeconds <= $delayedSeconds ? 'REALTIME' : 'DELAYED';
 
         return [
             'ok' => true,

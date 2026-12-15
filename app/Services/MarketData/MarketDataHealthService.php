@@ -60,16 +60,9 @@ class MarketDataHealthService
             ? MarketQuote::query()->where('provider_code', $code)->latest('received_at')->first()
             : null;
 
-        $maxQuoteAge = max(10, (int) config('trading.market_data.max_quote_age_seconds', 120));
-        $quoteReceivedFresh = $latestQuote !== null
-            && $latestQuote->received_at !== null
-            && $latestQuote->exchange_timestamp !== null
-            && $latestQuote->received_at->gte(Carbon::now()->subSeconds($maxQuoteAge));
-
         $feedMode = match (true) {
             $status !== 'CONNECTED' => 'DISCONNECTED',
             $latestQuote === null => 'REST_POLLING',
-            ! $quoteReceivedFresh => 'STALE',
             default => $latestQuote->currentFreshness(),
         };
 

@@ -545,7 +545,7 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
                         'high_price' => isset($ohlc['high']) ? (float) $ohlc['high'] : null,
                         'low_price' => isset($ohlc['low']) ? (float) $ohlc['low'] : null,
                         'close_price' => isset($ohlc['close']) ? (float) $ohlc['close'] : null,
-                        'volume' => $item['volume'] ?? 0,
+                        'volume' => $item['volume'] ?? null,
                         'bid_price' => is_array($buyDepth) && isset($buyDepth['price']) ? (float) $buyDepth['price'] : null,
                         'ask_price' => is_array($sellDepth) && isset($sellDepth['price']) ? (float) $sellDepth['price'] : null,
                         'bid_qty' => is_array($buyDepth) && isset($buyDepth['quantity']) ? (int) $buyDepth['quantity'] : null,

@@ -784,7 +784,7 @@ class AutomatedTradingService
                     portfolio: $portfolio,
                     strategy: $strategy,
                     instrument: $instrument,
-                    orderId: $e->order->id,
+                    orderId: $e->order?->id,
                     strategyVersion: $strategyVersion,
                     executionMode: $dataMode,
                     dataSource: $feed['data_source'],
@@ -801,7 +801,7 @@ class AutomatedTradingService
                 return [
                     'status' => 'REJECTED',
                     'action' => 'BUY',
-                    'order_id' => $e->order->id,
+                    'order_id' => $e->order?->id,
                     'message' => $e->getMessage(),
                     'rejection_code' => 'EXECUTION_REJECTED',
                 ];
@@ -910,7 +910,7 @@ class AutomatedTradingService
                     portfolio: $portfolio,
                     strategy: $strategy,
                     instrument: $instrument,
-                    orderId: $e->order->id,
+                    orderId: $e->order?->id,
                     strategyVersion: $strategyVersion,
                     executionMode: $dataMode,
                     dataSource: $feed['data_source'],
@@ -926,7 +926,7 @@ class AutomatedTradingService
                 return [
                     'status' => 'REJECTED',
                     'action' => 'SELL',
-                    'order_id' => $e->order->id,
+                    'order_id' => $e->order?->id,
                     'message' => $e->getMessage(),
                     'rejection_code' => 'EXECUTION_REJECTED',
                 ];
@@ -1155,7 +1155,7 @@ class AutomatedTradingService
                     portfolio: $portfolio,
                     strategy: null,
                     instrument: $position->instrument,
-                    orderId: $e->order->id,
+                    orderId: $e->order?->id,
                     strategyVersion: null,
                     executionMode: 'MONITOR',
                     dataSource: $barCheck['data_source'],
@@ -1319,7 +1319,7 @@ class AutomatedTradingService
                     portfolio: $portfolio,
                     strategy: null,
                     instrument: $position->instrument,
-                    orderId: $e->order->id,
+                    orderId: $e->order?->id,
                     strategyVersion: null,
                     executionMode: 'SQUARE_OFF',
                     dataSource: null,
@@ -1760,46 +1760,11 @@ class AutomatedTradingService
             ];
         }
 
-        $ltp = $this->portfolioService->resolveMarketPrice($position->instrument, $portfolio->user_id, $portfolio);
-        $isLivePaper = strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'LIVE_MARKET_PAPER';
+        $ltp = $portfolio->data_mode === 'LIVE_MARKET_PAPER'
+            ? app(PositionMonitoringStateService::class)->observe($portfolio, $position)
+            : $this->portfolioService->resolveMarketPrice($position->instrument, $portfolio->user_id, $portfolio);
 
         if ($ltp <= 0.0) {
-            if ($isLivePaper && $this->calendarService->isMarketOpen($clock)) {
-                $alertTitle = sprintf('Unmonitored Position (%s): Real-Time Quote Unavailable', $position->instrument->symbol);
-                $hasUnreadAlert = LearningAlert::query()
-                    ->where('user_id', $portfolio->user_id)
-                    ->where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')
-                    ->where('is_read', false)
-                    ->get()
-                    ->contains(function (LearningAlert $alert) use ($portfolio, $position, $alertTitle): bool {
-                        $ctx = is_array($alert->context_json) ? $alert->context_json : [];
-                        if (isset($ctx['portfolio_id'], $ctx['instrument_id'])) {
-                            return (int) $ctx['portfolio_id'] === $portfolio->id
-                                && (int) $ctx['instrument_id'] === $position->instrument_id;
-                        }
-
-                        return $alert->title === $alertTitle;
-                    });
-
-                if (! $hasUnreadAlert) {
-                    LearningAlert::query()->create([
-                        'user_id' => $portfolio->user_id,
-                        'strategy_id' => $position->strategy_id,
-                        'alert_type' => 'PROVIDER_DATA_UNAVAILABLE',
-                        'severity' => 'HIGH',
-                        'title' => $alertTitle,
-                        'message' => 'Fresh authorized market quote unavailable; open paper position preserved without fabricating protective exits.',
-                        'context_json' => [
-                            'portfolio_id' => $portfolio->id,
-                            'instrument_id' => $position->instrument_id,
-                            'symbol' => $position->instrument->symbol,
-                            'data_mode' => 'LIVE_MARKET_PAPER',
-                        ],
-                        'is_read' => false,
-                    ]);
-                }
-            }
-
             return [
                 'stale' => true,
                 'exit_reason' => null,
@@ -1808,54 +1773,6 @@ class AutomatedTradingService
                 'data_source' => null,
                 'candle_time' => null,
             ];
-        }
-
-        if ($isLivePaper) {
-            $alertTitle = sprintf('Unmonitored Position (%s): Real-Time Quote Unavailable', $position->instrument->symbol);
-            $unresolvedAlerts = LearningAlert::query()
-                ->where('user_id', $portfolio->user_id)
-                ->where('alert_type', 'PROVIDER_DATA_UNAVAILABLE')
-                ->where('is_read', false)
-                ->get()
-                ->filter(function (LearningAlert $alert) use ($portfolio, $position, $alertTitle): bool {
-                    $ctx = is_array($alert->context_json) ? $alert->context_json : [];
-                    if (isset($ctx['portfolio_id'], $ctx['instrument_id'])) {
-                        return (int) $ctx['portfolio_id'] === $portfolio->id
-                            && (int) $ctx['instrument_id'] === $position->instrument_id;
-                    }
-
-                    return $alert->title === $alertTitle;
-                });
-
-            if ($unresolvedAlerts->isNotEmpty()) {
-                $now = Carbon::now();
-                LearningAlert::query()
-                    ->whereIn('id', $unresolvedAlerts->pluck('id')->all())
-                    ->update([
-                        'is_read' => true,
-                        'read_at' => $now,
-                    ]);
-
-                LearningAlert::query()->create([
-                    'user_id' => $portfolio->user_id,
-                    'strategy_id' => $position->strategy_id,
-                    'alert_type' => 'PROVIDER_DATA_RECOVERED',
-                    'severity' => 'INFO',
-                    'title' => sprintf('Feed Recovered (%s): Real-Time Quote Restored', $position->instrument->symbol),
-                    'message' => sprintf(
-                        'Authorized %s market quote restored at ₹%.2f; protective Stop-Loss/Target monitoring is active again.',
-                        $position->instrument->symbol,
-                        $ltp
-                    ),
-                    'context_json' => [
-                        'portfolio_id' => $portfolio->id,
-                        'instrument_id' => $position->instrument_id,
-                        'symbol' => $position->instrument->symbol,
-                        'recovered_price' => $ltp,
-                    ],
-                    'is_read' => false,
-                ]);
-            }
         }
 
         $sl = (float) $position->stop_loss_price;

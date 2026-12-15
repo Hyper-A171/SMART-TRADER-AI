@@ -20,9 +20,11 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 ])]
 class TelegramNotificationLog extends Model
 {
+    public const DASHBOARD_ONLY = ['PROVIDER_DATA_RECOVERED'];
+
     public static function isDashboardOnly(string $eventType): bool
     {
-        return $eventType === 'PROVIDER_DATA_RECOVERED';
+        return in_array($eventType, self::DASHBOARD_ONLY, true);
     }
 
     /**

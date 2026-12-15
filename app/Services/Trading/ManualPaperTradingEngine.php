@@ -194,6 +194,18 @@ class ManualPaperTradingEngine
                     ->lockForUpdate()
                     ->first();
 
+                // A price can change between the monitor signal and the portfolio lock.
+                if ($portfolioDataMode === 'LIVE_MARKET_PAPER' && $side === OrderSide::Sell
+                    && in_array($exitReason, ['STOP_LOSS', 'TARGET'], true)) {
+                    $stillTriggered = $marketPrice > 0 && $openPosition !== null && match ($exitReason) {
+                        'STOP_LOSS' => $marketPrice <= (float) $openPosition->stop_loss_price,
+                        'TARGET' => $openPosition->target_price !== null && $marketPrice >= (float) $openPosition->target_price,
+                    };
+                    if (! $stillTriggered) {
+                        throw new PaperOrderRejectedException('Protective exit requires a fresh price still crossing the configured level.');
+                    }
+                }
+
                 $execSim = $this->chargesService->simulateExecutionPrice(
                     side: $side,
                     orderType: $orderType,

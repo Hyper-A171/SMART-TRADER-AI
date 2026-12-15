@@ -4,6 +4,9 @@ namespace App\Console\Commands;
 
 use App\Models\AutomationHeartbeat;
 use App\Models\Instrument;
+use App\Models\PaperOrder;
+use App\Models\PaperPortfolio;
+use App\Models\PaperPosition;
 use App\Models\LearningAlert;
 use App\Models\MarketCandle;
 use App\Models\MarketDataProviderConnection;
@@ -12,6 +15,7 @@ use App\Services\MarketData\MarketDataHealthService;
 use App\Services\MarketData\MarketDataIngestionService;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Cache;
 use Throwable;
 
@@ -89,8 +93,18 @@ class SyncMarketDataCommand extends Command
 
         try {
             $watchlist = Instrument::query()
-                ->active()
-                ->watchlist()
+                ->where(function (Builder $query) use ($mode): void {
+                    $query->where(fn (Builder $stocks) => $stocks->active()->watchlist());
+                    if ($mode === 'quotes') {
+                        $portfolios = PaperPortfolio::query()->select('id')
+                            ->where('is_active', true)->where('is_paper_only', true)
+                            ->where('data_mode', 'LIVE_MARKET_PAPER');
+                        foreach ([PaperPosition::class, PaperOrder::class] as $model) {
+                            $query->orWhereIn('id', $model::query()->select('instrument_id')
+                                ->whereIn('portfolio_id', clone $portfolios)->where('status', 'OPEN'));
+                        }
+                    }
+                })
                 ->whereNotNull('provider_instrument_id')
                 ->get();
 

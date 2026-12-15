@@ -58,7 +58,9 @@ class TelegramNotificationService
             userId: (int) $alert->user_id,
             link: $link,
             eventType: (string) $alert->alert_type,
-            dedupKey: 'tg:alert:'.$alert->id,
+            dedupKey: $alert->alert_type === 'PROVIDER_DATA_UNAVAILABLE' && ! empty($alert->context_json['incident_id'])
+                ? 'tg:incident:'.$alert->context_json['incident_id']
+                : 'tg:alert:'.$alert->id,
             messageText: $preview,
         );
     }
@@ -71,7 +73,10 @@ class TelegramNotificationService
 
         $order->loadMissing(['portfolio', 'instrument']);
         $portfolio = $order->portfolio;
-        if ($portfolio === null || $portfolio->user_id === null) {
+        if ($portfolio === null || $portfolio->user_id === null || ! $portfolio->is_paper_only
+            || $order->execution_mode !== 'PAPER' || $order->portfolio_id !== $portfolio->id
+            || $order->data_mode !== $portfolio->data_mode
+            || ! in_array($order->status->value, ['OPEN', 'FILLED'], true)) {
             return null;
         }
 
@@ -92,14 +97,14 @@ class TelegramNotificationService
             return null;
         }
 
-        if ($trade !== null && ($side !== 'SELL' || $trade->sell_order_id !== $order->id || $trade->portfolio_id !== $portfolio->id)) {
+        if ($trade !== null && ($side !== 'SELL' || $trade->sell_order_id !== $order->id || $trade->portfolio_id !== $portfolio->id || $trade->instrument_id !== $order->instrument_id || $trade->data_mode !== $order->data_mode)) {
             return null;
         }
         $price = (float) ($order->executed_price ?? 0.0);
 
         if ($trade !== null) {
             $message = sprintf(
-                "Paper Trade Closed (%s)\n%s SELL %d %s @ ₹%.2f\nEntry: INR %.2f | Gross: INR %.2f\nNet P&L: ₹%.2f | Charges: ₹%.2f | Reason: %s",
+                "PAPER | Paper Trade Closed (%s)\n%s SELL %d %s @ ₹%.2f\nEntry: INR %.2f | Gross: INR %.2f\nNet P&L: ₹%.2f | Charges: ₹%.2f | Reason: %s",
                 (string) $trade->data_mode,
                 (string) $trade->trading_style->value,
                 (int) $trade->quantity,
@@ -115,7 +120,7 @@ class TelegramNotificationService
             $dedupKey = 'tg:trade:'.$trade->id;
         } else {
             $message = sprintf(
-                "Paper Order Filled (%s)\n%s %d %s @ ₹%.2f | Mode: PAPER ONLY",
+                "PAPER | Paper Order Filled (%s)\n%s %d %s @ ₹%.2f | Mode: PAPER ONLY",
                 (string) ($portfolio->data_mode ?: 'DEMO'),
                 $side,
                 $qty,
@@ -186,7 +191,7 @@ class TelegramNotificationService
                 ->count();
 
             $message = implode("\n", [
-                sprintf('Daily Paper Summary (%s IST)', $dateKey),
+                sprintf('PAPER | Daily Paper Summary (%s IST)', $dateKey),
                 sprintf('Portfolio #%d: %s (%s)', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode),
                 sprintf('Equity: ₹%.2f | Cash: ₹%.2f', $summary['total_portfolio_value'], $summary['available_cash']),
                 sprintf('Daily P&L: ₹%.2f | Realised Total: ₹%.2f | Unrealised: ₹%.2f', $summary['daily_pnl'], $summary['realised_pnl'], $summary['unrealised_pnl']),

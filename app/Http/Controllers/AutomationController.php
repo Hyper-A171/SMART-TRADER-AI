@@ -97,7 +97,7 @@ class AutomationController extends Controller
         $portfolio = $portfolioService->resolveForUser(Auth::user(), $requestedId);
         $controlService->pauseNewEntries($portfolio, $validated['reason'] ?? 'New entries paused manually from Agent Control Center.');
 
-        return back()->with('status', 'New automated BUY entries paused (open positions and SL/Target monitoring remain active).');
+        return back()->with('status', 'New automated BUY entries paused (open positions and SL/Target checks require fresh prices).');
     }
 
     public function resume(
@@ -132,7 +132,7 @@ class AutomationController extends Controller
             $validated['reason'] ?? 'Emergency stop triggered from Agent Control Center.'
         );
 
-        return back()->with('status', 'Portfolio EMERGENCY STOP activated. Automated BUY entries cancelled; protective SL/Target monitoring remains active.');
+        return back()->with('status', 'Portfolio EMERGENCY STOP activated. Automated BUY entries cancelled; protective SL/Target checks require fresh prices.');
     }
 
     public function clearEmergencyStop(

@@ -476,6 +476,16 @@ class MarketDataIngestionService
             $rejected = 0;
             $isDemo = $connection->provider_code === 'demo';
 
+            $incomplete = [];
+            $missing = array_diff_key($mapped, $res['quotes']);
+            foreach ($missing as $instrument) {
+                $this->validationService->recordQualityIssue(
+                    $connection->provider_code, $instrument, null, 'MISSING_QUOTE',
+                    'Mapped instrument absent from quote response.'
+                );
+            }
+            $rejected += count($missing);
+
             foreach ($res['quotes'] as $pid => $quote) {
                 $inst = $mapped[$pid] ?? null;
                 if ($inst === null) {
@@ -487,6 +497,12 @@ class MarketDataIngestionService
                     $rejected++;
 
                     continue;
+                }
+
+                $absent = array_values(array_filter(['open_price', 'high_price', 'low_price', 'close_price', 'volume'],
+                    static fn (string $field): bool => ! isset($quote[$field])));
+                if ($absent !== []) {
+                    $incomplete[$inst->symbol] = $absent;
                 }
 
                 $exchTs = Carbon::parse((string) $quote['exchange_timestamp'], 'Asia/Kolkata')->utc();
@@ -521,15 +537,26 @@ class MarketDataIngestionService
             }
 
             $latency = (int) round((microtime(true) - $started) * 1000.0);
-            $connection->last_quote_at = $now;
+            if ($upserted > 0) {
+                $connection->last_quote_at = $now;
+            }
             $connection->last_latency_ms = $latency;
-            $connection->last_error = null;
+            $connection->last_error = $rejected > 0
+                ? sprintf('Quotes requested: %d, missing: %d, invalid: %d.', count($mapped), count($missing), $rejected - count($missing))
+                : null;
             $connection->save();
 
             return MarketDataSyncRun::query()->create([
                 'provider_code' => $connection->provider_code,
                 'sync_type' => 'QUOTES',
-                'status' => $rejected > 0 ? 'PARTIAL' : 'OK',
+                'error_message' => $connection->last_error,
+                'summary_json' => [
+                    'requested' => count($mapped),
+                    'missing' => array_values(array_map(fn (Instrument $inst): string => $inst->symbol, $missing)),
+                    'invalid' => $rejected - count($missing),
+                    'missing_optional_fields' => $incomplete,
+                ],
+                'status' => $upserted === 0 ? 'FAILED' : ($rejected > 0 ? 'PARTIAL' : 'OK'),
                 'records_fetched' => count($res['quotes']),
                 'records_upserted' => $upserted,
                 'records_rejected' => $rejected,

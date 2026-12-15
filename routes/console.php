@@ -22,6 +22,12 @@ Schedule::command('trading:sync-market-data --mode=quotes')
     ->withoutOverlapping(2)
     ->name('nse-market-data-sync-quotes');
 
+Schedule::command('trading:monitor-positions --queued')
+    ->everyMinute()
+    ->timezone($timezone)
+    ->withoutOverlapping(2)
+    ->name('nse-paper-monitor');
+
 Schedule::command('trading:sync-market-data --mode=candles --timeframe=15m')
     ->everyFifteenMinutes()
     ->timezone($timezone)
@@ -33,12 +39,6 @@ Schedule::command('trading:sync-market-data --mode=candles --timeframe=1d')
     ->timezone($timezone)
     ->withoutOverlapping(5)
     ->name('nse-market-data-sync-1d');
-
-Schedule::command('trading:monitor-positions --queued')
-    ->everyMinute()
-    ->timezone($timezone)
-    ->withoutOverlapping(2)
-    ->name('nse-paper-monitor');
 
 Schedule::command('trading:run-automation --timeframe=15m --queued')
     ->cron('2,17,32,47 * * * *')

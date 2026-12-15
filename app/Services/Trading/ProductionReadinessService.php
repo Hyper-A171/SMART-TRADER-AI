@@ -92,7 +92,7 @@ class ProductionReadinessService
 
         if ($isMarketOpen) {
             $quoteFresh = $latestQuote !== null
-                && ! in_array($latestQuote->freshness_status, ['STALE', 'UNAVAILABLE', 'DISCONNECTED'], true)
+                && $latestQuote->currentFreshness() === 'REALTIME'
                 && $latestQuote->received_at !== null
                 && $latestQuote->received_at->gte(Carbon::now()->subSeconds($maxAge));
         } else {
@@ -111,7 +111,7 @@ class ProductionReadinessService
             : ($latestQuote === null
                 ? sprintf('%d watchlist instrument(s) mapped, but zero genuine quotes fetched yet.', $mappedCount)
                 : ($isMarketOpen
-                    ? sprintf('Mapped: %d | Session: OPEN | Latest genuine quote: %s (%s).', $mappedCount, $latestQuote->freshness_status, $quoteTimeStr)
+                    ? sprintf('Mapped: %d | Session: OPEN | Latest genuine quote: %s (%s).', $mappedCount, $latestQuote->currentFreshness(), $quoteTimeStr)
                     : sprintf('Mapped: %d | Session: %s | Last genuine quote: %s (%s).', $mappedCount, $marketSession['status'], $latestQuote->freshness_status, $quoteTimeStr)));
 
         // 4. Indicator history depth across mapped watchlist instruments, required timeframes (15m & 1d), and active/custom strategy warmups

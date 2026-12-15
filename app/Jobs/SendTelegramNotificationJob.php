@@ -8,6 +8,7 @@ use App\Services\Telegram\TelegramApiClient;
 use Carbon\Carbon;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Support\Facades\DB;
 use Throwable;
 
 class SendTelegramNotificationJob implements ShouldQueue
@@ -33,7 +34,7 @@ class SendTelegramNotificationJob implements ShouldQueue
         }
 
         $log = TelegramNotificationLog::query()->with('link')->find($this->notificationLogId);
-        if ($log === null || $log->status === 'SENT') {
+        if ($log === null || in_array($log->status, ['SENT', 'SKIPPED'], true)) {
             return;
         }
 
@@ -43,8 +44,23 @@ class SendTelegramNotificationJob implements ShouldQueue
             return;
         }
 
+        if (str_starts_with((string) $log->dedup_key, 'tg:incident:')) {
+            $incident = substr($log->dedup_key, strlen('tg:incident:'));
+            $active = DB::table('position_monitoring_states as s')
+                ->join('paper_portfolios as p', 'p.id', '=', 's.portfolio_id')
+                ->join('paper_positions as pos', 'pos.portfolio_id', '=', 'p.id')
+                ->whereColumn('pos.instrument_id', 's.instrument_id')
+                ->where('pos.status', 'OPEN')->where('p.user_id', $log->user_id)
+                ->where('s.incident_id', $incident)->where('s.status', 'UNAVAILABLE')->exists();
+            if (! $active) {
+                $log->update(['status' => 'SKIPPED', 'error_message' => 'Monitoring incident no longer active.']);
+
+                return;
+            }
+        }
+
         $link = $log->link;
-        if ($link === null || ! $link->isVerified()) {
+        if ($link === null || $link->user_id !== $log->user_id || ! $link->isVerified()) {
             $log->update([
                 'status' => 'SKIPPED',
                 'error_message' => 'Telegram link inactive or unverified at send time.',

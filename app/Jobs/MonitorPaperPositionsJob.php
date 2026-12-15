@@ -4,6 +4,10 @@ namespace App\Jobs;
 
 use App\Models\AutomationLog;
 use App\Models\PaperPortfolio;
+use App\Models\MarketQuote;
+use App\Services\MarketData\ExchangeCalendarService;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Cache;
 use App\Services\Trading\AutomatedTradingService;
 use App\Services\Trading\AutomationControlService;
 use Carbon\Carbon;
@@ -61,11 +65,61 @@ class MonitorPaperPositionsJob implements ShouldBeUnique, ShouldQueue
 
         $asOf = $this->asOfIso !== null ? Carbon::parse($this->asOfIso) : null;
 
+        if ($portfolio->data_mode === 'LIVE_MARKET_PAPER') {
+            $asOf = null;
+            if (! app(ExchangeCalendarService::class)->isMarketOpen()) {
+                $automatedTrading->processQueuedNextSessionSignals($portfolio, null, $this->runUuid);
+
+                return;
+            }
+
+            try {
+                $this->refreshDelayedQuotes($portfolio);
+            } catch (Throwable $error) {
+                // The monitor must still record the outage if synchronization failed.
+                report($error);
+            }
+        }
+
         $automatedTrading->monitorOpenPositionsAndLimitOrders($portfolio, $asOf, $this->runUuid);
         $automatedTrading->processQueuedNextSessionSignals($portfolio->fresh(), $asOf, $this->runUuid);
 
         if ($this->includeIntradaySquareOff) {
             $automatedTrading->squareOffIntradayPositions($portfolio->fresh(), $asOf, $this->runUuid);
+        }
+    }
+
+    private function refreshDelayedQuotes(PaperPortfolio $portfolio): void
+    {
+        if (! config('trading.market_data.auto_sync_enabled', false)) {
+            return;
+        }
+
+        $provider = (string) config('trading.market_data.primary_provider', 'upstox');
+        $ids = $portfolio->positions()->where('status', 'OPEN')->pluck('instrument_id')
+            ->merge($portfolio->orders()->where('status', 'OPEN')->pluck('instrument_id'))->unique();
+        if ($ids->isEmpty()) {
+            return;
+        }
+
+        $quotes = MarketQuote::query()->where('provider_code', $provider)->where('is_demo', false)
+            ->whereIn('instrument_id', $ids)->get();
+        if ($quotes->count() === $ids->count() && $quotes->every(fn (MarketQuote $quote): bool => $quote->currentFreshness() === 'REALTIME')) {
+            return;
+        }
+
+        // Wait briefly for an in-flight batch instead of reading the previous snapshot.
+        $sync = Cache::lock('market-data:quotes:'.$provider, 5);
+        if (! $sync->get()) {
+            $sync->block(3, static fn (): bool => true);
+
+            return;
+        }
+        $sync->release();
+
+        // Coalesce catch-up requests across portfolios. The command retains cooldown and token guards.
+        if (Cache::add('monitor:refresh:'.$provider, true, 30)) {
+            Artisan::call('trading:sync-market-data', ['--mode' => 'quotes']);
         }
     }
 

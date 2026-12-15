@@ -339,6 +339,36 @@ class VirtualPortfolioService
         return round($mdd['max_drawdown_pct'], 2);
     }
 
+    /** @return array{price: float, reason: ?string, quote: ?MarketQuote} */
+    public function liveQuote(Instrument $instrument, PaperPortfolio $portfolio): array
+    {
+        $portfolio->loadMissing('user');
+        $reason = match (true) {
+            ! $portfolio->is_paper_only || $portfolio->data_mode !== 'LIVE_MARKET_PAPER' => 'MODE_MISMATCH',
+            ! app(MarketDataAccessService::class)->isAuthorizedOwner($portfolio->user) => 'UNAUTHORIZED',
+            ! $instrument->provider_instrument_id => 'MAPPING_MISSING',
+            default => null,
+        };
+        if ($reason !== null) {
+            return ['price' => 0.0, 'reason' => $reason, 'quote' => null];
+        }
+
+        $quote = MarketQuote::query()->where('instrument_id', $instrument->id)
+            ->where('is_demo', false)->where('provider_code', config('trading.market_data.primary_provider', 'upstox'))
+            ->first();
+        $reason = match (true) {
+            ! $quote => 'MISSING_QUOTE',
+            ! is_finite((float) $quote->last_price) || (float) $quote->last_price <= 0 => 'INVALID_PRICE',
+            default => $quote->currentFreshness(),
+        };
+
+        return [
+            'price' => $reason === 'REALTIME' ? round((float) $quote->last_price, 4) : 0.0,
+            'reason' => $reason === 'REALTIME' ? null : $reason,
+            'quote' => $quote,
+        ];
+    }
+
     /**
      * Resolve effective market price strictly respecting portfolio execution mode:
      * - LIVE_MARKET_PAPER reads ONLY fresh genuine MarketQuote rows (never synthetic/demo overrides).
@@ -350,36 +380,7 @@ class VirtualPortfolioService
         ?PaperPortfolio $portfolio = null,
     ): float {
         if ($portfolio !== null && strtoupper((string) $portfolio->data_mode) === 'LIVE_MARKET_PAPER') {
-            $portfolio->loadMissing('user');
-            if (! app(MarketDataAccessService::class)->isAuthorizedOwner($portfolio->user)) {
-                return 0.0;
-            }
-
-            if (! $instrument->provider_instrument_id) {
-                return 0.0;
-            }
-
-            $quote = MarketQuote::query()
-                ->where('instrument_id', $instrument->id)
-                ->where('is_demo', false)
-                ->where('provider_code', config('trading.market_data.primary_provider', 'upstox'))
-                ->latest('received_at')
-                ->first();
-
-            if (
-                $quote === null
-                || $quote->exchange_timestamp === null
-                || $quote->received_at === null
-                || ! in_array($quote->currentFreshness(), ['FRESH', 'REALTIME'], true)
-            ) {
-                return 0.0;
-            }
-
-            if ((float) $quote->last_price <= 0) {
-                return 0.0;
-            }
-
-            return round((float) $quote->last_price, 4);
+            return $this->liveQuote($instrument, $portfolio)['price'];
         }
 
         if (

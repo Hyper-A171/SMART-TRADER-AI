@@ -201,7 +201,7 @@
     <div class="card-body py-3">
         @if ($agentSnapshot['global_emergency_stop'] || $agentSnapshot['portfolio_emergency_stop'])
             <div class="alert alert-danger py-2 small mb-3">
-                <strong>EMERGENCY STOP ACTIVE:</strong> {{ $agentSnapshot['emergency_reason'] ?: 'Automated entries halted cleanly; protective SL/Target monitoring remains active.' }}
+                <strong>EMERGENCY STOP ACTIVE:</strong> {{ $agentSnapshot['emergency_reason'] ?: 'Automated entries halted cleanly; SL/Target checks require fresh prices.' }}
             </div>
         @elseif ($agentSnapshot['automation_paused'] && $agentSnapshot['pause_reason'])
             <div class="alert alert-warning py-2 small mb-3">
@@ -310,6 +310,25 @@
 </div>
 
 <div class="row g-4">
+    @if ($portfolio->data_mode === 'LIVE_MARKET_PAPER')
+        <div class="col-12">
+            <section class="card border-0 shadow-sm rounded-3" aria-labelledby="feedHeading">
+                <div class="card-body pb-1">
+                    <div class="d-flex align-items-center gap-2">
+                        <h5 class="mb-0 fw-bold" id="feedHeading">Position monitoring</h5>
+                        <span class="badge bg-primary-subtle text-primary-emphasis">PAPER</span>
+                    </div>
+                    <p class="small text-muted mt-2 mb-2">Stop-loss and target checks require a fresh quote. Times are shown in IST.</p>
+                    <div class="table-responsive">
+                        <table class="table table-sm align-middle small mb-2">
+                            <thead><tr><th>Instrument</th><th>Feed</th><th>Quote age</th><th>Status</th><th>Last check</th><th>Last valid quote</th><th>Outage since</th><th>Last recovery</th></tr></thead>
+                            <tbody id="feedHealthRows"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+        </div>
+    @endif
     {{-- Manual Paper Order Ticket --}}
     <div class="col-lg-4">
         <div class="card border-0 shadow-sm rounded-3">
@@ -1500,6 +1519,31 @@
 
         const pollSeconds = {{ max(5, (int) config('trading.automation.polling_interval_seconds', 15)) }};
         let updating = false;
+        function renderFeedHealth(rows) {
+            const body = document.getElementById('feedHealthRows');
+            if (!body) return;
+            body.replaceChildren();
+            const time = value => value ? new Date(value).toLocaleString('en-IN', {
+                timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+            }) : '-';
+            if (!rows?.length) {
+                const cell = body.insertRow().insertCell();
+                cell.colSpan = 8;
+                cell.textContent = rows ? 'No open paper positions' : 'Monitoring status unavailable';
+                return;
+            }
+            for (const item of rows) {
+                const row = body.insertRow();
+                row.insertCell().textContent = item.symbol;
+                row.insertCell().textContent = item.provider;
+                row.insertCell().textContent = item.age === null || item.age < 0 ? '-' : item.age + 's';
+                const status = row.insertCell();
+                status.textContent = item.status.replaceAll('_', ' ');
+                status.className = 'fw-semibold ' + (item.status === 'HEALTHY' ? 'text-success' : item.status === 'MARKET CLOSED' ? 'text-secondary' : 'text-danger');
+                for (const value of [item.checked, item.last_valid, item.outage, item.recovered]) row.insertCell().textContent = time(value);
+            }
+        }
+        renderFeedHealth(@json($agentSnapshot['position_monitoring']));
         async function refreshAgentTelemetry() {
             if (document.hidden || updating) return;
             updating = true;
@@ -1510,6 +1554,7 @@
                 const resp = await fetch('{{ route('automation.status') }}?portfolio_id={{ (int) $portfolio->id }}', { headers: { 'Accept': 'application/json' }, signal: controller.signal, cache: 'no-store' });
                 if (!resp.ok) throw new Error('Status unavailable');
                 const d = await resp.json();
+                renderFeedHealth(d.position_monitoring);
                 const ist = value => value ? new Date(value).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : 'Not recorded';
                 document.getElementById('agentLastHeartbeat').textContent = ist(d.last_heartbeat_at);
                 document.getElementById('agentLastScan').textContent = ist(d.last_scan_at);
@@ -1542,6 +1587,7 @@
                 }
                 warning.textContent = '';
             } catch (_) {
+                renderFeedHealth(null);
                 warning.textContent = 'Status refresh failed. Showing last known values.';
             } finally {
                 clearTimeout(timeout);

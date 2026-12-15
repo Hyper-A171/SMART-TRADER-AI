@@ -7,6 +7,7 @@ use App\Models\LearningAlert;
 use App\Models\PaperPortfolio;
 use App\Models\PaperPosition;
 use App\Models\TelegramLink;
+use App\Models\TelegramNotificationLog;
 use App\Models\User;
 use App\Services\Trading\AutomationControlService;
 use App\Services\Trading\VirtualPortfolioService;
@@ -254,7 +255,7 @@ class TelegramCommandService
         $summary = $this->portfolioService->getSummary($portfolio);
 
         return implode("\n", [
-            sprintf('Portfolio #%d: %s (%s)', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode),
+            sprintf('PAPER | Portfolio #%d: %s (%s)', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode),
             sprintf('Equity: ₹%.2f | Cash: ₹%.2f', $summary['total_portfolio_value'], $summary['available_cash']),
             sprintf('Invested: ₹%.2f | Reserved: ₹%.2f', $summary['invested_capital'], $summary['reserved_cash']),
             sprintf('Realised P&L: ₹%.2f | Unrealised P&L: ₹%.2f', $summary['realised_pnl'], $summary['unrealised_pnl']),
@@ -282,7 +283,7 @@ class TelegramCommandService
             return sprintf('No open paper positions in #%d %s (%s).', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode);
         }
 
-        $lines = [sprintf('Open Positions (#%d %s | %s):', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode)];
+        $lines = [sprintf('PAPER | Open Positions (#%d %s | %s):', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode)];
         foreach ($positions as $pos) {
             $symbol = $pos->instrument?->symbol ?? 'UNKNOWN';
             $sl = $pos->stop_loss_price !== null ? sprintf('₹%.2f', (float) $pos->stop_loss_price) : 'N/A';
@@ -306,6 +307,7 @@ class TelegramCommandService
         $alerts = LearningAlert::query()
             ->where('user_id', $user->id)
             ->where('is_read', false)
+            ->whereNotIn('alert_type', TelegramNotificationLog::DASHBOARD_ONLY)
             ->latest('id')
             ->limit(5)
             ->get();
@@ -335,7 +337,7 @@ class TelegramCommandService
                 $this->controlService->pauseNewEntries($portfolio, 'Paused defensively by authenticated owner via Telegram /pause all.');
             }
 
-            return sprintf('New automated paper entries paused across all %d active portfolio(s). Existing SL/Target protections remain active.', $portfolios->count());
+            return sprintf('New automated paper entries paused across all %d active portfolio(s). SL/Target checks require fresh prices.', $portfolios->count());
         }
 
         $portfolio = $this->resolveTargetPortfolio($user, $argument);
@@ -345,7 +347,7 @@ class TelegramCommandService
 
         $this->controlService->pauseNewEntries($portfolio, 'Paused defensively by authenticated owner via Telegram /pause.');
 
-        return sprintf('New automated paper entries paused for portfolio "#%d %s" (%s). Existing SL/Target protections remain active.', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode);
+        return sprintf('New automated paper entries paused for portfolio "#%d %s" (%s). SL/Target checks require fresh prices.', $portfolio->id, $portfolio->name, (string) $portfolio->data_mode);
     }
 
     /**
