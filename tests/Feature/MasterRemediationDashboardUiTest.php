@@ -161,4 +161,22 @@ class MasterRemediationDashboardUiTest extends TestCase
             ->getJson('/market-data/candles?instrument_id='.$stock->id.'&timeframe=1d&portfolio_id='.$foreign->id)
             ->assertForbidden();
     }
+
+    public function test_live_market_paper_portfolio_is_primary_default_ahead_of_demo(): void
+    {
+        $owner = User::factory()->admin()->create();
+        $portfolioService = app(VirtualPortfolioService::class);
+
+        $demo = $portfolioService->getOrCreateDefaultPortfolio($owner);
+        $live = $portfolioService->getOrCreateLiveMarketPaperPortfolio($owner);
+
+        $this->assertSame($live->id, $portfolioService->getOrCreateDefaultPortfolio($owner)->id);
+        $orderedIds = $portfolioService->getUserPortfolios($owner)->pluck('id')->all();
+        $this->assertSame([$live->id, $demo->id], $orderedIds);
+
+        $this->actingAs($owner)
+            ->get('/dashboard')
+            ->assertOk()
+            ->assertSee('Mode: LIVE_MARKET_PAPER');
+    }
 }

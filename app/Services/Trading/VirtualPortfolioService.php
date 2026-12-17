@@ -55,6 +55,7 @@ class VirtualPortfolioService
                 ->where('user_id', $user->id)
                 ->where('is_active', true)
                 ->where('is_paper_only', true)
+                ->orderByRaw("CASE WHEN data_mode = 'LIVE_MARKET_PAPER' THEN 0 ELSE 1 END")
                 ->orderBy('id')
                 ->lockForUpdate()
                 ->first();
@@ -118,28 +119,25 @@ class VirtualPortfolioService
     }
 
     /**
-     * List all active paper portfolios owned by the user in deterministic ID order.
+     * List all active paper portfolios owned by the user with LIVE_MARKET_PAPER primary first.
      *
      * @return Collection<int, PaperPortfolio>
      */
     public function getUserPortfolios(User $user): Collection
     {
-        $portfolios = PaperPortfolio::query()
+        $query = fn () => PaperPortfolio::query()
             ->where('user_id', $user->id)
             ->where('is_active', true)
             ->where('is_paper_only', true)
+            ->orderByRaw("CASE WHEN data_mode = 'LIVE_MARKET_PAPER' THEN 0 ELSE 1 END")
             ->orderBy('id')
             ->get();
 
+        $portfolios = $query();
+
         if ($portfolios->isEmpty()) {
             $this->getOrCreateDefaultPortfolio($user);
-
-            $portfolios = PaperPortfolio::query()
-                ->where('user_id', $user->id)
-                ->where('is_active', true)
-                ->where('is_paper_only', true)
-                ->orderBy('id')
-                ->get();
+            $portfolios = $query();
         }
 
         return $portfolios;

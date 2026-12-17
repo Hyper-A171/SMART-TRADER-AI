@@ -75,7 +75,9 @@ class RunAutomatedPaperTradingCommand extends Command
             $portfolioQuery = PaperPortfolio::query()
                 ->where('is_active', true)
                 ->where('is_paper_only', true)
-                ->where('automation_enabled', true);
+                ->where('automation_enabled', true)
+                ->orderByRaw("CASE WHEN data_mode = 'LIVE_MARKET_PAPER' THEN 0 ELSE 1 END")
+                ->orderBy('id');
 
             $portfolioOption = $this->option('portfolio');
             if ($portfolioOption !== null && $portfolioOption !== '') {
