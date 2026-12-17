@@ -110,10 +110,13 @@ php artisan test
      ```bash
      * * * * * cd /home/<user>/smart-trader-ai && php artisan queue:work --stop-when-empty --tries=3 >> /dev/null 2>&1
      ```
-   - Automated paper-trading & SL/Target monitor (every 5 minutes during market testing):
+   - Run the Laravel scheduler every minute. Replace direct scanner cron entries to avoid double execution. Keep the queue consumer above.
      ```bash
-     */5 * * * * cd /home/<user>/smart-trader-ai && php artisan trading:run-automation --timeframe=15m >> /dev/null 2>&1
+     * * * * * cd /home/<user>/smart-trader-ai && php artisan schedule:run >> storage/logs/scheduler.log 2>&1
      ```
+
+   - Verify that the host permits the scheduler to remain alive through the minute. With the paper runner and market sync enabled, the 15-second protection cycle runs inline. Confirm checks at approximately 00/15/30/45 seconds on staging during an open session. Disable supplemental checks with MARKET_DATA_FAST_PROTECTION=false if the host cannot sustain them. Keep the minute schedule and critical alerts, and treat resulting monitoring gaps as a deployment blocker.
+   - For upgrades preserve APP_KEY, database, credentials, positions and existing strategy settings. Do not run initial setup or reseed. Check migration status and include new services before updating cached config and restarting workers. Verify the live provider and recipient-side Telegram delivery separately.
 
 ### Option B: Hostinger VPS (Ubuntu + Nginx/Apache + Supervisor)
 1. Install PHP 8.4-FPM, Composer, MySQL 8, Nginx, and Supervisor.

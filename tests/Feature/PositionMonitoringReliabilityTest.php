@@ -259,6 +259,45 @@ class PositionMonitoringReliabilityTest extends TestCase
         Http::assertSentCount(3);
     }
 
+    public function test_fast_protection_runs_without_a_queue_consumer_and_skips_watchlist_only_symbols(): void
+    {
+        $quote = $this->buy('NHPC');
+        Instrument::create(['symbol' => 'OTHER', 'name' => 'Other', 'exchange' => 'NSE', 'is_watchlist' => true,
+            'is_active' => true, 'last_price' => 100, 'provider_instrument_id' => 'NSE_EQ|OTHER']);
+        $this->assertFalse(config('trading.market_data.fast_protection'));
+        config(['trading.market_data.auto_sync_enabled' => true, 'trading.market_data.fast_protection' => true, 'queue.default' => 'database']);
+        $this->assertTrue(config('trading.market_data.fast_protection'));
+        MarketDataProviderConnection::query()->create([
+            'provider_code' => 'upstox', 'display_name' => 'Upstox', 'auth_mode' => 'analytics_token',
+            'owner_user_id' => $this->portfolio->user_id, 'is_enabled' => true, 'connection_status' => 'CONNECTED',
+            'encrypted_credentials_json' => ['analytics_token' => 'fake-token'],
+        ]);
+        Http::fake(fn () => Http::response(['status' => 'success', 'data' => [
+            'NSE_EQ:NHPC' => ['instrument_token' => 'NSE_EQ|NHPC', 'last_price' => 91, 'timestamp' => now()->toIso8601String(), 'volume' => 30],
+        ]]));
+        $cycle = app(\App\Services\Trading\PaperProtectionCycle::class);
+        $cycle->run();
+        Http::assertNothingSent();
+        foreach ([15, 30, 45] as $second) {
+            $this->travel(15)->seconds();
+            $cycle->run();
+            $row = app(PositionMonitoringStateService::class)->snapshot($this->portfolio)[0];
+            $this->assertSame('HEALTHY', $row['status']);
+            $this->assertTrue($row['sl_eligible']);
+            $this->assertSame($second, $quote->fresh()->received_at->second);
+        }
+        $this->assertSame([1, 1, 1], MarketDataSyncRun::where('sync_type', 'QUOTES')->get()
+            ->map(fn ($run) => $run->summary_json['requested'])->all());
+        config(['trading.market_data.fast_protection' => false]);
+        $cycle->run();
+        config(['trading.market_data.fast_protection' => true]);
+        $this->travel(6)->hours();
+        $cycle->run();
+        Http::assertSentCount(3);
+        $this->assertDatabaseCount('paper_orders', 1);
+        $this->assertDatabaseCount('paper_trades', 0);
+    }
+
     public function test_quote_sync_covers_off_watchlist_positions_and_reports_missing_symbols(): void
     {
         $a = $this->buy('NHPC');

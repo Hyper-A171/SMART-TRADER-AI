@@ -401,6 +401,21 @@ class LearningPatternService
                 $baselineModel = $this->ensureBaselineModelVersion($strategy);
                 $proposedChanges = is_array($experiment->proposed_changes_json) ? $experiment->proposed_changes_json : [];
                 $proposedChanges['hypothesis_window'] = $hypothesisWindow;
+                if (config('trading.learning.paper_adaptation') && $trade->data_mode === 'LIVE_MARKET_PAPER'
+                    && $trade->portfolio?->data_mode === 'LIVE_MARKET_PAPER'
+                    && TradeErrorReport::where('strategy_id', $strategy->id)->where('outcome_type', 'LOSS')
+                        ->where('root_cause_category', $rootCause)
+                        ->whereHas('trade', fn ($q) => $q->where('portfolio_id', $trade->portfolio_id)
+                            ->where('instrument_id', $trade->instrument_id)->where('data_mode', 'LIVE_MARKET_PAPER'))->count() >= 2
+                    && $trade->portfolio->is_paper_only && $trade->portfolio->automation_enabled) {
+                    $proposedChanges = PaperLearningService::entryProposal($proposedChanges);
+                    if (! empty($proposedChanges['paper_entry_only'])) {
+                        $proposedChanges['paper_timeframe'] = \App\Models\AutomationLog::where('portfolio_id', $trade->portfolio_id)
+                            ->where('strategy_id', $trade->strategy_id)->where('instrument_id', $trade->instrument_id)
+                            ->whereNotNull('order_id')->where('order_id', $trade->buy_order_id)->latest('id')->value('timeframe')
+                            ?? $this->resolveDefaultStyleTimeframe($trade->trading_style);
+                    }
+                }
 
                 $experiment->update([
                     'portfolio_id' => $trade->portfolio_id,
@@ -420,7 +435,9 @@ class LearningPatternService
                     'severity' => 'MEDIUM',
                     'title' => sprintf('Strategy Improvement Proposed: %s (%s)', $strategy->code, $patternCode),
                     'message' => sprintf(
-                        'Hypothesis #%d generated unpromoted Experiment #%d after %d recurring losses. Run out-of-sample validation before approving.',
+                        ! empty($proposedChanges['paper_entry_only'])
+                            ? 'PAPER hypothesis #%d created experiment #%d after %d recurring losses. Automatic review awaits independent Upstox candles.'
+                            : 'Hypothesis #%d generated unpromoted Experiment #%d after %d recurring losses. Run out-of-sample validation before approving.',
                         $hypothesis->id,
                         $experiment->id,
                         $supportCount

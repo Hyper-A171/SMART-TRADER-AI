@@ -383,6 +383,14 @@ class AutomatedTradingService
             $effectiveStrategy = $strategy->replicate();
             $effectiveStrategy->id = $strategy->id;
             $effectiveStrategy->parameters = $userSetting->custom_parameters;
+        } elseif ($dataMode === 'LIVE_MARKET_PAPER' && config('trading.learning.paper_adaptation')) {
+            $learned = app(\App\Services\Learning\PaperLearningService::class)
+                ->selection($portfolio, $strategy, $instrument, $timeframe);
+            if ($learned !== null) {
+                $effectiveStrategy = clone $strategy;
+                $effectiveStrategy->parameters = $learned['parameters'];
+                $strategyVersion = $learned['version'];
+            }
         }
 
         try {
@@ -612,7 +620,7 @@ class AutomatedTradingService
                         'execution_mode' => $dataMode,
                         'status' => 'QUEUED',
                         'expires_at' => $expiresAt->format('Y-m-d H:i:s'),
-                        'reason' => 'Post-close daily candle BUY queued for next-session validation: '.implode('; ', $signal['reasons']),
+                        'reason' => (isset($learned) ? '['.$strategyVersion.'] ' : '').'Post-close daily candle BUY queued for next-session validation: '.implode('; ', $signal['reasons']),
                     ]
                 );
 
@@ -1556,6 +1564,16 @@ class AutomatedTradingService
 
             $effectiveStyle = $this->resolveEffectiveTradingStyle($sig->strategy, $setting);
             $isReplayMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'HISTORICAL_REPLAY';
+            if ($sig->action === 'BUY' && preg_match('/^\[(paper-exp-\d+)\]/', (string) $sig->reason, $version)) {
+                $current = app(\App\Services\Learning\PaperLearningService::class)
+                    ->selection($portfolio, $sig->strategy, $sig->instrument, $sig->timeframe);
+                if (($current['version'] ?? null) !== $version[1]) {
+                    $sig->update(['status' => 'REJECTED', 'reason' => 'Paper learning rule no longer eligible at open.']);
+                    $rejected++;
+
+                    continue;
+                }
+            }
             $marketPrice = $this->resolveEligibleSpotOrReplayPrice($portfolio, $sig->instrument, $clock);
             if ($marketPrice <= 0.0) {
                 continue;

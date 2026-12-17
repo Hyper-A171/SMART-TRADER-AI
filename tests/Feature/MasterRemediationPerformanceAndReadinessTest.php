@@ -236,11 +236,16 @@ class MasterRemediationPerformanceAndReadinessTest extends TestCase
         $this->assertSame('PASS', $beat->status);
         $this->assertNotEmpty($beat->last_summary_json['schema_hash'] ?? null);
 
-        // On SQLite test driver, mysql_concurrency must still refuse PASS regardless of cache or heartbeat.
         Cache::forget('readiness:mysql_verified_at');
         $report = $readiness->evaluate();
         $checks = collect($report['checks'])->keyBy('key');
-        $this->assertSame('NOT_VERIFIED', $checks['mysql_concurrency']['health_status']);
-        $this->assertFalse($report['is_ready']);
+        if (DB::connection()->getDriverName() === 'mysql') {
+            // On MySQL, persisted heartbeat evidence survives cache clears.
+            $this->assertSame('HEALTHY', $checks['mysql_concurrency']['health_status']);
+        } else {
+            // On SQLite test driver, mysql_concurrency must still refuse PASS regardless of cache or heartbeat.
+            $this->assertSame('NOT_VERIFIED', $checks['mysql_concurrency']['health_status']);
+            $this->assertFalse($report['is_ready']);
+        }
     }
 }

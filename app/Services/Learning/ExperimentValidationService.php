@@ -209,7 +209,7 @@ class ExperimentValidationService
                 (float) $baselineResult->profit_factor,
                 (float) $baselineResult->expectancy,
                 (float) $baselineResult->max_drawdown_pct,
-                $passed ? 'Ready for manual approval.' : 'Blocked from promotion.',
+                $passed ? 'Global strategy changes require manual approval.' : 'Blocked from promotion.',
                 $rejectionSummary
             ),
             'context_json' => $eval['summary_json'],

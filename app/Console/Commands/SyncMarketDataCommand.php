@@ -24,6 +24,7 @@ class SyncMarketDataCommand extends Command
 {
     protected $signature = 'trading:sync-market-data
         {--mode=quotes : Sync mode (quotes or candles)}
+        {--positions-only : Limit supplemental quote requests to open live-data paper positions}
         {--timeframe=15m : Candle timeframe for incremental backfill (15m, 1d)}
         {--force : Execute sync even if MARKET_DATA_AUTO_SYNC_ENABLED is false (for manual/diagnostic runs)}';
 
@@ -132,14 +133,17 @@ class SyncMarketDataCommand extends Command
                 }
             }
 
+            $positionsOnly = $mode === 'quotes' && $this->option('positions-only');
             $watchlist = Instrument::query()
-                ->where(function (Builder $query) use ($mode): void {
-                    $query->where(fn (Builder $stocks) => $stocks->active()->watchlist());
+                ->where(function (Builder $query) use ($mode, $positionsOnly): void {
+                    if (! $positionsOnly) {
+                        $query->where(fn (Builder $stocks) => $stocks->active()->watchlist());
+                    }
                     if ($mode === 'quotes') {
                         $portfolios = PaperPortfolio::query()->select('id')
                             ->where('is_active', true)->where('is_paper_only', true)
                             ->where('data_mode', 'LIVE_MARKET_PAPER');
-                        foreach ([PaperPosition::class, PaperOrder::class] as $model) {
+                        foreach ($positionsOnly ? [PaperPosition::class] : [PaperPosition::class, PaperOrder::class] as $model) {
                             $query->orWhereIn('id', $model::query()->select('instrument_id')
                                 ->whereIn('portfolio_id', clone $portfolios)->where('status', 'OPEN'));
                         }

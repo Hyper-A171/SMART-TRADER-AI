@@ -12,6 +12,7 @@ use Throwable;
 class VerifyMysqlMigrationPlanCommand extends Command
 {
     protected $signature = 'trading:verify-mysql-migration
+        {--offline : Show only local row counts and checksums without probing MySQL}
         {--backup-sqlite : Create an immediate binary-safe backup copy of database/database.sqlite}
         {--mysql-host=127.0.0.1 : Target MySQL host to probe}
         {--mysql-port=3306 : Target MySQL port to probe}
@@ -68,6 +69,12 @@ class VerifyMysqlMigrationPlanCommand extends Command
 
         $this->table(['Core Table', 'Active Row Count'], $tableCounts);
         $this->line(sprintf('Active Portfolios Checksum | Available Cash: ₹%s | Virtual Balance: ₹%s', number_format($portfolioCash, 4), number_format($portfolioVirtual, 4)));
+
+        if ($this->option('offline')) {
+            $this->warn('MySQL connectivity not verified (offline).');
+
+            return self::SUCCESS;
+        }
 
         $host = (string) $this->option('mysql-host');
         $port = (int) $this->option('mysql-port');

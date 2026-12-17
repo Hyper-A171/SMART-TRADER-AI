@@ -55,6 +55,7 @@ class ConcurrencyWorkerCommand extends Command
             }
         }
 
+        $exitCode = self::SUCCESS;
         $startedUs = microtime(true);
         $result = [
             'worker_id' => $workerId,
@@ -73,13 +74,13 @@ class ConcurrencyWorkerCommand extends Command
 
         try {
             if ($action === 'place_order') {
-                $portfolio = PaperPortfolio::query()->findOrFail((int) $payload['portfolio_id']);
-                $order = $engine->placeOrder($portfolio, (array) $payload['order']);
+                $portfolio = PaperPortfolio::query()->findOrFail((int) ($payload['portfolio_id'] ?? 0));
+                $order = $engine->placeOrder($portfolio, (array) ($payload['order'] ?? []));
                 $result['ok'] = true;
                 $result['order_id'] = $order->id;
                 $result['status'] = $order->status->value;
             } elseif ($action === 'cancel_order') {
-                $order = PaperOrder::query()->findOrFail((int) $payload['order_id']);
+                $order = PaperOrder::query()->findOrFail((int) ($payload['order_id'] ?? 0));
                 $cancelled = $engine->cancelOrder($order, 'Concurrent cancel worker '.$workerId);
                 $result['ok'] = true;
                 $result['order_id'] = $cancelled->id;
@@ -87,8 +88,8 @@ class ConcurrencyWorkerCommand extends Command
             } elseif ($action === 'deadlock_hold_order') {
                 // Intentionally acquire lock in reverse order (Order -> Portfolio) in raw TX to provoke
                 // a genuine MariaDB Error 1213 deadlock against a concurrent engine worker.
-                $orderId = (int) $payload['order_id'];
-                $portfolioId = (int) $payload['portfolio_id'];
+                $orderId = (int) ($payload['order_id'] ?? 0);
+                $portfolioId = (int) ($payload['portfolio_id'] ?? 0);
                 $holdMs = (int) ($payload['hold_ms'] ?? 1100);
                 $txAttempt = 0;
 
@@ -107,13 +108,14 @@ class ConcurrencyWorkerCommand extends Command
                 // Wait briefly so deadlock_hold_order grabs Order lock first, then enter engine cancelOrder
                 // (which locks Portfolio first, causing InnoDB ABBA deadlock on deadlock_hold_order or retry here).
                 usleep(((int) ($payload['delay_ms'] ?? 250)) * 1000);
-                $order = PaperOrder::query()->findOrFail((int) $payload['order_id']);
+                $order = PaperOrder::query()->findOrFail((int) ($payload['order_id'] ?? 0));
                 $cancelled = $engine->cancelOrder($order, 'Deadlock recovery test '.$workerId);
                 $result['ok'] = true;
                 $result['order_id'] = $cancelled->id;
                 $result['status'] = $cancelled->status->value;
             } else {
                 $result['error_message'] = 'Unknown concurrency action: '.$action;
+                $exitCode = self::FAILURE;
             }
         } catch (PaperOrderRejectedException $e) {
             $result['exception_class'] = $e::class;
@@ -123,6 +125,7 @@ class ConcurrencyWorkerCommand extends Command
         } catch (Throwable $e) {
             $result['exception_class'] = $e::class;
             $result['error_message'] = $e->getMessage();
+            $exitCode = self::FAILURE;
         }
 
         $result['finished_at_us'] = microtime(true);
@@ -130,6 +133,6 @@ class ConcurrencyWorkerCommand extends Command
 
         $this->line(json_encode($result, JSON_UNESCAPED_UNICODE));
 
-        return self::SUCCESS;
+        return $exitCode;
     }
 }

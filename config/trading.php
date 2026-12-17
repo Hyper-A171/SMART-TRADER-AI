@@ -35,6 +35,8 @@ return [
     | statistical proof of strategy edge on live markets.
     */
     'learning' => [
+        // Only affects scoped, validated LIVE_MARKET_PAPER entry rules.
+        'paper_adaptation' => (bool) env('PAPER_LEARNING_ENABLED', true),
         'min_validation_trades' => (int) env('TRADING_MIN_VALIDATION_TRADES', 5),
     ],
 

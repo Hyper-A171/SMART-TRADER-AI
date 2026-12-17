@@ -128,8 +128,17 @@ return new class extends Migration
 
     public function down(): void
     {
+        // Ensure a dedicated user_id index exists for the FK before dropping the composite index on MySQL/InnoDB.
+        if (! Schema::hasIndex('learning_alerts', 'learning_alerts_user_id_foreign')) {
+            Schema::table('learning_alerts', function (Blueprint $table): void {
+                $table->index('user_id', 'learning_alerts_user_id_foreign');
+            });
+        }
+
         Schema::table('learning_alerts', function (Blueprint $table): void {
-            $table->dropIndex('learning_alerts_user_type_dedup_idx');
+            if (Schema::hasIndex('learning_alerts', 'learning_alerts_user_type_dedup_idx')) {
+                $table->dropIndex('learning_alerts_user_type_dedup_idx');
+            }
             $table->dropForeign(['investigation_id']);
             $table->dropColumn(['investigation_id', 'dedup_key']);
         });

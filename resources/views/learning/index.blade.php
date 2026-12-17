@@ -18,6 +18,21 @@
     </form>
 </div>
 
+<section class="border rounded bg-white p-3 mb-3">
+    <strong>Upstox market learning</strong>
+    <span class="badge bg-primary">PAPER execution</span>
+    <span class="badge bg-secondary">Real orders disabled</span>
+    <div class="small mt-2">
+        @if (config('trading.learning.paper_adaptation'))
+            Automatic review scheduled for 16:15 IST. Repeated losses can propose entry filters.
+            Only filters that pass independent testing can affect the matching portfolio, instrument and timeframe.
+            Check the scanner version for <code>paper-exp-</code> to see actual use.
+        @else
+            Automatic paper adaptation is disabled. Existing strategies remain unchanged.
+        @endif
+    </div>
+</section>
+
 @php
     $a = $analytics ?? [
         'total_investigated' => 0,
@@ -349,7 +364,17 @@
                         @endphp
                         <span class="badge {{ $expBadge }}">{{ $exp->status }}</span>
                         @php($val = $exp->validation_results_json ?? null)
-                        @if (is_array($val))
+                        @if (!empty($exp->proposed_changes_json['paper_entry_only']))
+                            <div class="small mt-1">PAPER · Portfolio #{{ $exp->portfolio_id }} · {{ $exp->proposed_changes_json['paper_timeframe'] ?? '—' }}</div>
+                            @if (!config('trading.learning.paper_adaptation'))
+                                <div class="small text-muted">Automatic review off</div>
+                            @elseif ($exp->status === 'PROPOSED')
+                                <div class="small text-muted">{{ $val['waiting'] ?? 'Pending automatic review. Requires eligible automation and independent completed Upstox candles.' }}</div>
+                            @elseif (!empty($val['paper_scope']) && $exp->status === 'VALIDATED')
+                                <div class="small text-success">Paper entry candidate · paper-exp-{{ $exp->id }} · subject to scanner and risk checks</div>
+                            @endif
+                        @endif
+                        @if (is_array($val) && !isset($val['waiting']))
                             <div class="mt-1 small mono text-muted">
                                 {{ $val['instrument'] ?? '' }} ({{ $val['timeframe'] ?? '' }}):
                                 Cand {{ $val['candidate']['total_trades'] ?? 0 }} tr / ₹{{ number_format((float) ($val['candidate']['final_capital'] ?? 0), 2) }}
