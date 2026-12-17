@@ -159,5 +159,22 @@ class ProjectContractsTest extends TestCase
         $this->get('/register')->assertOk();
         $this->actingAs($b)->post('/logout')->assertRedirect();
         $this->assertGuest();
+
+        $portfolioB = app(\App\Services\Trading\VirtualPortfolioService::class)->getOrCreateDefaultPortfolio($b);
+        for ($idx = 0; $idx < 35; $idx++) {
+            \App\Models\AutomationLog::query()->create([
+                'run_uuid' => (string) \Illuminate\Support\Str::uuid(),
+                'user_id' => $b->id,
+                'portfolio_id' => $portfolioB->id,
+                'execution_mode' => 'DEMO',
+                'timeframe' => '15m',
+                'decision' => 'HOLD',
+                'reason' => 'Pagination layout check '.$idx,
+            ]);
+        }
+        $this->actingAs($b)->get('/automation/logs')
+            ->assertOk()
+            ->assertSee('<ul class="pagination', false)
+            ->assertDontSee('w-5 h-5', false);
     }
 }

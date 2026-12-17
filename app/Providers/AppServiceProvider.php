@@ -19,6 +19,7 @@ use App\Policies\TradingStrategyPolicy;
 use App\Services\Telegram\TelegramNotificationService;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
+use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
@@ -39,6 +40,8 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        Paginator::useBootstrapFive();
+
         Gate::policy(LearningAlert::class, LearningAlertPolicy::class);
         Gate::policy(TradeErrorReport::class, TradeErrorReportPolicy::class);
         Gate::policy(LearningExperiment::class, LearningExperimentPolicy::class);
