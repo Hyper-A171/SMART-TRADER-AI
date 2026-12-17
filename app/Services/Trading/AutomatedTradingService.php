@@ -513,10 +513,23 @@ class AutomatedTradingService
             ];
         }
 
+        $adaptiveContext = app(\App\Services\Learning\AdaptiveDecisionService::class)->evaluateDecisionContext(
+            portfolio: $portfolio,
+            strategy: $effectiveStrategy,
+            instrument: $instrument,
+            timeframe: $timeframe,
+            candles: $candles,
+            signal: $signal,
+            strategyVersion: $strategyVersion,
+        );
+        $signal['confidence'] = $adaptiveContext['calibrated_confidence'];
+
         $candleKey = preg_replace('/[^0-9]/', '', (string) ($signal['candle_time'] ?? 'latest'));
         $indicatorPayload = [
             'strategy_code' => $strategy->code,
             'strategy_version' => $strategyVersion,
+            'calibrated_confidence' => $adaptiveContext['calibrated_confidence'],
+            'learning_evidence' => $adaptiveContext,
             'indicators' => $signal['indicators'] ?? [],
             'conditions_satisfied' => $signal['conditions_satisfied'] ?? $signal['reasons'] ?? [],
             'conditions_rejected' => $signal['conditions_rejected'] ?? [],
@@ -540,6 +553,36 @@ class AutomatedTradingService
         }
 
         if ($signal['action'] === 'BUY' && $openPosition === null) {
+            if (! ($adaptiveContext['allow_buy'] ?? true)) {
+                $reason = (string) ($adaptiveContext['reason'] ?? 'Adaptive learning memory recommended HOLD.');
+                $rejCode = (string) ($adaptiveContext['rejection_code'] ?? 'LOW_LEARNING_CONFIDENCE');
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'HOLD',
+                    rejectionCode: $rejCode,
+                    reason: $reason,
+                    indicators: $indicatorPayload,
+                );
+
+                return [
+                    'status' => 'HOLD',
+                    'action' => 'HOLD',
+                    'order_id' => null,
+                    'message' => $reason,
+                    'rejection_code' => $rejCode,
+                ];
+            }
+
             if ($portfolio->automation_paused) {
                 $reason = $portfolio->automation_pause_reason ?: 'Automation paused; new BUY entries blocked.';
                 $this->logDecision(

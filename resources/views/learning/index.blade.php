@@ -49,9 +49,87 @@
         'recent_insights' => collect(),
         'hypotheses' => collect(),
         'performance_snapshots' => collect(),
-        'experiment_counts' => ['proposed' => 0, 'validated' => 0, 'promoted' => 0, 'rejected' => 0],
+        'experiment_counts' => ['proposed' => 0, 'validated' => 0, 'promoted' => 0, 'rejected' => 0, 'insufficient_data' => 0, 'rolled_back' => 0],
+        'advanced_engine' => [
+            'paper_adaptation_enabled' => false,
+            'optimization_enabled' => true,
+            'statistical_min_trades' => 10,
+            'full_statistical_sample_target' => 30,
+            'unknown_count' => 0,
+            'quality_breakdown' => [],
+            'total_memories' => 0,
+            'locked_memories_count' => 0,
+            'memories' => collect(),
+            'rollbacks' => collect(),
+            'lineage' => collect(),
+            'before_after_comparisons' => collect(),
+            'last_learning_at' => null,
+            'next_review_ist' => '16:15 IST',
+        ],
     ];
+    $adv = $a['advanced_engine'] ?? [];
 @endphp
+
+{{-- Advanced Mathematical Self-Learning Engine Telemetry --}}
+<div class="card border-0 shadow-sm rounded-3 mb-4" id="advancedSelfLearningEngineCard">
+    <div class="card-header bg-white border-bottom py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div>
+            <h5 class="mb-0 fw-bold">Autonomous Self-Learning Intelligence Engine</h5>
+            <div class="small text-muted">Evidence-only Bayesian memory, bounded training optimization, OOS validation &amp; rollback protection</div>
+        </div>
+        <div class="d-flex flex-wrap gap-2 small">
+            <span class="badge {{ ($adv['paper_adaptation_enabled'] ?? false) ? 'bg-success' : 'bg-secondary' }}">
+                Paper Adaptation: {{ ($adv['paper_adaptation_enabled'] ?? false) ? 'ACTIVE' : 'PAUSED' }}
+            </span>
+            <span class="badge {{ ($adv['optimization_enabled'] ?? true) ? 'bg-primary' : 'bg-secondary' }}">
+                Bounded Optimization: {{ ($adv['optimization_enabled'] ?? true) ? 'ON' : 'OFF' }}
+            </span>
+            <span class="badge bg-light text-dark border">
+                Next Scheduled Cycle: {{ $adv['next_review_ist'] ?? '16:15 IST' }}
+            </span>
+        </div>
+    </div>
+    <div class="card-body">
+        <div class="row g-3 small mb-3">
+            <div class="col-6 col-md-3">
+                <div class="p-2 rounded bg-light border">
+                    <div class="text-muted">UNKNOWN / Pending Reassessment</div>
+                    <div class="fs-5 fw-bold mono">{{ (int) ($adv['unknown_count'] ?? 0) }}</div>
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="p-2 rounded bg-light border">
+                    <div class="text-muted">Permanent Learning Memories</div>
+                    <div class="fs-5 fw-bold mono">{{ (int) ($adv['total_memories'] ?? 0) }}</div>
+                    <div class="text-muted">{{ (int) ($adv['locked_memories_count'] ?? 0) }} hash-locked cooldown(s)</div>
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="p-2 rounded bg-light border">
+                    <div class="text-muted">Statistical Sample Targets</div>
+                    <div class="fs-6 fw-bold mono">{{ (int) ($adv['statistical_min_trades'] ?? 10) }} min / {{ (int) ($adv['full_statistical_sample_target'] ?? 30) }} full</div>
+                    <div class="text-muted">Bonferroni + Wilson 95% CI</div>
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="p-2 rounded bg-light border">
+                    <div class="text-muted">Last Learning Update</div>
+                    <div class="fw-bold mono">{{ $adv['last_learning_at'] ? \Carbon\Carbon::parse($adv['last_learning_at'])->timezone('Asia/Kolkata')->format('d M H:i') . ' IST' : 'No learning events yet' }}</div>
+                    <div class="text-muted">Rollbacks: {{ (int) ($a['experiment_counts']['rolled_back'] ?? 0) }}</div>
+                </div>
+            </div>
+        </div>
+
+        @if (!empty($adv['quality_breakdown']))
+            <div class="small">
+                <strong class="me-2">Decision Quality Classification:</strong>
+                @foreach ($adv['quality_breakdown'] as $category => $catCount)
+                    <span class="badge bg-light text-dark border me-1">{{ $category }}: {{ $catCount }}</span>
+                @endforeach
+            </div>
+        @endif
+    </div>
+</div>
 
 {{-- Phase 2 Self-Learning Summary Cards --}}
 <div class="row g-3 mb-4" id="selfLearningSummaryCards">
@@ -359,12 +437,15 @@
                                 'PROMOTED' => 'bg-success',
                                 'VALIDATED' => 'bg-info text-dark',
                                 'INSUFFICIENT_DATA' => 'bg-secondary',
+                                'ROLLED_BACK' => 'bg-dark',
                                 'REJECTED' => 'bg-danger',
                                 default => 'bg-warning text-dark',
                             };
                         @endphp
                         <span class="badge {{ $expBadge }}">{{ $exp->status }}</span>
-                        @php($val = $exp->validation_results_json ?? null)
+                        @php
+                            $val = $exp->validation_results_json ?? null;
+                        @endphp
                         @if (!empty($exp->proposed_changes_json['paper_entry_only']))
                             <div class="small mt-1">PAPER · Portfolio #{{ $exp->portfolio_id }} · {{ $exp->proposed_changes_json['paper_timeframe'] ?? '—' }}</div>
                             @if (!config('trading.learning.paper_adaptation'))
@@ -387,7 +468,9 @@
                                     All out-of-sample and walk-forward validation conditions passed. Manual approval is required before promotion.
                                 </div>
                             @elseif ($exp->status === 'INSUFFICIENT_DATA')
-                                @php($insuffReasons = $val['insufficient_data_reasons'] ?? $val['rejection_reasons'] ?? [])
+                                @php
+                                    $insuffReasons = $val['insufficient_data_reasons'] ?? $val['rejection_reasons'] ?? [];
+                                @endphp
                                 <div class="text-muted small mt-1">
                                     <strong>Insufficient data (not a strategy failure):</strong>
                                     {{ !empty($insuffReasons) ? implode(' ', $insuffReasons) : 'Collect more historical data and retry.' }}
@@ -396,6 +479,19 @@
                                 <div class="text-danger small mt-1">
                                     {{ implode(' ', $val['rejection_reasons']) }}
                                 </div>
+                            @endif
+                            @php
+                                $statConf = $exp->statistical_confidence_json ?? ($val['statistical_confidence'] ?? null);
+                            @endphp
+                            @if (is_array($statConf) && isset($statConf['win_rate_wilson_95ci']))
+                                <div class="small text-muted mono mt-1">
+                                    Wilson 95% CI: {{ number_format((float) ($statConf['win_rate_wilson_95ci']['lower'] ?? 0) * 100.0, 1) }}%–{{ number_format((float) ($statConf['win_rate_wilson_95ci']['upper'] ?? 0) * 100.0, 1) }}%
+                                    | Welch p={{ number_format((float) ($statConf['welch_t_test_vs_baseline']['two_tailed_p'] ?? 1.0), 3) }}
+                                    (Bonferroni α={{ number_format((float) ($statConf['bonferroni_alpha'] ?? 0.05), 3) }})
+                                </div>
+                                @if (!empty($statConf['uncertainty_warning']))
+                                    <div class="small text-warning-emphasis">{{ $statConf['uncertainty_warning'] }}</div>
+                                @endif
                             @endif
                         @endif
                     </td>
@@ -488,6 +584,98 @@
                 </tr>
             @empty
                 <tr><td colspan="7" class="text-center text-muted py-4">No rule-tuning model versions recorded yet.</td></tr>
+            @endforelse
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{{-- Permanent Learning Memory & Confidence Bounds --}}
+<div class="card border-0 shadow-sm rounded-3 mb-4" id="permanentLearningMemoryCard">
+    <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
+        <h5 class="mb-0 fw-bold">Permanent Mode-Isolated Learning Memory ({{ ($adv['memories'] ?? collect())->count() }})</h5>
+        <span class="badge bg-light text-dark border">Isolated by Mode (DEMO / LIVE_MARKET_PAPER / HISTORICAL_REPLAY)</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0 small">
+            <thead class="table-light">
+            <tr>
+                <th>Mode</th>
+                <th>Type</th>
+                <th>Strategy / Symbol</th>
+                <th>Regime</th>
+                <th class="text-end">Samples</th>
+                <th class="text-end">Bayesian Prob</th>
+                <th class="text-end">Expectancy</th>
+                <th>Evidence Summary</th>
+            </tr>
+            </thead>
+            <tbody>
+            @php
+                $memoriesList = $adv['memories'] ?? collect();
+            @endphp
+            @forelse ($memoriesList as $mem)
+                <tr>
+                    <td><code>{{ $mem->data_mode }}</code></td>
+                    <td><span class="badge bg-light text-dark border">{{ $mem->memory_type }}</span></td>
+                    <td>{{ $mem->strategy?->code ?? '—' }} @if ($mem->instrument) · <strong>{{ $mem->instrument->symbol }}</strong> @endif</td>
+                    <td>{{ $mem->market_regime ?? '—' }}</td>
+                    <td class="text-end mono">{{ (int) $mem->sample_size }}</td>
+                    <td class="text-end mono">{{ $mem->posterior_win_prob !== null ? number_format((float) $mem->posterior_win_prob * 100.0, 1) . '%' : '—' }}</td>
+                    <td class="text-end mono {{ (float) $mem->expectancy >= 0 ? 'text-success' : 'text-danger' }}">₹{{ number_format((float) $mem->expectancy, 2) }}</td>
+                    <td class="text-muted">{{ $mem->notes ?? '—' }}</td>
+                </tr>
+            @empty
+                <tr><td colspan="8" class="text-center text-muted py-3">No permanent learning memory entries recorded yet.</td></tr>
+            @endforelse
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{{-- Before vs After Adaptation Performance & Rollback Lineage --}}
+<div class="card border-0 shadow-sm rounded-3 mb-4" id="rollbackAndComparisonCard">
+    <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
+        <h5 class="mb-0 fw-bold">Before/After Performance &amp; Self-Correction Rollback History</h5>
+        <span class="badge bg-dark-subtle text-dark-emphasis">Parent Lineage Preserved</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle mb-0 small">
+            <thead class="table-light">
+            <tr>
+                <th>Experiment / Version</th>
+                <th>Strategy</th>
+                <th>Status</th>
+                <th>Baseline (Before)</th>
+                <th>Candidate (After)</th>
+                <th>Lineage / Rollback Reason</th>
+            </tr>
+            </thead>
+            <tbody>
+            @php
+                $comparisonsList = $adv['before_after_comparisons'] ?? collect();
+            @endphp
+            @forelse ($comparisonsList as $comp)
+                @php
+                    $vres = $comp->validation_results_json ?? [];
+                    $baseSnap = $vres['baseline'] ?? [];
+                    $candSnap = $vres['candidate'] ?? [];
+                @endphp
+                <tr>
+                    <td class="mono">#{{ $comp->id }} ({{ $comp->candidateModelVersion?->version ?? '—' }})</td>
+                    <td>{{ $comp->strategy?->code ?? '—' }}</td>
+                    <td><span class="badge {{ $comp->status === 'ROLLED_BACK' ? 'bg-dark' : ($comp->status === 'PROMOTED' ? 'bg-success' : 'bg-info text-dark') }}">{{ $comp->status }}</span></td>
+                    <td class="mono">PF {{ number_format((float) ($baseSnap['profit_factor'] ?? 0), 2) }} · Exp ₹{{ number_format((float) ($baseSnap['expectancy'] ?? 0), 2) }}</td>
+                    <td class="mono">PF {{ number_format((float) ($candSnap['profit_factor'] ?? 0), 2) }} · Exp ₹{{ number_format((float) ($candSnap['expectancy'] ?? 0), 2) }}</td>
+                    <td class="text-muted">
+                        Parent: {{ $comp->baselineModelVersion?->version ?? 'v1.0.0-base' }}
+                        @if ($comp->candidateModelVersion?->rollback_reason)
+                            <div class="text-danger">{{ $comp->candidateModelVersion->rollback_reason }}</div>
+                        @endif
+                    </td>
+                </tr>
+            @empty
+                <tr><td colspan="6" class="text-center text-muted py-3">No validated before/after version comparisons or rollbacks recorded yet.</td></tr>
             @endforelse
             </tbody>
         </table>

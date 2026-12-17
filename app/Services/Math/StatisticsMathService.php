@@ -325,4 +325,192 @@ class StatisticsMathService
 
         return $normalized;
     }
+
+    /**
+     * Wilson score binomial confidence interval for small-sample calibrated probability bounds.
+     *
+     * @return array{lower: float, upper: float, center: float, width: float, trials: int, successes: int}
+     */
+    public function wilsonConfidenceInterval(int $successes, int $trials, float $z = 1.96): array
+    {
+        if ($trials <= 0) {
+            return ['lower' => 0.0, 'upper' => 1.0, 'center' => 0.5, 'width' => 1.0, 'trials' => 0, 'successes' => 0];
+        }
+
+        $k = max(0, min($trials, $successes));
+        $p = $k / $trials;
+        $z2 = $z * $z;
+        $denom = 1.0 + ($z2 / $trials);
+        $center = ($p + ($z2 / (2.0 * $trials))) / $denom;
+        $margin = ($z * sqrt((($p * (1.0 - $p)) / $trials) + ($z2 / (4.0 * $trials * $trials)))) / $denom;
+
+        $lower = max(0.0, round($center - $margin, 4));
+        $upper = min(1.0, round($center + $margin, 4));
+
+        return [
+            'lower' => $lower,
+            'upper' => $upper,
+            'center' => round($center, 4),
+            'width' => round($upper - $lower, 4),
+            'trials' => $trials,
+            'successes' => $k,
+        ];
+    }
+
+    /**
+     * Confidence interval around the arithmetic mean using sample standard error.
+     *
+     * @param  array<int, float|int>  $values
+     * @return array{mean: float, std_dev: float, std_err: float, lower: float, upper: float, n: int}
+     */
+    public function meanConfidenceInterval(array $values, float $z = 1.96): array
+    {
+        $series = $this->normalizeNumericSeries($values, 1, 'mean confidence interval');
+        $n = count($series);
+        $mean = $this->mean($series);
+        if ($n < 2) {
+            return [
+                'mean' => round($mean, 4),
+                'std_dev' => 0.0,
+                'std_err' => 0.0,
+                'lower' => round($mean, 4),
+                'upper' => round($mean, 4),
+                'n' => $n,
+            ];
+        }
+
+        $stdDev = $this->standardDeviation($series, true);
+        $stdErr = $stdDev / sqrt((float) $n);
+        $margin = $z * $stdErr;
+
+        return [
+            'mean' => round($mean, 4),
+            'std_dev' => round($stdDev, 4),
+            'std_err' => round($stdErr, 4),
+            'lower' => round($mean - $margin, 4),
+            'upper' => round($mean + $margin, 4),
+            'n' => $n,
+        ];
+    }
+
+    /**
+     * Beta-Binomial conjugate Bayesian posterior estimate with normal-approximation credible interval.
+     *
+     * @return array{alpha: float, beta: float, posterior_mean: float, ci_low: float, ci_high: float, effective_n: float}
+     */
+    public function bayesianBetaPosterior(
+        float $priorAlpha,
+        float $priorBeta,
+        int $wins,
+        int $losses,
+        float $z = 1.96,
+    ): array {
+        $alpha = max(0.01, $priorAlpha) + max(0, $wins);
+        $beta = max(0.01, $priorBeta) + max(0, $losses);
+        $total = $alpha + $beta;
+        $mean = $alpha / $total;
+        $std = sqrt(($alpha * $beta) / (($total * $total) * ($total + 1.0)));
+
+        $low = max(0.0, round($mean - ($z * $std), 4));
+        $high = min(1.0, round($mean + ($z * $std), 4));
+
+        return [
+            'alpha' => round($alpha, 4),
+            'beta' => round($beta, 4),
+            'posterior_mean' => round($mean, 4),
+            'ci_low' => $low,
+            'ci_high' => $high,
+            'effective_n' => round($total, 4),
+        ];
+    }
+
+    /**
+     * Safe Z-score anomaly evaluation against a baseline series (returns null z_score when zero-variance).
+     *
+     * @param  array<int, float|int>  $baselineSeries
+     * @return array{z_score: ?float, is_anomaly: bool, mean: float, std_dev: float}
+     */
+    public function zScoreAnomaly(array $baselineSeries, float $observed, float $threshold = 2.0): array
+    {
+        $series = $this->normalizeNumericSeries($baselineSeries, 2, 'z-score anomaly');
+        $mean = $this->mean($series);
+        $std = $this->standardDeviation($series, true);
+
+        if ($std <= 1e-9) {
+            return [
+                'z_score' => null,
+                'is_anomaly' => false,
+                'mean' => round($mean, 4),
+                'std_dev' => 0.0,
+            ];
+        }
+
+        $z = ($observed - $mean) / $std;
+
+        return [
+            'z_score' => round($z, 4),
+            'is_anomaly' => abs($z) >= $threshold,
+            'mean' => round($mean, 4),
+            'std_dev' => round($std, 4),
+        ];
+    }
+
+    /**
+     * Welch two-sample t-test comparing sampleB (candidate) against sampleA (baseline).
+     *
+     * @param  array<int, float|int>  $sampleA
+     * @param  array<int, float|int>  $sampleB
+     * @return array{t_stat: float, two_tailed_p: float, mean_diff: float, n_a: int, n_b: int}|null
+     */
+    public function twoSampleWelchTStat(array $sampleA, array $sampleB): ?array
+    {
+        if (count($sampleA) < 2 || count($sampleB) < 2) {
+            return null;
+        }
+
+        $a = $this->normalizeNumericSeries($sampleA, 2, 'Welch A');
+        $b = $this->normalizeNumericSeries($sampleB, 2, 'Welch B');
+        $na = count($a);
+        $nb = count($b);
+        $va = $this->variance($a, true);
+        $vb = $this->variance($b, true);
+        $se = sqrt(($va / $na) + ($vb / $nb));
+        $meanDiff = $this->mean($b) - $this->mean($a);
+
+        if ($se <= 1e-12) {
+            return null;
+        }
+
+        $t = $meanDiff / $se;
+        $pTwo = max(0.0, min(1.0, 2.0 * (1.0 - $this->normalCdf(abs($t)))));
+
+        return [
+            't_stat' => round($t, 4),
+            'two_tailed_p' => round($pTwo, 6),
+            'mean_diff' => round($meanDiff, 4),
+            'n_a' => $na,
+            'n_b' => $nb,
+        ];
+    }
+
+    /**
+     * Standard normal cumulative distribution approximation (Abramowitz & Stegun 7.1.26).
+     */
+    public function normalCdf(float $z): float
+    {
+        $sign = $z < 0.0 ? -1.0 : 1.0;
+        $x = abs($z) / sqrt(2.0);
+        $t = 1.0 / (1.0 + 0.3275911 * $x);
+        $erf = 1.0 - (((((1.061405429 * $t - 1.453152027) * $t) + 1.421413741) * $t - 0.284496736) * $t + 0.254829592) * $t * exp(-$x * $x);
+
+        return max(0.0, min(1.0, 0.5 * (1.0 + $sign * $erf)));
+    }
+
+    /**
+     * Bonferroni-adjusted alpha threshold for multiple-testing hypothesis control.
+     */
+    public function bonferroniThreshold(float $alpha = 0.05, int $numTests = 1): float
+    {
+        return round(max(1e-6, min(1.0, $alpha)) / max(1, $numTests), 6);
+    }
 }

@@ -122,6 +122,10 @@ class PaperLearningService
         $exp = LearningExperiment::where('user_id', $p->user_id)->where('portfolio_id', $p->id)
             ->where('strategy_id', $s->id)->where('status', 'VALIDATED')->where('passed_unseen_validation', true)
             ->where('proposed_changes_json->paper_entry_only', true)
+            ->where(function ($query): void {
+                $query->whereNull('rollback_locked_until')
+                    ->orWhere('rollback_locked_until', '<=', now());
+            })
             ->where('validation_results_json->instrument_id', $i->id)
             ->where('validation_results_json->timeframe', $tf)->latest('id')->first();
         if (! $exp || ! $this->eligible($p, $s, $i)) {
@@ -133,7 +137,7 @@ class PaperLearningService
         if (($v['paper_scope'] ?? null) !== [$p->user_id, $p->id, $s->id, $i->id, $tf]
             || empty($v['passed']) || empty($v['walk_forward']['passed_walk_forward'])
             || min($v['baseline']['total_trades'] ?? 0, $v['candidate']['total_trades'] ?? 0) < $min
-            || ! $model?->is_validated || $model->status !== 'VALIDATED' || $model->strategy_id !== $s->id) {
+            || ! $model?->is_validated || $model->status !== 'VALIDATED' || $model->rolled_back_at !== null || $model->strategy_id !== $s->id) {
             return null;
         }
         $base = $this->signals->validateAndResolveParameters($s);

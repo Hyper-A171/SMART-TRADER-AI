@@ -27,13 +27,17 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
     'entry_regime',
     'exit_regime',
     'primary_classification',
+    'decision_quality_category',
     'confidence_score',
+    'bayesian_posterior_prob',
     'slippage_estimate',
     'planned_risk_reward',
     'realized_risk_reward',
+    'math_evidence_json',
     'analysis_summary',
     'failure_reason',
     'investigated_at',
+    'reassessed_at',
 ])]
 class TradeInvestigation extends Model
 {
@@ -50,11 +54,14 @@ class TradeInvestigation extends Model
             'entry_decision_snapshot_json' => 'array',
             'entry_indicators_json' => 'array',
             'exit_indicators_json' => 'array',
+            'math_evidence_json' => 'array',
             'confidence_score' => 'decimal:4',
+            'bayesian_posterior_prob' => 'decimal:4',
             'slippage_estimate' => 'decimal:4',
             'planned_risk_reward' => 'decimal:4',
             'realized_risk_reward' => 'decimal:4',
             'investigated_at' => 'datetime',
+            'reassessed_at' => 'datetime',
         ];
     }
 

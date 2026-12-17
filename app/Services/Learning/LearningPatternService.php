@@ -652,7 +652,109 @@ class LearningPatternService
                 'validated' => (clone $expQuery)->where('status', 'VALIDATED')->count(),
                 'promoted' => (clone $expQuery)->where('status', 'PROMOTED')->count(),
                 'rejected' => (clone $expQuery)->where('status', 'REJECTED')->count(),
+                'insufficient_data' => (clone $expQuery)->where('status', 'INSUFFICIENT_DATA')->count(),
+                'rolled_back' => (clone $expQuery)->where('status', 'ROLLED_BACK')->count(),
             ],
+            'advanced_engine' => $this->buildAdvancedIntelligenceAnalytics($user, clone $expQuery),
+        ];
+    }
+
+    /**
+     * Build evidence-only telemetry for the Advanced Mathematical Self-Learning Dashboard.
+     *
+     * @return array<string, mixed>
+     */
+    private function buildAdvancedIntelligenceAnalytics(User $user, $expQuery): array
+    {
+        $invQuery = TradeInvestigation::query()
+            ->when(! $user->isAdmin(), fn ($q) => $q->where(function ($sub) use ($user): void {
+                $sub->where('user_id', $user->id)
+                    ->orWhereHas('portfolio', fn ($pq) => $pq->where('user_id', $user->id));
+            }));
+
+        $unknownCount = (clone $invQuery)
+            ->where(function ($q): void {
+                $q->where('status', 'INSUFFICIENT_DATA')
+                    ->orWhere('decision_quality_category', 'UNKNOWN');
+            })
+            ->count();
+
+        $qualityBreakdown = (clone $invQuery)
+            ->whereNotNull('decision_quality_category')
+            ->selectRaw('decision_quality_category, COUNT(*) as aggregate_count')
+            ->groupBy('decision_quality_category')
+            ->pluck('aggregate_count', 'decision_quality_category')
+            ->all();
+
+        $memoryQuery = \App\Models\LearningMemory::query()
+            ->when(! $user->isAdmin(), fn ($q) => $q->where('user_id', $user->id));
+
+        $memories = (clone $memoryQuery)
+            ->with(['strategy:id,code', 'instrument:id,symbol'])
+            ->latest('updated_at')
+            ->limit(20)
+            ->get();
+
+        $rollbacks = ModelVersion::query()
+            ->whereNotNull('rolled_back_at')
+            ->when(! $user->isAdmin(), function ($q) use ($user): void {
+                $q->whereIn('id', LearningExperiment::query()
+                    ->where('user_id', $user->id)
+                    ->whereNotNull('candidate_model_version_id')
+                    ->select('candidate_model_version_id'));
+            })
+            ->with(['strategy:id,code', 'parentVersion:id,version'])
+            ->latest('rolled_back_at')
+            ->limit(10)
+            ->get();
+
+        $lineage = ModelVersion::query()
+            ->when(! $user->isAdmin(), function ($q) use ($user): void {
+                $q->where('is_promoted', true)
+                    ->orWhereIn('id', LearningExperiment::query()
+                        ->where('user_id', $user->id)
+                        ->whereNotNull('candidate_model_version_id')
+                        ->select('candidate_model_version_id'));
+            })
+            ->with(['strategy:id,code', 'parentVersion:id,version'])
+            ->latest('id')
+            ->limit(15)
+            ->get();
+
+        $lastMemoryAt = (clone $memoryQuery)->max('updated_at');
+        $lastInvestigationAt = (clone $invQuery)->max('investigated_at');
+        $lastLearningAt = collect([$lastMemoryAt, $lastInvestigationAt])->filter()->max();
+
+        $timezone = (string) config('trading.timezone', 'Asia/Kolkata');
+        $nowIst = Carbon::now($timezone);
+        $nextReviewIst = Carbon::today($timezone)->setTime(16, 15);
+        if ($nowIst->greaterThanOrEqualTo($nextReviewIst)) {
+            $nextReviewIst->addDay();
+        }
+
+        $validatedOrPromotedExperiments = (clone $expQuery)
+            ->whereIn('status', ['VALIDATED', 'PROMOTED', 'ROLLED_BACK'])
+            ->whereNotNull('validation_results_json')
+            ->with(['strategy:id,code', 'candidateModelVersion:id,version,status,rolled_back_at', 'baselineModelVersion:id,version'])
+            ->latest('id')
+            ->limit(10)
+            ->get();
+
+        return [
+            'paper_adaptation_enabled' => (bool) config('trading.learning.paper_adaptation', false),
+            'optimization_enabled' => (bool) config('trading.learning.optimization_enabled', true),
+            'statistical_min_trades' => (int) config('trading.learning.statistical_min_trades', 10),
+            'full_statistical_sample_target' => (int) config('trading.learning.full_statistical_sample_target', 30),
+            'unknown_count' => $unknownCount,
+            'quality_breakdown' => $qualityBreakdown,
+            'total_memories' => (clone $memoryQuery)->count(),
+            'locked_memories_count' => (clone $expQuery)->whereNotNull('rollback_locked_until')->where('rollback_locked_until', '>', Carbon::now('UTC'))->count(),
+            'memories' => $memories,
+            'rollbacks' => $rollbacks,
+            'lineage' => $lineage,
+            'before_after_comparisons' => $validatedOrPromotedExperiments,
+            'last_learning_at' => $lastLearningAt,
+            'next_review_ist' => $nextReviewIst->format('Y-m-d H:i T'),
         ];
     }
 

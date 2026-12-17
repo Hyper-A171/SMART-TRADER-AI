@@ -69,4 +69,53 @@ class StatisticsMathServiceTest extends TestCase
         $this->assertEqualsWithDelta(10.0, $trend['intercept'], 0.0001);
         $this->assertEqualsWithDelta(18.0, $trend['predicted_next'], 0.0001);
     }
+
+    public function test_wilson_confidence_interval_and_mean_ci(): void
+    {
+        $wilson = $this->stats->wilsonConfidenceInterval(12, 20);
+        $this->assertGreaterThan(0.5, $wilson['center']);
+        $this->assertGreaterThan(0.35, $wilson['lower']);
+        $this->assertLessThan(0.85, $wilson['upper']);
+        $this->assertGreaterThan($wilson['lower'], $wilson['upper']);
+
+        $emptyWilson = $this->stats->wilsonConfidenceInterval(0, 0);
+        $this->assertSame(0.0, $emptyWilson['lower']);
+        $this->assertSame(1.0, $emptyWilson['upper']);
+
+        $meanCi = $this->stats->meanConfidenceInterval([10.0, 12.0, 14.0, 16.0, 18.0]);
+        $this->assertEqualsWithDelta(14.0, $meanCi['mean'], 0.0001);
+        $this->assertGreaterThan(10.0, $meanCi['lower']);
+        $this->assertLessThan(18.0, $meanCi['upper']);
+    }
+
+    public function test_bayesian_beta_posterior_and_z_score_anomaly(): void
+    {
+        // Prior Beta(2,2) + 8 wins, 2 losses => alpha=10, beta=4, posterior_mean=10/14=0.7143
+        $bayes = $this->stats->bayesianBetaPosterior(2.0, 2.0, 8, 2);
+        $this->assertEqualsWithDelta(10.0, $bayes['alpha'], 0.0001);
+        $this->assertEqualsWithDelta(4.0, $bayes['beta'], 0.0001);
+        $this->assertEqualsWithDelta(10.0 / 14.0, $bayes['posterior_mean'], 0.0001);
+        $this->assertEqualsWithDelta(14.0, $bayes['effective_n'], 0.0001);
+
+        $normal = $this->stats->zScoreAnomaly([4.8, 5.0, 5.1, 4.9, 5.3], 5.2);
+        $this->assertFalse($normal['is_anomaly']);
+
+        $spike = $this->stats->zScoreAnomaly([4.8, 5.0, 5.1, 4.9, 5.3], 15.0);
+        $this->assertTrue($spike['is_anomaly']);
+        $this->assertGreaterThan(2.5, $spike['z_score']);
+    }
+
+    public function test_welch_t_test_and_bonferroni_threshold(): void
+    {
+        $base = [-2.0, 1.0, 0.5, -1.5, 2.0, 0.0];
+        $cand = [15.0, 18.0, 14.0, 20.0, 16.0, 17.0];
+
+        $welch = $this->stats->twoSampleWelchTStat($base, $cand);
+        $this->assertNotNull($welch);
+        $this->assertGreaterThan(5.0, $welch['t_stat']);
+        $this->assertLessThan(0.01, $welch['two_tailed_p']);
+
+        $alpha5 = $this->stats->bonferroniThreshold(0.05, 5);
+        $this->assertEqualsWithDelta(0.01, $alpha5, 0.0001);
+    }
 }

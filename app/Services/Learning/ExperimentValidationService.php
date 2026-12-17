@@ -10,6 +10,7 @@ use App\Models\ModelVersion;
 use App\Models\TradingStrategy;
 use App\Models\UserStrategySetting;
 use App\Services\Backtesting\BacktestService;
+use App\Services\Math\StatisticsMathService;
 use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\Strategy\StrategySignalEvaluator;
 use Carbon\Carbon;
@@ -30,6 +31,8 @@ class ExperimentValidationService
         private readonly StrategySignalEvaluator $signalEvaluator,
         private readonly LearningPatternService $patternService,
         private readonly ExchangeCalendarService $calendarService,
+        private readonly StatisticsMathService $statisticsMath,
+        private readonly LearningMemoryService $memoryService,
     ) {}
 
     /**
@@ -188,6 +191,7 @@ class ExperimentValidationService
                 'status' => $finalStatus,
                 'passed_unseen_validation' => $passed,
                 'validation_results_json' => $eval['summary_json'],
+                'statistical_confidence_json' => $eval['summary_json']['statistical_confidence'] ?? null,
                 'validated_at' => $now,
             ]);
 
@@ -299,6 +303,39 @@ class ExperimentValidationService
                 'context_json' => $eval['summary_json'],
                 'is_read' => false,
             ], sprintf('exp:%d:val:%d:%s:%s', $experiment->id, $instrument->id, $timeframe, $finalStatus));
+
+            $dataMode = strtoupper((string) ($experiment->portfolio?->data_mode ?: ($instrument->is_demo_data ? 'DEMO' : 'LIVE_MARKET_PAPER')));
+            $statConf = $eval['summary_json']['statistical_confidence'] ?? [];
+            $this->memoryService->recordLifecycleEvent(
+                memoryType: 'VALIDATION_OUTCOME',
+                memoryKey: sprintf('val:%d:%d:%s', $experiment->id, $instrument->id, $timeframe),
+                userId: $experiment->user_id,
+                portfolioId: $experiment->portfolio_id,
+                dataMode: $dataMode,
+                strategyId: $strategy->id,
+                instrumentId: $instrument->id,
+                strategyVersionId: $candidateModel->id,
+                experimentId: $experiment->id,
+                notes: sprintf(
+                    'Experiment #%d validation on %s %s finished with status %s (%d candidate trades).',
+                    $experiment->id,
+                    $instrument->symbol,
+                    $timeframe,
+                    $finalStatus,
+                    (int) ($candMetrics['total_trades'] ?? 0)
+                ),
+                evidence: [
+                    'market_regime' => 'OOS_VALIDATION',
+                    'sample_size' => (int) ($candMetrics['total_trades'] ?? 0),
+                    'expectancy' => (float) ($candMetrics['expectancy'] ?? 0.0),
+                    'profit_factor' => (float) ($candMetrics['profit_factor'] ?? 0.0),
+                    'max_drawdown_pct' => (float) ($candMetrics['max_drawdown_pct'] ?? 0.0),
+                    'confidence_low' => (float) ($statConf['win_rate_wilson_95ci']['lower'] ?? 0.0),
+                    'confidence_high' => (float) ($statConf['win_rate_wilson_95ci']['upper'] ?? 1.0),
+                    'candidate_parameters_hash' => $eval['summary_json']['candidate_parameters_hash'] ?? null,
+                    'statistical_confidence' => $statConf,
+                ]
+            );
 
             return $experiment->fresh();
         } catch (InvalidArgumentException $e) {
@@ -710,6 +747,20 @@ class ExperimentValidationService
             );
         }
 
+        $ownerScopeId = (int) ($userId ?? $experiment?->user_id ?? 0);
+        $resolvedDataMode = strtoupper((string) ($dataMode ?: ($effectiveOnlyDemo ? 'DEMO' : 'LIVE_MARKET_PAPER')));
+        $candidateHash = $this->hashParameters($candidateParams);
+        if ($this->memoryService->isParameterHashLocked($ownerScopeId, $resolvedDataMode, $strategy->id, $candidateHash)) {
+            $performanceRejectionReasons[] = 'Candidate parameter vector is currently locked following a post-promotion rollback cooldown.';
+        }
+
+        $statisticalConfidence = $this->computeStatisticalConfidenceSummary(
+            $baselineResult,
+            $candidateResult,
+            $experiment,
+            $minTrades
+        );
+
         $passed = $insufficientDataReasons === [] && $performanceRejectionReasons === [];
         $combinedReasons = $insufficientDataReasons !== [] ? $insufficientDataReasons : $performanceRejectionReasons;
 
@@ -723,6 +774,7 @@ class ExperimentValidationService
             'oos_candles' => $oosCandles,
             'hypothesis_window_overlap' => $hasOverlap,
             'note' => sprintf('%d trades is a preliminary engineering check, not statistical proof of live market edge.', $minTrades),
+            'statistical_confidence' => $statisticalConfidence,
             'baseline_parameters_hash' => $this->hashParameters($baselineParams),
             'candidate_parameters_hash' => $this->hashParameters($candidateParams),
             'baseline' => [
@@ -995,5 +1047,62 @@ class ExperimentValidationService
         ksort($params);
 
         return hash('sha256', json_encode($params, JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * Compute statistical confidence intervals, Welch two-sample significance, Bonferroni correction,
+     * and honest sample sufficiency notes without distorting existing deterministic validation gates.
+     *
+     * @return array<string, mixed>
+     */
+    private function computeStatisticalConfidenceSummary(
+        BacktestResult $baselineResult,
+        BacktestResult $candidateResult,
+        ?LearningExperiment $experiment,
+        int $minTrades,
+    ): array {
+        $baseTradesList = $baselineResult->metrics_json['trades'] ?? ($baselineResult->metrics_json['trades_sample'] ?? []);
+        $candTradesList = $candidateResult->metrics_json['trades'] ?? ($candidateResult->metrics_json['trades_sample'] ?? []);
+
+        $basePnls = array_map(
+            static fn (array $row): float => (float) ($row['net_pnl'] ?? 0.0),
+            is_array($baseTradesList) ? $baseTradesList : []
+        );
+        $candPnls = array_map(
+            static fn (array $row): float => (float) ($row['net_pnl'] ?? 0.0),
+            is_array($candTradesList) ? $candTradesList : []
+        );
+
+        $candCount = (int) $candidateResult->total_trades;
+        $candWins = count(array_filter($candPnls, static fn (float $v): bool => $v > 0.0));
+        if ($candCount > 0 && $candPnls === []) {
+            $candWins = max(0, min($candCount, (int) round(((float) $candidateResult->win_rate / 100.0) * $candCount)));
+        }
+
+        $wilson = $this->statisticsMath->wilsonConfidenceInterval($candWins, max(1, $candCount));
+        $expectancyCi = count($candPnls) >= 1 ? $this->statisticsMath->meanConfidenceInterval($candPnls) : null;
+        $welch = $this->statisticsMath->twoSampleWelchTStat($basePnls, $candPnls);
+
+        $trials = max(1, (int) ($experiment?->optimization_evidence_json['optimization_trials_count'] ?? 1));
+        $bonferroniAlpha = $this->statisticsMath->bonferroniThreshold(0.05, $trials);
+        $statisticalMin = max($minTrades, (int) config('trading.learning.statistical_min_trades', 10));
+        $fullTarget = max($statisticalMin, (int) config('trading.learning.full_statistical_sample_target', 30));
+
+        return [
+            'candidate_sample_size' => $candCount,
+            'statistical_min_trades' => $statisticalMin,
+            'full_statistical_sample_target' => $fullTarget,
+            'meets_statistical_min_trades' => $candCount >= $statisticalMin,
+            'meets_full_statistical_sample' => $candCount >= $fullTarget,
+            'win_rate_wilson_95ci' => $wilson,
+            'expectancy_95ci' => $expectancyCi,
+            'welch_t_test_vs_baseline' => $welch,
+            'bonferroni_trials' => $trials,
+            'bonferroni_alpha' => $bonferroniAlpha,
+            'passes_bonferroni_alpha' => $welch !== null && ($welch['two_tailed_p'] <= $bonferroniAlpha) && ($welch['t_stat'] > 0.0),
+            'uncertainty_warning' => $candCount < $fullTarget
+                ? sprintf('Sample size (%d) is below full statistical confidence target (%d); interpret edge with caution.', $candCount, $fullTarget)
+                : null,
+        ];
     }
 }

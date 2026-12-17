@@ -34,6 +34,8 @@ class PostTradeInvestigationService
         private readonly StrategySignalEvaluator $signalEvaluator,
         private readonly LearningPatternService $patternService,
         private readonly ExchangeCalendarService $calendarService,
+        private readonly \App\Services\Math\StatisticsMathService $statisticsMath,
+        private readonly LearningMemoryService $memoryService,
     ) {}
 
     /**
@@ -205,6 +207,33 @@ class PostTradeInvestigationService
             $insightCandidates
         );
 
+        $mathEvidence = $this->computeDeepMathEvidence(
+            $trade,
+            $entrySnap,
+            $exitSnap,
+            $insightCandidates,
+            $outcomeType,
+            $exitCategory,
+            $hasCalculationError,
+            $plannedRr,
+            $realizedRr,
+            $slippageEstimate
+        );
+        $decisionQualityCategory = $this->classifyDecisionQuality(
+            $trade,
+            $entrySnap,
+            $exitSnap,
+            $insightCandidates,
+            $outcomeType,
+            $exitCategory,
+            $hasCalculationError,
+            $primaryClassification,
+            $plannedRr,
+            $realizedRr,
+            $mathEvidence
+        );
+        $bayesianPosterior = (float) ($mathEvidence['bayesian_posterior']['posterior_mean'] ?? $confidenceScore);
+
         $summary = sprintf(
             '%s on %s (%s, %s close): %s | Net P&L ₹%.2f (%.2f%%) | Entry Regime: %s -> Exit Regime: %s | %s (conf %.0f%%).',
             $outcomeType,
@@ -246,6 +275,9 @@ class PostTradeInvestigationService
             $insightCandidates,
             $invStatus,
             $primaryClassification,
+            $decisionQualityCategory,
+            $bayesianPosterior,
+            $mathEvidence,
             $confidenceScore,
             $netPnl,
             $now,
@@ -300,6 +332,9 @@ class PostTradeInvestigationService
                 'entry_regime' => $entrySnap['regime'] ?? 'UNKNOWN',
                 'exit_regime' => $exitSnap['regime'] ?? 'UNKNOWN',
                 'primary_classification' => $primaryClassification,
+                'decision_quality_category' => $decisionQualityCategory,
+                'bayesian_posterior_prob' => $bayesianPosterior,
+                'math_evidence_json' => $mathEvidence,
                 'confidence_score' => $confidenceScore,
                 'slippage_estimate' => $slippageEstimate,
                 'planned_risk_reward' => $plannedRr,
@@ -390,6 +425,8 @@ class PostTradeInvestigationService
                     'classification' => $primaryClassification,
                 ],
             ], sprintf('trade:%d:completed', $trade->id));
+
+            $this->memoryService->recordTradeMemory($trade, $investigation, $report);
 
             return $report;
         });
@@ -1204,5 +1241,304 @@ class PostTradeInvestigationService
             'passed_unseen_validation' => false,
             'requires_manual_approval' => true,
         ]);
+    }
+
+    /**
+     * Automatically re-investigate prior UNKNOWN / INSUFFICIENT_DATA trade investigations
+     * once sufficient historical candles become available.
+     */
+    public function reassessUnknownInvestigations(int $limit = 20): int
+    {
+        $pending = TradeInvestigation::query()
+            ->where(function ($query): void {
+                $query->where('status', 'INSUFFICIENT_DATA')
+                    ->orWhere('decision_quality_category', 'UNKNOWN');
+            })
+            ->with(['trade.instrument', 'trade.portfolio', 'trade.strategy', 'trade.buyOrder', 'errorReport'])
+            ->orderBy('id')
+            ->limit(max(1, $limit))
+            ->get();
+
+        $reassessed = 0;
+
+        foreach ($pending as $investigation) {
+            $trade = $investigation->trade;
+            if (! $trade instanceof PaperTrade || $trade->instrument === null) {
+                continue;
+            }
+
+            $timeframe = (string) ($investigation->entry_indicators_json['timeframe'] ?? '15m');
+            $entrySnap = $this->analyzePointInTimeConditions(
+                $trade,
+                $trade->entered_at ?? $trade->exited_at ?? \Carbon\Carbon::now('UTC'),
+                'ENTRY'
+            );
+            $exitSnap = $this->analyzePointInTimeConditions(
+                $trade,
+                $trade->exited_at ?? $trade->entered_at ?? \Carbon\Carbon::now('UTC'),
+                'EXIT'
+            );
+
+            if (($entrySnap['insufficient'] ?? false) && ($exitSnap['insufficient'] ?? false)) {
+                continue;
+            }
+
+            $netPnl = (float) $trade->net_pnl;
+            $outcomeType = $this->patternService->resolveOutcomeType($netPnl);
+            $exitCategory = $this->patternService->resolveExitCategory((string) $trade->exit_reason);
+            $plannedRr = $investigation->planned_risk_reward !== null ? (float) $investigation->planned_risk_reward : null;
+            $realizedRr = $investigation->realized_risk_reward !== null ? (float) $investigation->realized_risk_reward : null;
+            $slippageEstimate = (float) ($investigation->slippage_estimate ?? 0.0);
+
+            $insightCandidates = $netPnl < 0.0
+                ? $this->buildLossInsights($trade, $entrySnap, $exitSnap, $plannedRr, $slippageEstimate, false, 0.0)
+                : $this->buildWinInsights($trade, $entrySnap, $exitSnap, $plannedRr, $realizedRr, $outcomeType);
+
+            [$invStatus, $primaryClassification, $confidenceScore] = $this->summarizeInvestigationConfidence(
+                $entrySnap,
+                $exitSnap,
+                $insightCandidates
+            );
+
+            $mathEvidence = $this->computeDeepMathEvidence(
+                $trade,
+                $entrySnap,
+                $exitSnap,
+                $insightCandidates,
+                $outcomeType,
+                $exitCategory,
+                false,
+                $plannedRr,
+                $realizedRr,
+                $slippageEstimate
+            );
+            $decisionQualityCategory = $this->classifyDecisionQuality(
+                $trade,
+                $entrySnap,
+                $exitSnap,
+                $insightCandidates,
+                $outcomeType,
+                $exitCategory,
+                false,
+                $primaryClassification,
+                $plannedRr,
+                $realizedRr,
+                $mathEvidence
+            );
+
+            if ($decisionQualityCategory === 'UNKNOWN') {
+                continue;
+            }
+
+            $investigation->forceFill([
+                'status' => $invStatus,
+                'entry_indicators_json' => $entrySnap,
+                'exit_indicators_json' => $exitSnap,
+                'entry_regime' => $entrySnap['regime'] ?? 'UNKNOWN',
+                'exit_regime' => $exitSnap['regime'] ?? 'UNKNOWN',
+                'primary_classification' => $primaryClassification,
+                'decision_quality_category' => $decisionQualityCategory,
+                'bayesian_posterior_prob' => (float) ($mathEvidence['bayesian_posterior']['posterior_mean'] ?? $confidenceScore),
+                'math_evidence_json' => $mathEvidence,
+                'confidence_score' => $confidenceScore,
+                'reassessed_at' => \Carbon\Carbon::now('UTC'),
+            ])->save();
+
+            if ($investigation->errorReport !== null) {
+                $this->memoryService->recordTradeMemory($trade, $investigation, $investigation->errorReport);
+            }
+
+            $reassessed++;
+        }
+
+        return $reassessed;
+    }
+
+    /**
+     * Compute mathematical and statistical diagnostics strictly from point-in-time historical data.
+     *
+     * @param  array<string, mixed>  $entrySnap
+     * @param  array<string, mixed>  $exitSnap
+     * @param  array<int, array<string, mixed>>  $insightCandidates
+     * @return array<string, mixed>
+     */
+    private function computeDeepMathEvidence(
+        PaperTrade $trade,
+        array $entrySnap,
+        array $exitSnap,
+        array $insightCandidates,
+        string $outcomeType,
+        string $exitCategory,
+        bool $hasCalculationError,
+        ?float $plannedRr,
+        ?float $realizedRr,
+        float $slippageEstimate,
+    ): array {
+        $dataMode = strtoupper((string) ($trade->data_mode ?: ($trade->portfolio?->data_mode ?: 'DEMO')));
+        $timeframe = (string) ($entrySnap['timeframe'] ?? '15m');
+        $entryTime = ($trade->entered_at ?? $trade->exited_at ?? \Carbon\Carbon::now('UTC'))->copy()->setTimezone('Asia/Kolkata');
+
+        $candlesQuery = \App\Models\MarketCandle::query()
+            ->where('instrument_id', $trade->instrument_id)
+            ->where('timeframe', $timeframe)
+            ->where('candle_time', '<=', $entryTime->toDateTimeString())
+            ->orderByDesc('candle_time')
+            ->limit(60);
+
+        if ($dataMode === 'DEMO') {
+            $candlesQuery->where('is_demo', true);
+        } else {
+            $candlesQuery->where('is_demo', false);
+        }
+
+        $candles = $candlesQuery->get()->sortBy('candle_time')->values();
+        $closes = $candles->pluck('close')->map(fn ($v): float => (float) $v)->values()->all();
+        $volumes = $candles->pluck('volume')->map(fn ($v): float => (float) $v)->values()->all();
+
+        $returns = count($closes) >= 2 ? $this->statisticsMath->percentageReturns($closes) : [];
+        $latestReturn = count($returns) > 0 ? end($returns) : 0.0;
+        $priorReturns = count($returns) > 1 ? array_slice($returns, 0, -1) : $returns;
+        $returnAnomaly = count($priorReturns) >= 2
+            ? $this->statisticsMath->zScoreAnomaly($priorReturns, $latestReturn)
+            : ['z_score' => null, 'is_anomaly' => false, 'mean' => 0.0, 'std_dev' => 0.0];
+
+        $latestVolume = count($volumes) > 0 ? end($volumes) : 0.0;
+        $priorVolumes = count($volumes) > 1 ? array_slice($volumes, 0, -1) : $volumes;
+        $volumeAnomaly = count($priorVolumes) >= 2
+            ? $this->statisticsMath->zScoreAnomaly($priorVolumes, $latestVolume)
+            : ['z_score' => null, 'is_anomaly' => false, 'mean' => 0.0, 'std_dev' => 0.0];
+
+        $trendWindow = array_slice($closes, -20);
+        $trend = count($trendWindow) >= 3
+            ? $this->statisticsMath->linearRegressionTrend($trendWindow)
+            : ['slope' => 0.0, 'intercept' => 0.0, 'r_squared' => 0.0];
+
+        $priorTrades = PaperTrade::query()
+            ->where('portfolio_id', $trade->portfolio_id)
+            ->where('data_mode', $dataMode)
+            ->where('id', '<', $trade->id)
+            ->when($trade->strategy_id !== null, fn ($q) => $q->where('strategy_id', $trade->strategy_id))
+            ->orderBy('id')
+            ->get();
+
+        $priorPnls = $priorTrades->pluck('net_pnl')->map(fn ($v): float => (float) $v)->values()->all();
+        $wins = count(array_filter($priorPnls, fn (float $v): bool => $v > 0.0));
+        $losses = count(array_filter($priorPnls, fn (float $v): bool => $v <= 0.0));
+
+        $currentWin = (float) $trade->net_pnl > 0.0 ? 1 : 0;
+        $bayes = $this->statisticsMath->bayesianBetaPosterior(2.0, 2.0, $wins + $currentWin, $losses + (1 - $currentWin));
+        $wilson = $this->statisticsMath->wilsonConfidenceInterval($wins + $currentWin, count($priorPnls) + 1);
+        $pnlDistribution = $this->statisticsMath->meanConfidenceInterval(array_merge($priorPnls, [(float) $trade->net_pnl]));
+
+        $entryRegime = (string) ($entrySnap['regime'] ?? 'UNKNOWN');
+        $regimeInv = TradeInvestigation::query()
+            ->where('portfolio_id', $trade->portfolio_id)
+            ->where('trade_id', '<', $trade->id)
+            ->where('entry_regime', $entryRegime)
+            ->with('trade:id,net_pnl,data_mode')
+            ->get()
+            ->filter(fn (TradeInvestigation $inv): bool => strtoupper((string) ($inv->trade?->data_mode ?: $dataMode)) === $dataMode);
+
+        $regimeTotal = $regimeInv->count();
+        $regimeWins = $regimeInv->filter(fn (TradeInvestigation $inv): bool => (float) ($inv->trade?->net_pnl ?? 0.0) > 0.0)->count();
+        $conditionalWinProb = $regimeTotal > 0 ? round($regimeWins / $regimeTotal, 4) : null;
+
+        $entryPrice = max(0.01, (float) $trade->entry_price);
+        $atr = (float) ($entrySnap['atr14'] ?? 0.0);
+        $atrPct = $atr > 0.0 ? round(($atr / $entryPrice) * 100.0, 4) : null;
+        $chargesPct = round((((float) $trade->total_charges + $slippageEstimate) / max(1.0, $entryPrice * max(1, (int) $trade->quantity))) * 100.0, 4);
+
+        return [
+            'data_mode' => $dataMode,
+            'timeframe' => $timeframe,
+            'candles_evaluated' => count($closes),
+            'entry_return_anomaly' => $returnAnomaly,
+            'entry_volume_anomaly' => $volumeAnomaly,
+            'price_trend_20bar' => $trend,
+            'atr_percent' => $atrPct,
+            'cost_drag_percent' => $chargesPct,
+            'bayesian_posterior' => $bayes,
+            'win_rate_wilson_95ci' => $wilson,
+            'net_pnl_95ci' => $pnlDistribution,
+            'conditional_win_prob_in_regime' => $conditionalWinProb,
+            'regime_sample_size' => $regimeTotal,
+            'planned_rr' => $plannedRr,
+            'realized_rr' => $realizedRr,
+            'outcome_type' => $outcomeType,
+            'exit_category' => $exitCategory,
+            'has_calculation_error' => $hasCalculationError,
+            'insight_codes' => array_values(array_unique(array_column($insightCandidates, 'category_code'))),
+        ];
+    }
+
+    /**
+     * Classify the trade outcome into one of the eight structured decision quality categories.
+     *
+     * @param  array<string, mixed>  $entrySnap
+     * @param  array<string, mixed>  $exitSnap
+     * @param  array<int, array<string, mixed>>  $insightCandidates
+     * @param  array<string, mixed>  $mathEvidence
+     */
+    private function classifyDecisionQuality(
+        PaperTrade $trade,
+        array $entrySnap,
+        array $exitSnap,
+        array $insightCandidates,
+        string $outcomeType,
+        string $exitCategory,
+        bool $hasCalculationError,
+        string $primaryClassification,
+        ?float $plannedRr,
+        ?float $realizedRr,
+        array $mathEvidence,
+    ): string {
+        $codes = array_column($insightCandidates, 'category_code');
+
+        if ($hasCalculationError || in_array('CALCULATION_DISCREPANCY', $codes, true) || ($entrySnap['is_stale'] ?? false) || ($exitSnap['is_stale'] ?? false)) {
+            return 'DATA_OR_EXECUTION_ERROR';
+        }
+
+        if (($entrySnap['insufficient'] ?? false) && ($exitSnap['insufficient'] ?? false)) {
+            return 'UNKNOWN';
+        }
+
+        if ($outcomeType === 'WIN' || (float) $trade->net_pnl > 0.0) {
+            return 'SUCCESSFUL_REPEATABLE';
+        }
+
+        if ($primaryClassification === 'INSUFFICIENT_DATA' && empty($codes)) {
+            return 'UNKNOWN';
+        }
+
+        if (in_array('FALSE_BREAKOUT', $codes, true)) {
+            return 'FALSE_BREAKOUT';
+        }
+
+        if (in_array('REGIME_MISMATCH', $codes, true) || in_array('CHOPPY_MARKET_ENTRY', $codes, true)) {
+            return 'REGIME_MISMATCH';
+        }
+
+        $isReturnAnomaly = (bool) ($mathEvidence['entry_return_anomaly']['is_anomaly'] ?? false);
+        if (
+            in_array('POOR_ENTRY_RISK_REWARD', $codes, true)
+            || in_array('ADVERSE_SIGNAL_EXIT', $codes, true)
+            || $isReturnAnomaly
+            || ($plannedRr !== null && $plannedRr < 1.2)
+        ) {
+            return 'TIMING_ERROR';
+        }
+
+        if (
+            in_array('FEE_AND_SLIPPAGE_EROSION', $codes, true)
+            || (($mathEvidence['bayesian_posterior']['effective_n'] ?? 0) >= 12 && (float) ($mathEvidence['bayesian_posterior']['posterior_mean'] ?? 0.5) < 0.35)
+        ) {
+            return 'INCORRECT_DECISION';
+        }
+
+        if (in_array($exitCategory, ['STOP_LOSS', 'STRATEGY_EXIT', 'EOD_SQUARE_OFF'], true)) {
+            return 'NORMAL_MARKET_LOSS';
+        }
+
+        return 'UNKNOWN';
     }
 }

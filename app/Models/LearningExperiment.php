@@ -15,14 +15,18 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'candidate_model_version_id',
     'hypothesis_id',
     'title',
+    'experiment_type',
     'status',
     'hypothesis',
     'proposed_changes_json',
+    'optimization_evidence_json',
     'validation_results_json',
     'walk_forward_json',
+    'statistical_confidence_json',
     'passed_unseen_validation',
     'requires_manual_approval',
     'validated_at',
+    'rollback_locked_until',
 ])]
 class LearningExperiment extends Model
 {
@@ -35,11 +39,14 @@ class LearningExperiment extends Model
     {
         return [
             'proposed_changes_json' => 'array',
+            'optimization_evidence_json' => 'array',
             'validation_results_json' => 'array',
             'walk_forward_json' => 'array',
+            'statistical_confidence_json' => 'array',
             'passed_unseen_validation' => 'boolean',
             'requires_manual_approval' => 'boolean',
             'validated_at' => 'datetime',
+            'rollback_locked_until' => 'datetime',
         ];
     }
 
