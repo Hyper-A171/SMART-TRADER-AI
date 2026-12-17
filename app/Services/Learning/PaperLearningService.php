@@ -57,7 +57,7 @@ class PaperLearningService
         if (! config('trading.learning.paper_adaptation') || config('trading.real_trading_enabled')) {
             return;
         }
-        LearningExperiment::where('status', 'PROPOSED')->whereNotNull('hypothesis_id')
+        LearningExperiment::whereIn('status', ['PROPOSED', 'INSUFFICIENT_DATA'])->whereNotNull('hypothesis_id')
             ->where('proposed_changes_json->paper_entry_only', true)
             ->eachById(function (LearningExperiment $exp) {
                 try {
@@ -70,7 +70,7 @@ class PaperLearningService
 
     private function review(int $id): void
     {
-        $exp = LearningExperiment::whereKey($id)->where('status', 'PROPOSED')->lockForUpdate()->first();
+        $exp = LearningExperiment::whereKey($id)->whereIn('status', ['PROPOSED', 'INSUFFICIENT_DATA'])->lockForUpdate()->first();
         if (! $exp) {
             return;
         }

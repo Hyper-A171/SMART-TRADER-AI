@@ -644,7 +644,7 @@ class PhaseP21IntegrityAndValidationTest extends TestCase
             ->assertRedirect('/learning');
 
         $overlapFresh = $overlapExp->fresh();
-        $this->assertSame('REJECTED', $overlapFresh->status);
+        $this->assertSame('INSUFFICIENT_DATA', $overlapFresh->status);
         $this->assertFalse($overlapFresh->passed_unseen_validation);
         $this->assertSame(0, (int) ($overlapFresh->walk_forward_json['folds_evaluated'] ?? -1));
         $this->assertGreaterThanOrEqual(2, (int) ($overlapFresh->walk_forward_json['excluded_overlap_folds'] ?? 0));
@@ -674,7 +674,7 @@ class PhaseP21IntegrityAndValidationTest extends TestCase
             ])
             ->assertRedirect('/learning');
 
-        $this->assertSame('REJECTED', $badExp->fresh()->status);
+        $this->assertSame('INSUFFICIENT_DATA', $badExp->fresh()->status);
 
         $this->actingAs($this->admin)
             ->post('/learning/experiments/'.$badExp->id.'/promote')

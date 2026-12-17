@@ -358,6 +358,7 @@
                             $expBadge = match ($exp->status) {
                                 'PROMOTED' => 'bg-success',
                                 'VALIDATED' => 'bg-info text-dark',
+                                'INSUFFICIENT_DATA' => 'bg-secondary',
                                 'REJECTED' => 'bg-danger',
                                 default => 'bg-warning text-dark',
                             };
@@ -381,7 +382,17 @@
                                 (PF {{ number_format((float) ($val['candidate']['profit_factor'] ?? 0), 2) }},
                                 Exp ₹{{ number_format((float) ($val['candidate']['expectancy'] ?? 0), 2) }})
                             </div>
-                            @if (!empty($val['rejection_reasons']))
+                            @if ($exp->status === 'VALIDATED' && $exp->passed_unseen_validation)
+                                <div class="text-success small mt-1">
+                                    All out-of-sample and walk-forward validation conditions passed. Manual approval is required before promotion.
+                                </div>
+                            @elseif ($exp->status === 'INSUFFICIENT_DATA')
+                                @php($insuffReasons = $val['insufficient_data_reasons'] ?? $val['rejection_reasons'] ?? [])
+                                <div class="text-muted small mt-1">
+                                    <strong>Insufficient data (not a strategy failure):</strong>
+                                    {{ !empty($insuffReasons) ? implode(' ', $insuffReasons) : 'Collect more historical data and retry.' }}
+                                </div>
+                            @elseif (!empty($val['rejection_reasons']))
                                 <div class="text-danger small mt-1">
                                     {{ implode(' ', $val['rejection_reasons']) }}
                                 </div>
@@ -397,8 +408,8 @@
                                 @endforeach
                             </select>
                             <select name="timeframe" class="form-select form-select-sm" style="width: auto;">
+                                <option value="15m" selected>15m</option>
                                 <option value="1d">1d</option>
-                                <option value="15m">15m</option>
                             </select>
                             <button type="submit" class="btn btn-sm btn-outline-primary">Validate</button>
                         </form>
@@ -411,6 +422,8 @@
                             </form>
                         @elseif ($exp->status === 'PROMOTED')
                             <span class="text-success fw-semibold">Promoted</span>
+                        @elseif ($exp->status === 'INSUFFICIENT_DATA')
+                            <span class="text-muted">Blocked (Insufficient Data)</span>
                         @else
                             <span class="text-muted">Blocked</span>
                         @endif

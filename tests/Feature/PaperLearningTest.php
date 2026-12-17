@@ -64,7 +64,7 @@ class PaperLearningTest extends TestCase
             ]);
         }
         $learner->reviewPending();
-        $this->assertSame('REJECTED', $exp->fresh()->status);
+        $this->assertSame('INSUFFICIENT_DATA', $exp->fresh()->status);
         $this->assertNull($learner->selection($p, $s, $stock, '15m'));
         $this->assertDatabaseCount('paper_orders', 0);
         Http::assertNothingSent();

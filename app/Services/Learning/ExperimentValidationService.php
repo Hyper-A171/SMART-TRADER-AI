@@ -14,7 +14,9 @@ use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\Strategy\StrategySignalEvaluator;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
+use Throwable;
 
 /**
  * Validates proposed deterministic rule-parameter experiments on unseen out-of-sample
@@ -62,161 +64,267 @@ class ExperimentValidationService
         int $windows,
     ): LearningExperiment {
         $strategy = $experiment->strategy()->firstOrFail();
-        $changes = $experiment->proposed_changes_json ?? [];
-        $rawCandidateParams = $changes['candidate_parameters'] ?? null;
 
-        if (! is_array($rawCandidateParams)) {
-            throw new InvalidArgumentException('Experiment does not contain valid candidate parameters.');
-        }
-
-        $baselineParams = $this->signalEvaluator->validateParametersForCode(
-            (string) $strategy->code,
-            $strategy->parameters ?? []
-        );
-        $candidateParams = $this->signalEvaluator->validateParametersForCode(
-            (string) $strategy->code,
-            $rawCandidateParams
-        );
-
-        $onlyDemo = $this->resolveValidationOnlyDemo($experiment, $instrument);
-
-        $eval = $this->evaluateCandidateAgainstBaseline(
-            strategy: $strategy,
-            baselineParams: $baselineParams,
-            candidateParams: $candidateParams,
-            instrument: $instrument,
-            timeframe: $timeframe,
-            userId: $experiment->user_id,
-            experiment: $experiment,
-            onlyDemo: $onlyDemo,
-        );
-
-        $wfSummary = null;
-        if ($enforceWalkForward) {
-            $wfSummary = $this->validateWalkForward($experiment, [$instrument], $timeframe, $windows);
-            if (! $wfSummary['passed_walk_forward']) {
-                $wfReasons = $wfSummary['rejection_reasons'] ?? [];
-                $eval['rejection_reasons'] = array_values(array_unique(array_merge(
-                    $eval['rejection_reasons'],
-                    $wfReasons !== [] ? $wfReasons : [sprintf(
-                        'Multi-fold chronological walk-forward validation failed (%d/%d passing folds, %d candidate trades, net delta ₹%.2f).',
-                        (int) $wfSummary['passing_folds'],
-                        (int) $wfSummary['folds_evaluated'],
-                        (int) $wfSummary['total_candidate_trades'],
-                        (float) $wfSummary['net_pnl_delta']
-                    )]
-                )));
-                $eval['passed'] = false;
-                $eval['summary_json']['passed'] = false;
-                $eval['summary_json']['rejection_reasons'] = $eval['rejection_reasons'];
-            }
-            $eval['summary_json']['walk_forward'] = $wfSummary;
-        }
-
-        $passed = $eval['passed'];
-        $candidateResult = $eval['candidate_result'];
-        $baselineResult = $eval['baseline_result'];
-        $now = Carbon::now();
-        $baselineModel = $this->patternService->ensureBaselineModelVersion($strategy);
-        $versionCount = ModelVersion::query()->where('strategy_id', $strategy->id)->count() + 1;
-
-        $candidateModel = ModelVersion::query()->create([
-            'strategy_id' => $strategy->id,
-            'version' => sprintf('v1.%d.0-exp%d', $versionCount, $experiment->id),
-            'model_type' => 'RULE_PARAMETER_TUNING',
-            'status' => $passed ? 'VALIDATED' : 'REJECTED',
-            'is_validated' => $passed,
-            'is_promoted' => false,
-            'hyperparameters' => $candidateParams,
-            'validation_metrics' => [
-                'instrument_id' => $instrument->id,
-                'instrument' => $instrument->symbol,
-                'timeframe' => $timeframe,
-                'total_trades' => (int) $candidateResult->total_trades,
-                'baseline_trades' => (int) $baselineResult->total_trades,
-                'min_trades_required' => $eval['min_trades_required'],
-                'final_capital' => (float) $candidateResult->final_capital,
-                'net_pnl' => round((float) $candidateResult->final_capital - (float) $candidateResult->initial_capital, 4),
-                'win_rate' => (float) $candidateResult->win_rate,
-                'profit_factor' => (float) $candidateResult->profit_factor,
-                'expectancy' => (float) $candidateResult->expectancy,
-                'max_drawdown_pct' => (float) $candidateResult->max_drawdown_pct,
-                'sharpe_ratio' => (float) $candidateResult->sharpe_ratio,
-                'rejection_reasons' => $eval['rejection_reasons'],
-            ],
-            'validated_at' => $now,
-        ]);
-
-        $experiment->update([
-            'baseline_model_version_id' => $experiment->baseline_model_version_id ?? $baselineModel->id,
-            'candidate_model_version_id' => $candidateModel->id,
-            'status' => $passed ? 'VALIDATED' : 'REJECTED',
-            'passed_unseen_validation' => $passed,
-            'validation_results_json' => $eval['summary_json'],
-            'validated_at' => $now,
-        ]);
-
-        if ($experiment->hypothesis_id !== null) {
-            $experiment->learningHypothesis()->update([
-                'status' => $passed ? 'TESTING' : 'REJECTED',
-                'experiment_id' => $experiment->id,
-            ]);
-        }
-
-        $portfolio = $experiment->portfolio;
-        $this->patternService->recordStrategySnapshot(
-            portfolio: $portfolio,
-            strategy: $strategy,
-            scope: 'BACKTEST_OOS',
-            modelVersion: $baselineModel,
-            backtest: $baselineResult,
-        );
-        $this->patternService->recordStrategySnapshot(
-            portfolio: $portfolio,
-            strategy: $strategy,
-            scope: 'CANDIDATE_EVALUATION',
-            modelVersion: $candidateModel,
-            backtest: $candidateResult,
-        );
-
-        $rejectionSummary = $eval['rejection_reasons'] !== []
-            ? ' Reasons: '.implode(' ', $eval['rejection_reasons'])
-            : '';
-
-        $this->patternService->createAlertOnce([
-            'user_id' => $experiment->user_id,
-            'strategy_id' => $strategy->id,
+        Log::info('Experiment validation started', [
             'experiment_id' => $experiment->id,
-            'alert_type' => $passed ? 'EXPERIMENT_VALIDATED' : 'EXPERIMENT_REJECTED',
-            'severity' => $passed ? 'INFO' : 'MEDIUM',
-            'title' => sprintf(
-                'Experiment #%d %s unseen validation (%s)',
-                $experiment->id,
-                $passed ? 'PASSED' : 'FAILED',
-                $strategy->code
-            ),
-            'message' => sprintf(
-                'Unseen %s (%s) test: Candidate %d trade(s), final ₹%.2f (PF %.2f, Exp ₹%.2f, MDD %.2f%%) vs Baseline %d trade(s), final ₹%.2f (PF %.2f, Exp ₹%.2f, MDD %.2f%%). %s%s',
-                $instrument->symbol,
-                $timeframe,
-                (int) $candidateResult->total_trades,
-                (float) $candidateResult->final_capital,
-                (float) $candidateResult->profit_factor,
-                (float) $candidateResult->expectancy,
-                (float) $candidateResult->max_drawdown_pct,
-                (int) $baselineResult->total_trades,
-                (float) $baselineResult->final_capital,
-                (float) $baselineResult->profit_factor,
-                (float) $baselineResult->expectancy,
-                (float) $baselineResult->max_drawdown_pct,
-                $passed ? 'Global strategy changes require manual approval.' : 'Blocked from promotion.',
-                $rejectionSummary
-            ),
-            'context_json' => $eval['summary_json'],
-            'is_read' => false,
-        ], sprintf('exp:%d:val:%d:%s:%s', $experiment->id, $instrument->id, $timeframe, $passed ? 'PASS' : 'FAIL'));
+            'strategy_name' => (string) $strategy->code,
+            'stock_symbol' => (string) $instrument->symbol,
+            'instrument_id' => $instrument->id,
+            'timeframe' => $timeframe,
+            'enforce_walk_forward' => $enforceWalkForward,
+        ]);
 
-        return $experiment->fresh();
+        try {
+            $changes = $experiment->proposed_changes_json ?? [];
+            $rawCandidateParams = $changes['candidate_parameters'] ?? null;
+
+            if (! is_array($rawCandidateParams)) {
+                throw new InvalidArgumentException('Experiment does not contain valid candidate parameters.');
+            }
+
+            $baselineParams = $this->signalEvaluator->validateParametersForCode(
+                (string) $strategy->code,
+                $strategy->parameters ?? []
+            );
+            $candidateParams = $this->signalEvaluator->validateParametersForCode(
+                (string) $strategy->code,
+                $rawCandidateParams
+            );
+
+            $onlyDemo = $this->resolveValidationOnlyDemo($experiment, $instrument);
+
+            $eval = $this->evaluateCandidateAgainstBaseline(
+                strategy: $strategy,
+                baselineParams: $baselineParams,
+                candidateParams: $candidateParams,
+                instrument: $instrument,
+                timeframe: $timeframe,
+                userId: $experiment->user_id,
+                experiment: $experiment,
+                onlyDemo: $onlyDemo,
+            );
+
+            $wfSummary = null;
+            if ($enforceWalkForward) {
+                $wfSummary = $this->validateWalkForward($experiment, [$instrument], $timeframe, $windows);
+                $eval['summary_json']['walk_forward'] = $wfSummary;
+            }
+
+            $insufficientReasons = array_values(array_unique(array_merge(
+                $eval['insufficient_data_reasons'],
+                $wfSummary['insufficient_data_reasons'] ?? []
+            )));
+            $performanceReasons = array_values(array_unique(array_merge(
+                $eval['performance_rejection_reasons'],
+                $wfSummary['performance_rejection_reasons'] ?? []
+            )));
+
+            $hasInsufficientData = $insufficientReasons !== [];
+            $hasPerformanceFailure = $performanceReasons !== [];
+
+            $finalStatus = match (true) {
+                ! $hasInsufficientData && ! $hasPerformanceFailure => 'VALIDATED',
+                $hasInsufficientData => 'INSUFFICIENT_DATA',
+                default => 'REJECTED',
+            };
+            $passed = $finalStatus === 'VALIDATED';
+
+            $displayReasons = match ($finalStatus) {
+                'VALIDATED' => [],
+                'INSUFFICIENT_DATA' => $insufficientReasons,
+                default => $performanceReasons,
+            };
+
+            $eval['passed'] = $passed;
+            $eval['rejection_reasons'] = $displayReasons;
+            $eval['summary_json']['status'] = $finalStatus;
+            $eval['summary_json']['passed'] = $passed;
+            $eval['summary_json']['insufficient_data_reasons'] = $insufficientReasons;
+            $eval['summary_json']['performance_rejection_reasons'] = $performanceReasons;
+            $eval['summary_json']['rejection_reasons'] = $displayReasons;
+
+            $candidateResult = $eval['candidate_result'];
+            $baselineResult = $eval['baseline_result'];
+            $now = Carbon::now();
+            $baselineModel = $this->patternService->ensureBaselineModelVersion($strategy);
+            $versionCount = ModelVersion::query()->where('strategy_id', $strategy->id)->count() + 1;
+
+            $candMetrics = $eval['summary_json']['candidate'];
+            $baseMetrics = $eval['summary_json']['baseline'];
+
+            $candidateModel = ModelVersion::query()->create([
+                'strategy_id' => $strategy->id,
+                'version' => sprintf('v1.%d.0-exp%d', $versionCount, $experiment->id),
+                'model_type' => 'RULE_PARAMETER_TUNING',
+                'status' => $finalStatus,
+                'is_validated' => $passed,
+                'is_promoted' => false,
+                'hyperparameters' => $candidateParams,
+                'validation_metrics' => [
+                    'instrument_id' => $instrument->id,
+                    'instrument' => $instrument->symbol,
+                    'timeframe' => $timeframe,
+                    'status' => $finalStatus,
+                    'total_trades' => (int) ($candMetrics['total_trades'] ?? 0),
+                    'baseline_trades' => (int) ($baseMetrics['total_trades'] ?? 0),
+                    'min_trades_required' => $eval['min_trades_required'],
+                    'final_capital' => (float) ($candMetrics['final_capital'] ?? 1000.0),
+                    'net_pnl' => round((float) ($candMetrics['net_pnl'] ?? 0.0), 4),
+                    'win_rate' => (float) ($candMetrics['win_rate'] ?? 0.0),
+                    'profit_factor' => (float) ($candMetrics['profit_factor'] ?? 0.0),
+                    'expectancy' => (float) ($candMetrics['expectancy'] ?? 0.0),
+                    'max_drawdown_pct' => (float) ($candMetrics['max_drawdown_pct'] ?? 0.0),
+                    'sharpe_ratio' => (float) ($candidateResult?->sharpe_ratio ?? 0.0),
+                    'insufficient_data_reasons' => $insufficientReasons,
+                    'performance_rejection_reasons' => $performanceReasons,
+                    'rejection_reasons' => $displayReasons,
+                ],
+                'validated_at' => $now,
+            ]);
+
+            $experiment->update([
+                'baseline_model_version_id' => $experiment->baseline_model_version_id ?? $baselineModel->id,
+                'candidate_model_version_id' => $candidateModel->id,
+                'status' => $finalStatus,
+                'passed_unseen_validation' => $passed,
+                'validation_results_json' => $eval['summary_json'],
+                'validated_at' => $now,
+            ]);
+
+            if ($experiment->hypothesis_id !== null) {
+                $hypothesisStatus = match ($finalStatus) {
+                    'VALIDATED' => 'TESTING',
+                    'INSUFFICIENT_DATA' => 'OPEN',
+                    default => 'REJECTED',
+                };
+                $experiment->learningHypothesis()->update([
+                    'status' => $hypothesisStatus,
+                    'experiment_id' => $experiment->id,
+                ]);
+            }
+
+            $portfolio = $experiment->portfolio;
+            if ($baselineResult !== null) {
+                $this->patternService->recordStrategySnapshot(
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    scope: 'BACKTEST_OOS',
+                    modelVersion: $baselineModel,
+                    backtest: $baselineResult,
+                );
+            }
+            if ($candidateResult !== null) {
+                $this->patternService->recordStrategySnapshot(
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    scope: 'CANDIDATE_EVALUATION',
+                    modelVersion: $candidateModel,
+                    backtest: $candidateResult,
+                );
+            }
+
+            $reasonSummary = $displayReasons !== [] ? implode(' ', $displayReasons) : 'All conditions passed.';
+
+            $logContext = [
+                'experiment_id' => $experiment->id,
+                'strategy_name' => (string) $strategy->code,
+                'stock_symbol' => (string) $instrument->symbol,
+                'instrument_id' => $instrument->id,
+                'timeframe' => $timeframe,
+                'total_available_candles' => (int) ($eval['summary_json']['total_candles'] ?? 0),
+                'required_warmup_candles' => (int) ($eval['summary_json']['warmup_candles'] ?? 0),
+                'out_of_sample_candles' => (int) ($eval['summary_json']['oos_candles'] ?? 0),
+                'baseline_completed_trades' => (int) ($baseMetrics['total_trades'] ?? 0),
+                'candidate_completed_trades' => (int) ($candMetrics['total_trades'] ?? 0),
+                'baseline_net_pnl' => (float) ($baseMetrics['net_pnl'] ?? 0.0),
+                'candidate_net_pnl' => (float) ($candMetrics['net_pnl'] ?? 0.0),
+                'baseline_profit_factor' => (float) ($baseMetrics['profit_factor'] ?? 0.0),
+                'candidate_profit_factor' => (float) ($candMetrics['profit_factor'] ?? 0.0),
+                'baseline_expectancy' => (float) ($baseMetrics['expectancy'] ?? 0.0),
+                'candidate_expectancy' => (float) ($candMetrics['expectancy'] ?? 0.0),
+                'walk_forward_folds_passed' => (int) ($wfSummary['passing_folds'] ?? 0),
+                'walk_forward_folds_evaluated' => (int) ($wfSummary['folds_evaluated'] ?? 0),
+                'hypothesis_window_overlap' => (bool) ($eval['summary_json']['hypothesis_window_overlap'] ?? false),
+                'final_status' => $finalStatus,
+                'reason' => $reasonSummary,
+            ];
+
+            if ($finalStatus === 'VALIDATED') {
+                Log::info('Experiment validation passed', $logContext);
+            } else {
+                Log::warning('Experiment validation did not validate', $logContext);
+            }
+
+            $alertType = match ($finalStatus) {
+                'VALIDATED' => 'EXPERIMENT_VALIDATED',
+                'INSUFFICIENT_DATA' => 'EXPERIMENT_INSUFFICIENT_DATA',
+                default => 'EXPERIMENT_REJECTED',
+            };
+            $alertSeverity = $finalStatus === 'REJECTED' ? 'MEDIUM' : 'INFO';
+            $alertTitle = match ($finalStatus) {
+                'VALIDATED' => sprintf('Experiment #%d PASSED unseen validation (%s)', $experiment->id, $strategy->code),
+                'INSUFFICIENT_DATA' => sprintf('Experiment #%d requires more data (%s)', $experiment->id, $strategy->code),
+                default => sprintf('Experiment #%d FAILED unseen validation (%s)', $experiment->id, $strategy->code),
+            };
+            $alertOutcomeNote = match ($finalStatus) {
+                'VALIDATED' => 'Global strategy changes require manual approval.',
+                'INSUFFICIENT_DATA' => 'Insufficient data (not a strategy failure). Collect more data and retry.',
+                default => 'Blocked from promotion.',
+            };
+
+            $this->patternService->createAlertOnce([
+                'user_id' => $experiment->user_id,
+                'strategy_id' => $strategy->id,
+                'experiment_id' => $experiment->id,
+                'alert_type' => $alertType,
+                'severity' => $alertSeverity,
+                'title' => $alertTitle,
+                'message' => sprintf(
+                    'Unseen %s (%s) test: Candidate %d trade(s), final ₹%.2f (PF %.2f, Exp ₹%.2f, MDD %.2f%%) vs Baseline %d trade(s), final ₹%.2f (PF %.2f, Exp ₹%.2f, MDD %.2f%%). %s%s',
+                    $instrument->symbol,
+                    $timeframe,
+                    (int) ($candMetrics['total_trades'] ?? 0),
+                    (float) ($candMetrics['final_capital'] ?? 1000.0),
+                    (float) ($candMetrics['profit_factor'] ?? 0.0),
+                    (float) ($candMetrics['expectancy'] ?? 0.0),
+                    (float) ($candMetrics['max_drawdown_pct'] ?? 0.0),
+                    (int) ($baseMetrics['total_trades'] ?? 0),
+                    (float) ($baseMetrics['final_capital'] ?? 1000.0),
+                    (float) ($baseMetrics['profit_factor'] ?? 0.0),
+                    (float) ($baseMetrics['expectancy'] ?? 0.0),
+                    (float) ($baseMetrics['max_drawdown_pct'] ?? 0.0),
+                    $alertOutcomeNote,
+                    $displayReasons !== [] ? ' Reasons: '.implode(' ', $displayReasons) : ''
+                ),
+                'context_json' => $eval['summary_json'],
+                'is_read' => false,
+            ], sprintf('exp:%d:val:%d:%s:%s', $experiment->id, $instrument->id, $timeframe, $finalStatus));
+
+            return $experiment->fresh();
+        } catch (InvalidArgumentException $e) {
+            Log::warning('Experiment validation rejected invalid input', [
+                'experiment_id' => $experiment->id,
+                'strategy_name' => (string) $strategy->code,
+                'stock_symbol' => (string) $instrument->symbol,
+                'instrument_id' => $instrument->id,
+                'timeframe' => $timeframe,
+                'error' => $e->getMessage(),
+            ]);
+
+            throw $e;
+        } catch (Throwable $e) {
+            Log::error('Experiment validation unexpected exception', [
+                'experiment_id' => $experiment->id,
+                'strategy_name' => (string) $strategy->code,
+                'stock_symbol' => (string) $instrument->symbol,
+                'instrument_id' => $instrument->id,
+                'timeframe' => $timeframe,
+                'exception' => $e::class,
+                'error' => $e->getMessage(),
+            ]);
+
+            throw $e;
+        }
     }
 
     /**
@@ -379,9 +487,11 @@ class ExperimentValidationService
      * @return array{
      *     passed: bool,
      *     min_trades_required: int,
+     *     insufficient_data_reasons: array<int, string>,
+     *     performance_rejection_reasons: array<int, string>,
      *     rejection_reasons: array<int, string>,
-     *     baseline_result: BacktestResult,
-     *     candidate_result: BacktestResult,
+     *     baseline_result: ?BacktestResult,
+     *     candidate_result: ?BacktestResult,
      *     summary_json: array<string, mixed>
      * }
      */
@@ -415,6 +525,58 @@ class ExperimentValidationService
             ? $this->resolveValidationOnlyDemo($experiment, $instrument)
             : (bool) $instrument->is_demo_data);
         $dataMode = $experiment?->portfolio?->data_mode;
+        $minTrades = max(1, (int) config('trading.learning.min_validation_trades', 5));
+        $requiredWarmup = $this->signalEvaluator->warmupBarsRequired($candidateStrategy);
+        $minRequiredBars = max(35, $requiredWarmup + 5);
+
+        $totalAvailableCandles = MarketCandle::query()
+            ->where('instrument_id', $instrument->id)
+            ->where('timeframe', $timeframe)
+            ->where('is_demo', $effectiveOnlyDemo)
+            ->when(! $effectiveOnlyDemo, fn ($q) => $q->where('is_completed', true))
+            ->count();
+
+        $insufficientDataReasons = [];
+        $performanceRejectionReasons = [];
+
+        if ($totalAvailableCandles === 0) {
+            $reason = sprintf(
+                'No completed %s candles available for %s (at least %d required). Collect historical data and retry.',
+                $timeframe,
+                $instrument->symbol,
+                $minRequiredBars
+            );
+            $insufficientDataReasons[] = $reason;
+
+            return [
+                'passed' => false,
+                'min_trades_required' => $minTrades,
+                'insufficient_data_reasons' => $insufficientDataReasons,
+                'performance_rejection_reasons' => [],
+                'rejection_reasons' => $insufficientDataReasons,
+                'baseline_result' => null,
+                'candidate_result' => null,
+                'summary_json' => [
+                    'status' => 'INSUFFICIENT_DATA',
+                    'instrument_id' => $instrument->id,
+                    'instrument' => $instrument->symbol,
+                    'timeframe' => $timeframe,
+                    'min_trades_required' => $minTrades,
+                    'total_candles' => 0,
+                    'warmup_candles' => $requiredWarmup,
+                    'oos_candles' => 0,
+                    'hypothesis_window_overlap' => false,
+                    'baseline_parameters_hash' => $this->hashParameters($baselineParams),
+                    'candidate_parameters_hash' => $this->hashParameters($candidateParams),
+                    'baseline' => ['total_trades' => 0, 'final_capital' => 1000.0, 'net_pnl' => 0.0, 'profit_factor' => 0.0, 'expectancy' => 0.0, 'max_drawdown_pct' => 0.0, 'win_rate' => 0.0],
+                    'candidate' => ['total_trades' => 0, 'final_capital' => 1000.0, 'net_pnl' => 0.0, 'profit_factor' => 0.0, 'expectancy' => 0.0, 'max_drawdown_pct' => 0.0, 'win_rate' => 0.0],
+                    'insufficient_data_reasons' => $insufficientDataReasons,
+                    'performance_rejection_reasons' => [],
+                    'rejection_reasons' => $insufficientDataReasons,
+                    'passed' => false,
+                ],
+            ];
+        }
 
         $baselineResult = $this->backtestService->run(
             strategy: $baselineStrategy,
@@ -436,12 +598,27 @@ class ExperimentValidationService
             dataMode: $dataMode,
         );
 
-        $minTrades = max(1, (int) config('trading.learning.min_validation_trades', 5));
-        $rejectionReasons = [];
+        $candDiag = $candidateResult->metrics_json['diagnostics'] ?? [];
+        $totalCandles = (int) ($candDiag['total_candles'] ?? $totalAvailableCandles);
+        $warmupCandles = (int) ($candDiag['strategy_warmup_candles'] ?? $requiredWarmup);
+        $oosCandles = (int) ($candDiag['candles_evaluated'] ?? 0);
+        $zeroTradeStatus = (string) ($candDiag['zero_trade_status'] ?? '');
 
-        if ($experiment !== null && $this->hasHypothesisWindowOverlap($experiment, $instrument, $candidateResult->period_start, $candidateResult->period_end)) {
-            $rejectionReasons[] = sprintf(
-                'Out-of-sample period (%s to %s) overlaps the exact historical window used to generate the hypothesis.',
+        if ($totalCandles < $minRequiredBars || $zeroTradeStatus === 'INSUFFICIENT_DATA') {
+            $insufficientDataReasons[] = sprintf(
+                'Only %d %s candle(s) available for %s; at least %d required (%d warm-up + evaluation window). Collect more historical data and retry.',
+                $totalCandles,
+                $timeframe,
+                $instrument->symbol,
+                $minRequiredBars,
+                $warmupCandles
+            );
+        }
+
+        $hasOverlap = $experiment !== null && $this->hasHypothesisWindowOverlap($experiment, $instrument, $candidateResult->period_start, $candidateResult->period_end);
+        if ($hasOverlap) {
+            $insufficientDataReasons[] = sprintf(
+                'Out-of-sample period (%s to %s) overlaps the exact historical window used to generate the hypothesis. Collect newer independent data or test on another instrument and retry.',
                 $candidateResult->period_start?->format('Y-m-d H:i') ?? '?',
                 $candidateResult->period_end?->format('Y-m-d H:i') ?? '?'
             );
@@ -469,29 +646,32 @@ class ExperimentValidationService
 
         foreach ([$baseCapital, $candCapital, $basePf, $candPf, $baseExp, $candExp, $baseMdd, $candMdd] as $metric) {
             if (! is_finite($metric)) {
-                $rejectionReasons[] = 'Undefined or non-finite backtest metric encountered.';
+                $performanceRejectionReasons[] = 'Undefined or non-finite backtest metric encountered.';
 
                 break;
             }
         }
 
         if ($candTrades === 0 || $baseTrades === 0) {
-            $rejectionReasons[] = sprintf(
-                'Zero-trade backtests cannot validate a strategy improvement (baseline trades: %d, candidate trades: %d).',
-                $baseTrades,
-                $candTrades
-            );
-        } elseif ($candTrades < $minTrades || $baseTrades < $minTrades) {
-            $rejectionReasons[] = sprintf(
-                'Insufficient trade count for preliminary validation (baseline: %d, candidate: %d; minimum %d completed trades required).',
+            $insufficientDataReasons[] = sprintf(
+                'Zero completed out-of-sample trades on %s (%s) (baseline: %d, candidate: %d; at least %d required). Collect more historical data or test another symbol/timeframe and retry.',
+                $instrument->symbol,
+                $timeframe,
                 $baseTrades,
                 $candTrades,
+                $minTrades
+            );
+        } elseif ($candTrades < $minTrades || $baseTrades < $minTrades) {
+            $insufficientDataReasons[] = sprintf(
+                'Only %d candidate and %d baseline completed trade(s) available. At least %d are required. Collect more historical data and retry.',
+                $candTrades,
+                $baseTrades,
                 $minTrades
             );
         }
 
         if ($candNetPnl <= $baseNetPnl) {
-            $rejectionReasons[] = sprintf(
+            $performanceRejectionReasons[] = sprintf(
                 'Candidate net P&L (₹%.2f) did not strictly improve over baseline (₹%.2f).',
                 $candNetPnl,
                 $baseNetPnl
@@ -499,14 +679,14 @@ class ExperimentValidationService
         }
 
         if ($baseNoLoss && ! $candNoLoss) {
-            $rejectionReasons[] = sprintf(
+            $performanceRejectionReasons[] = sprintf(
                 'Candidate profit factor (%.2f) did not match zero-loss baseline.',
                 $candPf
             );
         } elseif (! $candNoLoss) {
             $minRequiredPf = max(1.0, $basePf);
             if ($candPf < $minRequiredPf) {
-                $rejectionReasons[] = sprintf(
+                $performanceRejectionReasons[] = sprintf(
                     'Candidate profit factor (%.2f) is below required %.2f.',
                     $candPf,
                     $minRequiredPf
@@ -515,7 +695,7 @@ class ExperimentValidationService
         }
 
         if ($candExp <= $baseExp) {
-            $rejectionReasons[] = sprintf(
+            $performanceRejectionReasons[] = sprintf(
                 'Candidate expectancy (₹%.2f) did not improve over baseline (₹%.2f).',
                 $candExp,
                 $baseExp
@@ -523,20 +703,25 @@ class ExperimentValidationService
         }
 
         if ($candMdd > ($baseMdd + 0.50)) {
-            $rejectionReasons[] = sprintf(
+            $performanceRejectionReasons[] = sprintf(
                 'Candidate max drawdown (%.2f%%) degraded beyond 0.50%% tolerance vs baseline (%.2f%%).',
                 $candMdd,
                 $baseMdd
             );
         }
 
-        $passed = $rejectionReasons === [];
+        $passed = $insufficientDataReasons === [] && $performanceRejectionReasons === [];
+        $combinedReasons = $insufficientDataReasons !== [] ? $insufficientDataReasons : $performanceRejectionReasons;
 
         $summaryJson = [
             'instrument_id' => $instrument->id,
             'instrument' => $instrument->symbol,
             'timeframe' => $timeframe,
             'min_trades_required' => $minTrades,
+            'total_candles' => $totalCandles,
+            'warmup_candles' => $warmupCandles,
+            'oos_candles' => $oosCandles,
+            'hypothesis_window_overlap' => $hasOverlap,
             'note' => sprintf('%d trades is a preliminary engineering check, not statistical proof of live market edge.', $minTrades),
             'baseline_parameters_hash' => $this->hashParameters($baselineParams),
             'candidate_parameters_hash' => $this->hashParameters($candidateParams),
@@ -558,14 +743,18 @@ class ExperimentValidationService
                 'max_drawdown_pct' => $candMdd,
                 'win_rate' => (float) $candidateResult->win_rate,
             ],
-            'rejection_reasons' => $rejectionReasons,
+            'insufficient_data_reasons' => $insufficientDataReasons,
+            'performance_rejection_reasons' => $performanceRejectionReasons,
+            'rejection_reasons' => $combinedReasons,
             'passed' => $passed,
         ];
 
         return [
             'passed' => $passed,
             'min_trades_required' => $minTrades,
-            'rejection_reasons' => $rejectionReasons,
+            'insufficient_data_reasons' => $insufficientDataReasons,
+            'performance_rejection_reasons' => $performanceRejectionReasons,
+            'rejection_reasons' => $combinedReasons,
             'baseline_result' => $baselineResult,
             'candidate_result' => $candidateResult,
             'summary_json' => $summaryJson,
@@ -703,16 +892,18 @@ class ExperimentValidationService
         }
 
         $minTrades = max(1, (int) config('trading.learning.min_validation_trades', 5));
+        $wfInsufficientReasons = [];
+        $wfPerformanceReasons = [];
 
         if ($excludedOverlapCount > 0 && $evaluatedFolds === 0) {
-            $rejectionReasons[] = 'All chronological walk-forward folds overlapped the historical hypothesis generation window; supply newer unseen candles or another instrument.';
+            $wfInsufficientReasons[] = 'All chronological walk-forward folds overlapped the historical hypothesis generation window; supply newer unseen candles or another instrument and retry.';
         } elseif ($evaluatedFolds < 2) {
-            $rejectionReasons[] = sprintf('Walk-forward validation requires at least 2 non-overlapping folds (evaluated: %d).', $evaluatedFolds);
+            $wfInsufficientReasons[] = sprintf('Walk-forward validation requires at least 2 non-overlapping folds (evaluated: %d). Collect more historical data and retry.', $evaluatedFolds);
         }
 
         if ($totalCandTrades < $minTrades || $totalBaseTrades < 1) {
-            $rejectionReasons[] = sprintf(
-                'Insufficient non-overlapping walk-forward trades (baseline: %d, candidate: %d; minimum candidate trades required: %d).',
+            $wfInsufficientReasons[] = sprintf(
+                'Insufficient non-overlapping walk-forward trades (baseline: %d, candidate: %d; minimum candidate trades required: %d). Collect more historical data and retry.',
                 $totalBaseTrades,
                 $totalCandTrades,
                 $minTrades
@@ -720,14 +911,15 @@ class ExperimentValidationService
         }
 
         if ($netPnlDelta <= 0.0) {
-            $rejectionReasons[] = sprintf('Cumulative walk-forward net P&L delta (₹%.2f) did not strictly improve over baseline.', $netPnlDelta);
+            $wfPerformanceReasons[] = sprintf('Cumulative walk-forward net P&L delta (₹%.2f) did not strictly improve over baseline.', $netPnlDelta);
         }
 
         if ($evaluatedFolds >= 2 && $passingFolds < (int) ceil($evaluatedFolds / 2)) {
-            $rejectionReasons[] = sprintf('Only %d/%d non-overlapping walk-forward folds outperformed baseline.', $passingFolds, $evaluatedFolds);
+            $wfPerformanceReasons[] = sprintf('Only %d/%d non-overlapping walk-forward folds outperformed baseline.', $passingFolds, $evaluatedFolds);
         }
 
-        $passedWf = $rejectionReasons === [];
+        $passedWf = $wfInsufficientReasons === [] && $wfPerformanceReasons === [];
+        $rejectionReasons = $wfInsufficientReasons !== [] ? $wfInsufficientReasons : $wfPerformanceReasons;
 
         $wfSummary = [
             'folds_evaluated' => $evaluatedFolds,
@@ -738,6 +930,8 @@ class ExperimentValidationService
             'total_candidate_trades' => $totalCandTrades,
             'net_pnl_delta' => round($netPnlDelta, 4),
             'passed_walk_forward' => $passedWf,
+            'insufficient_data_reasons' => $wfInsufficientReasons,
+            'performance_rejection_reasons' => $wfPerformanceReasons,
             'rejection_reasons' => $rejectionReasons,
             'folds' => $folds,
         ];

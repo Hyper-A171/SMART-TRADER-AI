@@ -154,9 +154,9 @@ class PhaseP05FixesAndIntegrityTest extends TestCase
         $validator = app(ExperimentValidationService::class);
         $validated = $validator->validateOnUnseenData($experiment, $this->demoStock, '1d');
 
-        $this->assertSame('REJECTED', $validated->status);
+        $this->assertSame('INSUFFICIENT_DATA', $validated->status);
         $this->assertFalse($validated->passed_unseen_validation);
-        $this->assertNotEmpty($validated->validation_results_json['rejection_reasons']);
+        $this->assertNotEmpty($validated->validation_results_json['insufficient_data_reasons']);
 
         // Even if status/flag were forcibly toggled in DB, promoteExperiment MUST re-check & reject.
         $validated->update(['status' => 'VALIDATED', 'passed_unseen_validation' => true]);
@@ -201,7 +201,7 @@ class PhaseP05FixesAndIntegrityTest extends TestCase
         ]);
 
         $validated = app(ExperimentValidationService::class)->validateOnUnseenData($experiment, $this->demoStock, '1d');
-        $this->assertSame('REJECTED', $validated->status);
+        $this->assertSame('INSUFFICIENT_DATA', $validated->status);
         $this->assertFalse($validated->passed_unseen_validation);
     }
 

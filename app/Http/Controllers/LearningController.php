@@ -18,9 +18,11 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rule;
 use Illuminate\View\View;
 use InvalidArgumentException;
+use Throwable;
 
 class LearningController extends Controller
 {
@@ -124,16 +126,37 @@ class LearningController extends Controller
         try {
             $updated = $validationService->validateExperimentWithWalkForward($experiment, $instrument, $validated['timeframe']);
         } catch (InvalidArgumentException $e) {
+            Log::warning('Experiment validation HTTP request rejected', [
+                'experiment_id' => $experiment->id,
+                'instrument_id' => $instrument->id,
+                'stock_symbol' => $instrument->symbol,
+                'timeframe' => $validated['timeframe'],
+                'error' => $e->getMessage(),
+            ]);
+
             return back()->withErrors(['experiment' => $e->getMessage()]);
+        } catch (Throwable $e) {
+            Log::error('Experiment validation HTTP request failed unexpectedly', [
+                'experiment_id' => $experiment->id,
+                'instrument_id' => $instrument->id,
+                'stock_symbol' => $instrument->symbol,
+                'timeframe' => $validated['timeframe'],
+                'exception' => $e::class,
+                'error' => $e->getMessage(),
+            ]);
+
+            throw $e;
         }
+
+        $outcomeLabel = match ($updated->status) {
+            'VALIDATED' => 'PASSED (awaiting manual approval)',
+            'INSUFFICIENT_DATA' => 'INSUFFICIENT_DATA (not a strategy failure — collect more data and retry; promotion blocked)',
+            default => 'REJECTED (blocked from promotion)',
+        };
 
         return redirect()->route('learning.index')->with(
             'status',
-            sprintf(
-                'Experiment #%d walk-forward validation %s.',
-                $updated->id,
-                $updated->passed_unseen_validation ? 'PASSED (awaiting manual approval)' : 'FAILED (blocked from promotion)'
-            )
+            sprintf('Experiment #%d walk-forward validation %s.', $updated->id, $outcomeLabel)
         );
     }
 

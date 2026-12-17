@@ -177,6 +177,7 @@ class BacktestService
                     'diagnostics' => [
                         'total_candles' => $totalBars,
                         'warmup_candles' => $warmupBars,
+                        'strategy_warmup_candles' => $warmupBars,
                         'candles_evaluated' => 0,
                         'buy_signals' => 0,
                         'sell_signals' => 0,
@@ -234,6 +235,7 @@ class BacktestService
         $diagnostics = [
             'total_candles' => $totalBars,
             'warmup_candles' => $evalStartIdx,
+            'strategy_warmup_candles' => $warmupBars,
             'candles_evaluated' => 0,
             'buy_signals' => 0,
             'sell_signals' => 0,
