@@ -513,4 +513,163 @@ class StatisticsMathService
     {
         return round(max(1e-6, min(1.0, $alpha)) / max(1, $numTests), 6);
     }
+
+    /**
+     * Numerically stable logistic sigmoid function mapping log-odds to [0, 1].
+     */
+    public function sigmoid(float $z): float
+    {
+        $clamped = max(-35.0, min(35.0, $z));
+
+        return 1.0 / (1.0 + exp(-$clamped));
+    }
+
+    /**
+     * Evaluate a regularized logistic regression probability from weighted feature terms.
+     *
+     * @param  array<string, float|int>  $features
+     * @param  array<string, float|int>  $weights
+     */
+    public function logisticProbability(array $features, array $weights, float $bias = 0.0): float
+    {
+        $logit = $bias;
+        foreach ($weights as $name => $weight) {
+            $val = isset($features[$name]) && is_numeric($features[$name]) ? (float) $features[$name] : 0.0;
+            $logit += ((float) $weight) * $val;
+        }
+
+        return round($this->sigmoid($logit), 6);
+    }
+
+    /**
+     * Brier score for probabilistic binary forecast accuracy (lower is better; 0.25 = uninformative coin flip).
+     */
+    public function brierScore(float $predictedProbability, float $actualBinaryOutcome): float
+    {
+        $p = max(0.0, min(1.0, $predictedProbability));
+        $y = max(0.0, min(1.0, $actualBinaryOutcome));
+
+        return round(($p - $y) * ($p - $y), 6);
+    }
+
+    /**
+     * Clamped binary cross-entropy / log-loss for probabilistic forecast sharpness and calibration.
+     */
+    public function binaryLogLoss(float $predictedProbability, float $actualBinaryOutcome, float $eps = 1e-6): float
+    {
+        $p = max($eps, min(1.0 - $eps, $predictedProbability));
+        $y = max(0.0, min(1.0, $actualBinaryOutcome));
+
+        return round(-(($y * log($p)) + ((1.0 - $y) * log(1.0 - $p))), 6);
+    }
+
+    /**
+     * Compute aggregate Brier score, mean log-loss, and Expected Calibration Error (ECE) across bins.
+     *
+     * @param  array<int, float>  $predictedProbabilities
+     * @param  array<int, float|int>  $actualBinaryOutcomes
+     * @return array{count: int, mean_brier: ?float, mean_log_loss: ?float, ece: ?float, bins: array<int, array<string, mixed>>}
+     */
+    public function calibrationSummary(array $predictedProbabilities, array $actualBinaryOutcomes, int $binCount = 5): array
+    {
+        $n = min(count($predictedProbabilities), count($actualBinaryOutcomes));
+        if ($n === 0) {
+            return [
+                'count' => 0,
+                'mean_brier' => null,
+                'mean_log_loss' => null,
+                'ece' => null,
+                'bins' => [],
+            ];
+        }
+
+        $brierSum = 0.0;
+        $logLossSum = 0.0;
+        $bins = [];
+        $binCount = max(2, $binCount);
+
+        for ($i = 0; $i < $n; $i++) {
+            $p = max(0.0, min(1.0, (float) $predictedProbabilities[$i]));
+            $y = max(0.0, min(1.0, (float) $actualBinaryOutcomes[$i]));
+            $brierSum += $this->brierScore($p, $y);
+            $logLossSum += $this->binaryLogLoss($p, $y);
+
+            $idx = min($binCount - 1, (int) floor($p * $binCount));
+            if (! isset($bins[$idx])) {
+                $bins[$idx] = ['sum_p' => 0.0, 'sum_y' => 0.0, 'count' => 0];
+            }
+            $bins[$idx]['sum_p'] += $p;
+            $bins[$idx]['sum_y'] += $y;
+            $bins[$idx]['count']++;
+        }
+
+        $ece = 0.0;
+        $formattedBins = [];
+        ksort($bins);
+        foreach ($bins as $idx => $bin) {
+            $c = $bin['count'];
+            $meanP = $bin['sum_p'] / $c;
+            $meanY = $bin['sum_y'] / $c;
+            $ece += ($c / $n) * abs($meanP - $meanY);
+            $formattedBins[] = [
+                'bin' => $idx,
+                'range' => sprintf('%.1f–%.1f', $idx / $binCount, ($idx + 1) / $binCount),
+                'count' => $c,
+                'avg_predicted' => round($meanP, 4),
+                'empirical_rate' => round($meanY, 4),
+            ];
+        }
+
+        return [
+            'count' => $n,
+            'mean_brier' => round($brierSum / $n, 6),
+            'mean_log_loss' => round($logLossSum / $n, 6),
+            'ece' => round($ece, 6),
+            'bins' => $formattedBins,
+        ];
+    }
+
+    /**
+     * Expected trade value explicitly accounting for win, stop-loss, timeout/neutral probabilities,
+     * and round-trip trading costs + slippage:
+     * EV = (WinProb * AvgWin) - (LossProb * AvgLoss) - TradingCosts.
+     *
+     * @return array{
+     *     win_prob: float,
+     *     loss_prob: float,
+     *     timeout_neutral_prob: float,
+     *     gross_expected_gain: float,
+     *     expected_loss_drag: float,
+     *     trading_costs: float,
+     *     expected_value: float,
+     *     is_positive_ev: bool
+     * }
+     */
+    public function expectedTradeValue(
+        float $winProb,
+        float $avgWinAmount,
+        float $lossProb,
+        float $avgLossAmount,
+        float $tradingCosts,
+    ): array {
+        $w = max(0.0, min(1.0, $winProb));
+        $l = max(0.0, min(1.0 - $w, $lossProb));
+        $timeout = max(0.0, round(1.0 - $w - $l, 6));
+
+        $grossGain = $w * max(0.0, $avgWinAmount);
+        $lossDrag = $l * max(0.0, $avgLossAmount);
+        $costs = max(0.0, $tradingCosts);
+        $ev = $grossGain - $lossDrag - $costs;
+
+        return [
+            'win_prob' => round($w, 4),
+            'loss_prob' => round($l, 4),
+            'timeout_neutral_prob' => round($timeout, 4),
+            'gross_expected_gain' => round($grossGain, 4),
+            'expected_loss_drag' => round($lossDrag, 4),
+            'trading_costs' => round($costs, 4),
+            'expected_value' => round($ev, 4),
+            'is_positive_ev' => $ev > 0.0,
+        ];
+    }
 }

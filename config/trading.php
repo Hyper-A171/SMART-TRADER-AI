@@ -46,6 +46,17 @@ return [
         'rollback_max_drawdown_pct' => (float) env('TRADING_ROLLBACK_MAX_DD_PCT', 4.0),
         'rollback_cooldown_days' => (int) env('TRADING_ROLLBACK_COOLDOWN_DAYS', 7),
         'optimization_enabled' => (bool) env('TRADING_OPTIMIZATION_ENABLED', true),
+        'predictive' => [
+            'enabled' => (bool) env('TRADING_PREDICTIVE_ENABLED', true),
+            'shadow_mode' => (bool) env('TRADING_PREDICTIVE_SHADOW_MODE', true),
+            'strategy_selection_enabled' => (bool) env('TRADING_STRATEGY_SELECTION_ENABLED', true),
+            'min_candles' => (int) env('TRADING_PREDICTIVE_MIN_CANDLES', 35),
+            'min_ev_after_costs' => (float) env('TRADING_PREDICTIVE_MIN_EV', 0.25),
+            'min_confidence' => (float) env('TRADING_PREDICTIVE_MIN_CONFIDENCE', 0.45),
+            'max_uncertainty' => (float) env('TRADING_PREDICTIVE_MAX_UNCERTAINTY', 0.55),
+            'drift_brier_threshold' => (float) env('TRADING_PREDICTIVE_MAX_BRIER', 0.28),
+            'drift_min_resolved' => (int) env('TRADING_PREDICTIVE_DRIFT_MIN_RESOLVED', 15),
+        ],
     ],
 
     /*

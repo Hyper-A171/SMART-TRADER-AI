@@ -524,12 +524,44 @@ class AutomatedTradingService
         );
         $signal['confidence'] = $adaptiveContext['calibrated_confidence'];
 
+        $predictiveForecast = null;
+        $recordedPrediction = null;
+        $predictiveShadowMode = (bool) config('trading.learning.predictive.shadow_mode', true);
+
+        if ((bool) config('trading.learning.predictive.enabled', true)) {
+            $predictionSvc = app(\App\Services\Learning\MarketPredictionService::class);
+            $predictiveForecast = $predictionSvc->predictForInstrument(
+                instrument: $instrument,
+                timeframe: $timeframe,
+                portfolio: $portfolio,
+                strategy: $effectiveStrategy,
+                candlesOverride: $candles,
+                stopLossPrice: isset($signal['stop_loss_price']) ? (float) $signal['stop_loss_price'] : null,
+                targetPrice: isset($signal['target_price']) ? (float) $signal['target_price'] : null,
+                horizonCode: $timeframe === '1d' ? '1d' : '15m',
+                asOf: $clock,
+            );
+            $recordedPrediction = $predictionSvc->recordPrediction(
+                forecast: $predictiveForecast,
+                instrument: $instrument,
+                portfolio: $portfolio,
+                strategy: $strategy,
+                modelVersionId: null,
+                automationLogId: null,
+                wasExecuted: false,
+                shadowModeOverride: $predictiveShadowMode,
+                predictedAt: $clock?->copy()->utc(),
+            );
+        }
+
         $candleKey = preg_replace('/[^0-9]/', '', (string) ($signal['candle_time'] ?? 'latest'));
         $indicatorPayload = [
             'strategy_code' => $strategy->code,
             'strategy_version' => $strategyVersion,
             'calibrated_confidence' => $adaptiveContext['calibrated_confidence'],
             'learning_evidence' => $adaptiveContext,
+            'predictive_shadow_mode' => $predictiveShadowMode,
+            'predictive_forecast' => $predictiveForecast,
             'indicators' => $signal['indicators'] ?? [],
             'conditions_satisfied' => $signal['conditions_satisfied'] ?? $signal['reasons'] ?? [],
             'conditions_rejected' => $signal['conditions_rejected'] ?? [],
@@ -580,6 +612,40 @@ class AutomatedTradingService
                     'order_id' => null,
                     'message' => $reason,
                     'rejection_code' => $rejCode,
+                ];
+            }
+
+            if (
+                ! $predictiveShadowMode
+                && is_array($predictiveForecast)
+                && ! ($predictiveForecast['is_tradeable'] ?? false)
+            ) {
+                $predRejCode = (string) ($predictiveForecast['rejection_code'] ?? 'NEGATIVE_EXPECTED_VALUE');
+                $predReason = (string) ($predictiveForecast['explanation'] ?? 'Predictive intelligence rejected entry due to insufficient edge/EV.');
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: $feed['data_source'],
+                    timeframe: $timeframe,
+                    candleTime: $latestCandleTime,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'HOLD',
+                    rejectionCode: $predRejCode,
+                    reason: $predReason,
+                    indicators: $indicatorPayload,
+                );
+
+                return [
+                    'status' => 'HOLD',
+                    'action' => 'HOLD',
+                    'order_id' => null,
+                    'message' => $predReason,
+                    'rejection_code' => $predRejCode,
                 ];
             }
 
@@ -823,6 +889,10 @@ class AutomatedTradingService
                     indicators: $indicatorPayload,
                     risk: $riskPayload,
                 );
+
+                if ($recordedPrediction !== null) {
+                    $recordedPrediction->update(['was_executed' => true]);
+                }
 
                 return [
                     'status' => 'EXECUTED',

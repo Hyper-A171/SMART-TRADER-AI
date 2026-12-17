@@ -740,6 +740,14 @@ class LearningPatternService
             ->limit(10)
             ->get();
 
+        $predictionMetrics = app(MarketPredictionService::class)->getCalibrationAndDriftMetrics($user);
+        $recentPredictions = \App\Models\MarketPrediction::query()
+            ->when(! $user->isAdmin(), fn ($q) => $q->where('user_id', $user->id))
+            ->with(['instrument:id,symbol', 'strategy:id,code'])
+            ->latest('id')
+            ->limit(15)
+            ->get();
+
         return [
             'paper_adaptation_enabled' => (bool) config('trading.learning.paper_adaptation', false),
             'optimization_enabled' => (bool) config('trading.learning.optimization_enabled', true),
@@ -755,6 +763,10 @@ class LearningPatternService
             'before_after_comparisons' => $validatedOrPromotedExperiments,
             'last_learning_at' => $lastLearningAt,
             'next_review_ist' => $nextReviewIst->format('Y-m-d H:i T'),
+            'predictive_enabled' => (bool) config('trading.learning.predictive.enabled', true),
+            'predictive_shadow_mode' => (bool) config('trading.learning.predictive.shadow_mode', true),
+            'prediction_metrics' => $predictionMetrics,
+            'recent_predictions' => $recentPredictions,
         ];
     }
 

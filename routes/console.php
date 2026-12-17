@@ -10,10 +10,16 @@ $timezone = (string) config('trading.timezone', 'Asia/Kolkata');
 if (config('trading.learning.paper_adaptation')) {
     Schedule::call(function (): void {
         app(\App\Services\Learning\PostTradeInvestigationService::class)->reassessUnknownInvestigations();
+        app(\App\Services\Learning\MarketPredictionService::class)->resolvePendingPredictions();
         app(\App\Services\Learning\PaperLearningService::class)->reviewPending();
         app(\App\Services\Learning\ParameterOptimizationService::class)->discoverProposalsForActivePortfolios();
         app(\App\Services\Learning\SelfCorrectionService::class)->monitorAndCorrect();
     })->name('paper-learning-review')->dailyAt('16:15')->timezone($timezone)->withoutOverlapping(120);
+}
+
+if (config('trading.learning.predictive.enabled', true)) {
+    Schedule::call(fn () => app(\App\Services\Learning\MarketPredictionService::class)->resolvePendingPredictions())
+        ->name('predictive-outcome-resolution')->everyFifteenMinutes()->timezone($timezone)->withoutOverlapping(5);
 }
 
 $dailySync = Carbon::parse((string) config('trading.nse_calendar.close_time', '15:30'), $timezone)

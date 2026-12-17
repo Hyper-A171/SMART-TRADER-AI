@@ -131,6 +131,123 @@
     </div>
 </div>
 
+@php
+    $predStats = $adv['prediction_metrics'] ?? [];
+    $recentPreds = $adv['recent_predictions'] ?? collect();
+@endphp
+
+{{-- Predictive Market Intelligence & Shadow-Mode Evaluation --}}
+<div class="card border-0 shadow-sm rounded-3 mb-4" id="predictiveIntelligenceCard">
+    <div class="card-header bg-white border-bottom py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div>
+            <h5 class="mb-0 fw-bold">Predictive Market Intelligence &amp; Expected Value Engine</h5>
+            <div class="small text-muted">Actual DB-backed directional probabilities, target-before-SL estimates, EV after NSE costs, Brier calibration &amp; drift</div>
+        </div>
+        <div class="d-flex flex-wrap gap-2 small">
+            <span class="badge {{ ($adv['predictive_enabled'] ?? true) ? 'bg-primary' : 'bg-secondary' }}">
+                Predictive Engine: {{ ($adv['predictive_enabled'] ?? true) ? 'ACTIVE' : 'OFF' }}
+            </span>
+            <span class="badge {{ ($adv['predictive_shadow_mode'] ?? true) ? 'bg-warning text-dark' : 'bg-success' }}">
+                Mode: {{ ($adv['predictive_shadow_mode'] ?? true) ? 'SHADOW EVALUATION ONLY' : 'LIVE FILTERING' }}
+            </span>
+            @if (!empty($predStats['is_drifted']))
+                <span class="badge bg-danger">DRIFT DETECTED</span>
+            @endif
+        </div>
+    </div>
+    <div class="card-body">
+        <div class="row g-3 small mb-3">
+            <div class="col-6 col-md-3">
+                <div class="p-2 rounded bg-light border">
+                    <div class="text-muted">Predictions Logged / Pending</div>
+                    <div class="fs-5 fw-bold mono">{{ (int) ($predStats['total_predictions'] ?? 0) }} / {{ (int) ($predStats['pending_count'] ?? 0) }}</div>
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="p-2 rounded bg-light border">
+                    <div class="text-muted">Resolved (Correct / Incorrect)</div>
+                    <div class="fs-5 fw-bold mono">
+                        <span class="text-success">{{ (int) ($predStats['correct_count'] ?? 0) }}</span> /
+                        <span class="text-danger">{{ (int) ($predStats['incorrect_count'] ?? 0) }}</span>
+                    </div>
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="p-2 rounded bg-light border">
+                    <div class="text-muted">Direction Accuracy</div>
+                    <div class="fs-5 fw-bold mono">{{ isset($predStats['direction_accuracy_pct']) && $predStats['direction_accuracy_pct'] !== null ? number_format((float) $predStats['direction_accuracy_pct'], 1) . '%' : 'Insufficient data' }}</div>
+                </div>
+            </div>
+            <div class="col-6 col-md-3">
+                <div class="p-2 rounded bg-light border">
+                    <div class="text-muted">Brier Score / Log-Loss</div>
+                    <div class="fw-bold mono">
+                        {{ isset($predStats['mean_brier_score']) && $predStats['mean_brier_score'] !== null ? number_format((float) $predStats['mean_brier_score'], 4) : '—' }}
+                        /
+                        {{ isset($predStats['mean_log_loss']) && $predStats['mean_log_loss'] !== null ? number_format((float) $predStats['mean_log_loss'], 4) : '—' }}
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        @if (!empty($predStats['insufficient_sample']))
+            <div class="alert alert-light border small py-2 mb-3">
+                <strong>Insufficient prediction sample:</strong>
+                Only {{ (int) ($predStats['resolved_count'] ?? 0) }} resolved prediction(s) recorded (minimum {{ (int) ($predStats['drift_min_resolved'] ?? 15) }} required for statistical calibration/drift claims). No accuracy guarantees are implied.
+            </div>
+        @endif
+
+        <div class="table-responsive">
+            <table class="table table-sm table-hover align-middle mb-0 small">
+                <thead class="table-light">
+                <tr>
+                    <th>Mode / Horizon</th>
+                    <th>Symbol &amp; Regime</th>
+                    <th>Probabilities (Bull / Bear / Side)</th>
+                    <th class="text-end">P(Target)</th>
+                    <th class="text-end">EV (After Costs)</th>
+                    <th>Action / Outcome</th>
+                    <th>Reasoning</th>
+                </tr>
+                </thead>
+                <tbody>
+                @forelse ($recentPreds as $pred)
+                    <tr>
+                        <td>
+                            <code>{{ $pred->data_mode }}</code>
+                            <span class="badge bg-light text-dark border">{{ $pred->horizon_code }}</span>
+                            @if ($pred->is_shadow_mode)
+                                <span class="badge bg-warning-subtle text-dark border">SHADOW</span>
+                            @endif
+                        </td>
+                        <td>
+                            <strong>{{ $pred->instrument?->symbol ?? '—' }}</strong>
+                            <div class="text-muted">{{ $pred->market_regime ?? '—' }}</div>
+                        </td>
+                        <td class="mono">
+                            {{ number_format((float) $pred->prob_bullish * 100.0, 1) }}% /
+                            {{ number_format((float) $pred->prob_bearish * 100.0, 1) }}% /
+                            {{ number_format((float) $pred->prob_sideways * 100.0, 1) }}%
+                        </td>
+                        <td class="text-end mono">{{ number_format((float) $pred->prob_target_before_sl * 100.0, 1) }}%</td>
+                        <td class="text-end mono {{ (float) $pred->expected_value_amount >= 0 ? 'text-success' : 'text-danger' }}">
+                            ₹{{ number_format((float) $pred->expected_value_amount, 2) }}
+                        </td>
+                        <td>
+                            <span class="badge bg-light text-dark border">{{ $pred->predicted_action }}</span>
+                            <div class="text-muted">{{ $pred->actual_outcome ?? $pred->status }}</div>
+                        </td>
+                        <td class="text-muted">{{ $pred->explanation ?? '—' }}</td>
+                    </tr>
+                @empty
+                    <tr><td colspan="7" class="text-center text-muted py-3">No pre-outcome market predictions recorded yet.</td></tr>
+                @endforelse
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
 {{-- Phase 2 Self-Learning Summary Cards --}}
 <div class="row g-3 mb-4" id="selfLearningSummaryCards">
     <div class="col-6 col-lg-3">

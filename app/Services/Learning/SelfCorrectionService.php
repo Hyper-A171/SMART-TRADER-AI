@@ -23,6 +23,7 @@ class SelfCorrectionService
         private readonly PerformanceMathService $performanceMath,
         private readonly LearningPatternService $patternService,
         private readonly LearningMemoryService $memoryService,
+        private readonly MarketPredictionService $predictionService,
     ) {}
 
     /**
@@ -126,11 +127,80 @@ class SelfCorrectionService
             ];
         }
 
+        $driftAlerts = $this->checkPredictiveModelDrift();
+
         return [
             'checked' => $checked,
             'rolled_back_count' => count($rolledBack),
             'rolled_back' => $rolledBack,
+            'predictive_drift_alerts' => $driftAlerts,
         ];
+    }
+
+    /**
+     * Detect calibration drift (high Brier score over sufficient resolved predictions) per execution mode.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function checkPredictiveModelDrift(): array
+    {
+        $driftEvents = [];
+        $activeModes = PaperPortfolio::query()
+            ->where('is_active', true)
+            ->select('user_id', 'data_mode')
+            ->distinct()
+            ->get();
+
+        foreach ($activeModes as $row) {
+            $user = \App\Models\User::query()->find($row->user_id);
+            $mode = strtoupper((string) $row->data_mode);
+            $metrics = $this->predictionService->getCalibrationAndDriftMetrics($user, $mode);
+
+            if (! ($metrics['is_drifted'] ?? false)) {
+                continue;
+            }
+
+            $msg = sprintf(
+                'Predictive calibration drift detected in %s: Mean Brier %.4f >= threshold %.2f across %d resolved predictions (direction accuracy %.1f%%). Keeping shadow-mode/conservative safeguards active.',
+                $mode,
+                (float) $metrics['mean_brier_score'],
+                (float) $metrics['drift_brier_threshold'],
+                (int) $metrics['resolved_count'],
+                (float) ($metrics['direction_accuracy_pct'] ?? 0.0)
+            );
+
+            $this->memoryService->recordLifecycleEvent(
+                memoryType: 'PREDICTION_DRIFT',
+                memoryKey: sprintf('pred-drift:%d:%s', (int) $row->user_id, $mode),
+                userId: (int) $row->user_id,
+                portfolioId: null,
+                dataMode: $mode,
+                strategyId: null,
+                instrumentId: null,
+                strategyVersionId: null,
+                experimentId: null,
+                notes: $msg,
+                evidence: $metrics
+            );
+
+            $this->patternService->createAlertOnce([
+                'user_id' => (int) $row->user_id,
+                'alert_type' => 'PREDICTION_MODEL_DRIFT',
+                'severity' => 'HIGH',
+                'title' => sprintf('Predictive Model Drift Detected (%s)', $mode),
+                'message' => $msg,
+                'context_json' => $metrics,
+            ], sprintf('pred-drift:%d:%s:%d', (int) $row->user_id, $mode, (int) $metrics['resolved_count']));
+
+            $driftEvents[] = [
+                'user_id' => (int) $row->user_id,
+                'data_mode' => $mode,
+                'mean_brier' => $metrics['mean_brier_score'],
+                'resolved_count' => $metrics['resolved_count'],
+            ];
+        }
+
+        return $driftEvents;
     }
 
     private function executeRollback(

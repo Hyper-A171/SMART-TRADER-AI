@@ -118,4 +118,32 @@ class StatisticsMathServiceTest extends TestCase
         $alpha5 = $this->stats->bonferroniThreshold(0.05, 5);
         $this->assertEqualsWithDelta(0.01, $alpha5, 0.0001);
     }
+
+    public function test_logistic_calibration_brier_log_loss_and_expected_value(): void
+    {
+        $probHigh = $this->stats->logisticProbability(['x' => 2.0, 'y' => 1.0], ['x' => 1.0, 'y' => 0.5], 0.0);
+        $probLow = $this->stats->logisticProbability(['x' => -2.0, 'y' => -1.0], ['x' => 1.0, 'y' => 0.5], 0.0);
+        $this->assertGreaterThan(0.90, $probHigh);
+        $this->assertLessThan(0.10, $probLow);
+
+        // Exact Brier = (0.8 - 1)^2 = 0.04
+        $this->assertEqualsWithDelta(0.04, $this->stats->brierScore(0.8, 1.0), 0.0001);
+        // Exact Log-Loss = -ln(0.8) = 0.223144
+        $this->assertEqualsWithDelta(-log(0.8), $this->stats->binaryLogLoss(0.8, 1.0), 0.0001);
+
+        $calib = $this->stats->calibrationSummary([0.8, 0.2, 0.7, 0.1], [1, 0, 1, 0], 5);
+        $this->assertSame(4, $calib['count']);
+        $this->assertLessThan(0.10, $calib['mean_brier']);
+        $this->assertLessThan(0.35, $calib['mean_log_loss']);
+
+        // EV = (0.55 * 20) - (0.30 * 10) - 1.50 = 11 - 3 - 1.5 = 6.50, timeout/neutral = 0.15
+        $ev = $this->stats->expectedTradeValue(0.55, 20.0, 0.30, 10.0, 1.50);
+        $this->assertEqualsWithDelta(0.15, $ev['timeout_neutral_prob'], 0.0001);
+        $this->assertEqualsWithDelta(6.50, $ev['expected_value'], 0.0001);
+        $this->assertTrue($ev['is_positive_ev']);
+
+        $negEv = $this->stats->expectedTradeValue(0.25, 10.0, 0.60, 10.0, 1.50);
+        $this->assertLessThan(0.0, $negEv['expected_value']);
+        $this->assertFalse($negEv['is_positive_ev']);
+    }
 }

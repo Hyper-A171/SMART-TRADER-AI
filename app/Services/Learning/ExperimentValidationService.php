@@ -1105,4 +1105,114 @@ class ExperimentValidationService
                 : null,
         ];
     }
+
+    /**
+     * Chronological zero-look-ahead shadow comparison evaluating existing deterministic baseline signals
+     * against predictive EV + calibrated confidence across unseen out-of-sample candles.
+     *
+     * @return array<string, mixed>
+     */
+    public function comparePredictiveVsBaselineChronological(
+        TradingStrategy $strategy,
+        Instrument $instrument,
+        string $timeframe = '15m',
+        int $limit = 160,
+    ): array {
+        $onlyDemo = (bool) $instrument->is_demo_data;
+        $candles = MarketCandle::query()
+            ->where('instrument_id', $instrument->id)
+            ->where('timeframe', $timeframe)
+            ->where('is_demo', $onlyDemo)
+            ->when(! $onlyDemo, fn ($q) => $q->where('is_completed', true))
+            ->orderByDesc('candle_time')
+            ->limit(max(60, $limit))
+            ->get()
+            ->sortBy('candle_time')
+            ->map(static fn (MarketCandle $c): array => [
+                'candle_time' => $c->candle_time->format('Y-m-d H:i:s'),
+                'open' => (float) $c->open,
+                'high' => (float) $c->high,
+                'low' => (float) $c->low,
+                'close' => (float) $c->close,
+                'volume' => (int) $c->volume,
+            ])
+            ->values()
+            ->all();
+
+        $n = count($candles);
+        $warmup = max(35, $this->signalEvaluator->warmupBarsRequired($strategy));
+        if ($n <= $warmup + 6) {
+            return [
+                'status' => 'INSUFFICIENT_DATA',
+                'candles_available' => $n,
+                'baseline_signals' => 0,
+                'predictive_trades' => 0,
+                'calibration' => null,
+            ];
+        }
+
+        $splitIdx = max($warmup + 2, (int) floor($n * 0.65));
+        $predictionSvc = app(MarketPredictionService::class);
+        $probs = [];
+        $outcomes = [];
+        $baseReturns = [];
+        $predReturns = [];
+        $dirCorrect = 0;
+
+        for ($i = $splitIdx; $i < $n - 2; $i++) {
+            $historySlice = array_slice($candles, 0, $i + 1);
+            $signal = $this->signalEvaluator->evaluate($strategy, $historySlice, null, $timeframe);
+            $forecast = $predictionSvc->predictForInstrument(
+                instrument: $instrument,
+                timeframe: $timeframe,
+                portfolio: null,
+                strategy: $strategy,
+                candlesOverride: $historySlice,
+                stopLossPrice: isset($signal['stop_loss_price']) ? (float) $signal['stop_loss_price'] : null,
+                targetPrice: isset($signal['target_price']) ? (float) $signal['target_price'] : null,
+                horizonCode: $timeframe === '1d' ? '1d' : '15m',
+            );
+
+            if (($forecast['status'] ?? '') !== 'READY') {
+                continue;
+            }
+
+            $entry = max(0.05, (float) $candles[$i]['close']);
+            $nextClose = (float) $candles[$i + 1]['close'];
+            $nextHigh = (float) $candles[$i + 1]['high'];
+            $nextLow = (float) $candles[$i + 1]['low'];
+            $barRetPct = (($nextClose - $entry) / $entry) * 100.0;
+
+            $actualDir = $barRetPct >= 0.20 ? 'BULLISH' : ($barRetPct <= -0.20 ? 'BEARISH' : 'SIDEWAYS');
+            if ($actualDir === ($forecast['direction_label'] ?? 'SIDEWAYS')) {
+                $dirCorrect++;
+            }
+
+            $targetHit = ($forecast['target_price'] !== null && $nextHigh >= (float) $forecast['target_price'] && ($forecast['stop_loss_price'] === null || $nextLow > (float) $forecast['stop_loss_price'])) ? 1.0 : 0.0;
+            $probs[] = (float) ($forecast['prob_target_before_sl'] ?? 0.0);
+            $outcomes[] = $targetHit;
+
+            if (($signal['action'] ?? 'HOLD') === 'BUY') {
+                $baseReturns[] = $barRetPct;
+                if (($forecast['is_tradeable'] ?? false) === true) {
+                    $predReturns[] = $barRetPct;
+                }
+            }
+        }
+
+        $evalCount = count($probs);
+        $calibration = $this->statisticsMath->calibrationSummary($probs, $outcomes, 5);
+
+        return [
+            'status' => $evalCount > 0 ? 'COMPLETED' : 'INSUFFICIENT_DATA',
+            'candles_available' => $n,
+            'oos_bars_evaluated' => $evalCount,
+            'direction_accuracy_pct' => $evalCount > 0 ? round(($dirCorrect / $evalCount) * 100.0, 2) : null,
+            'baseline_buy_signals' => count($baseReturns),
+            'predictive_approved_signals' => count($predReturns),
+            'baseline_mean_return_pct' => $baseReturns !== [] ? round($this->statisticsMath->mean($baseReturns), 4) : null,
+            'predictive_mean_return_pct' => $predReturns !== [] ? round($this->statisticsMath->mean($predReturns), 4) : null,
+            'calibration' => $calibration,
+        ];
+    }
 }

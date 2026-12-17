@@ -1244,30 +1244,103 @@ class PostTradeInvestigationService
     }
 
     /**
-     * Automatically re-investigate prior UNKNOWN / INSUFFICIENT_DATA trade investigations
-     * once sufficient historical candles become available.
+     * Automatically re-investigate prior UNKNOWN, INSUFFICIENT_DATA, or legacy NULL-category
+     * trade investigations once historical candles exist, preserving original trade & ledger data.
      */
     public function reassessUnknownInvestigations(int $limit = 20): int
     {
-        $pending = TradeInvestigation::query()
-            ->where(function ($query): void {
-                $query->where('status', 'INSUFFICIENT_DATA')
-                    ->orWhere('decision_quality_category', 'UNKNOWN');
-            })
-            ->with(['trade.instrument', 'trade.portfolio', 'trade.strategy', 'trade.buyOrder', 'errorReport'])
+        $result = $this->backfillHistoricalLearning(dryRun: false, limit: $limit, onlyMissingOrUnknown: true);
+
+        return (int) $result['updated_investigations'];
+    }
+
+    /**
+     * Non-destructive, idempotent backfill of legacy investigations and permanent LearningMemory.
+     * Supports strict read-only dry-run simulation without mutating any database tables.
+     *
+     * @return array{
+     *     dry_run: bool,
+     *     scanned_investigations: int,
+     *     eligible_for_backfill: int,
+     *     updated_investigations: int,
+     *     uninvestigated_trades_found: int,
+     *     memories_before_count: int,
+     *     memories_after_count: int,
+     *     by_mode: array<string, array<string, mixed>>,
+     *     items: array<int, array<string, mixed>>
+     * }
+     */
+    public function backfillHistoricalLearning(
+        bool $dryRun = true,
+        int $limit = 500,
+        bool $onlyMissingOrUnknown = false,
+    ): array {
+        $uninvestigatedTrades = PaperTrade::query()
+            ->doesntHave('investigation')
+            ->with(['instrument', 'portfolio', 'strategy', 'buyOrder'])
             ->orderBy('id')
             ->limit(max(1, $limit))
             ->get();
 
-        $reassessed = 0;
+        $uninvestigatedCount = $uninvestigatedTrades->count();
+        if (! $dryRun && $uninvestigatedCount > 0) {
+            foreach ($uninvestigatedTrades as $missingTrade) {
+                $this->investigate($missingTrade);
+            }
+        }
 
-        foreach ($pending as $investigation) {
+        $query = TradeInvestigation::query()
+            ->with(['trade.instrument', 'trade.portfolio', 'trade.strategy', 'trade.buyOrder', 'errorReport'])
+            ->orderBy('id')
+            ->limit(max(1, $limit));
+
+        if ($onlyMissingOrUnknown) {
+            $query->where(function ($sub): void {
+                $sub->where('status', 'INSUFFICIENT_DATA')
+                    ->orWhereNull('decision_quality_category')
+                    ->orWhere('decision_quality_category', 'UNKNOWN');
+            });
+        }
+
+        $investigations = $query->get();
+        $memoriesBefore = \App\Models\LearningMemory::query()->count();
+
+        $updated = 0;
+        $eligible = 0;
+        $byMode = [];
+        $items = [];
+        $simulatedMemoryBuckets = [];
+
+        foreach ($investigations as $investigation) {
             $trade = $investigation->trade;
             if (! $trade instanceof PaperTrade || $trade->instrument === null) {
                 continue;
             }
 
-            $timeframe = (string) ($investigation->entry_indicators_json['timeframe'] ?? '15m');
+            $dataMode = strtoupper((string) ($trade->data_mode ?: ($trade->portfolio?->data_mode ?: 'DEMO')));
+            $currentCategory = $investigation->decision_quality_category;
+            $expectedMemoryKey = sprintf(
+                'trade:%d:%d:%d:%s',
+                (int) ($trade->portfolio_id ?? 0),
+                (int) ($trade->strategy_id ?? 0),
+                (int) ($trade->instrument_id ?? 0),
+                (string) ($investigation->entry_regime ?: 'UNKNOWN')
+            );
+            $hasMemoryRow = \App\Models\LearningMemory::query()
+                ->where('owner_scope_id', (int) ($trade->portfolio?->user_id ?? 0))
+                ->where('data_mode', $dataMode)
+                ->where('memory_key', $expectedMemoryKey)
+                ->exists();
+
+            $needsWork = $investigation->status === 'INSUFFICIENT_DATA'
+                || $currentCategory === null
+                || $currentCategory === 'UNKNOWN'
+                || ! $hasMemoryRow;
+
+            if (! $needsWork) {
+                continue;
+            }
+
             $entrySnap = $this->analyzePointInTimeConditions(
                 $trade,
                 $trade->entered_at ?? $trade->exited_at ?? \Carbon\Carbon::now('UTC'),
@@ -1279,11 +1352,24 @@ class PostTradeInvestigationService
                 'EXIT'
             );
 
-            if (($entrySnap['insufficient'] ?? false) && ($exitSnap['insufficient'] ?? false)) {
+            $bothInsufficient = ($entrySnap['insufficient'] ?? false) && ($exitSnap['insufficient'] ?? false);
+            if ($onlyMissingOrUnknown && $bothInsufficient && $currentCategory === 'UNKNOWN' && $hasMemoryRow) {
                 continue;
             }
 
+            $eligible++;
+
+            $qty = max(1, (int) $trade->quantity);
+            $entry = (float) $trade->entry_price;
+            $exit = (float) $trade->exit_price;
+            $grossPnl = (float) $trade->gross_pnl;
+            $charges = (float) $trade->total_charges;
             $netPnl = (float) $trade->net_pnl;
+            $expectedGross = ($exit - $entry) * $qty;
+            $expectedNet = $grossPnl - $charges;
+            $calcDiff = max(abs($grossPnl - $expectedGross), abs($netPnl - $expectedNet));
+            $hasCalculationError = $calcDiff > 0.05;
+
             $outcomeType = $this->patternService->resolveOutcomeType($netPnl);
             $exitCategory = $this->patternService->resolveExitCategory((string) $trade->exit_reason);
             $plannedRr = $investigation->planned_risk_reward !== null ? (float) $investigation->planned_risk_reward : null;
@@ -1291,7 +1377,7 @@ class PostTradeInvestigationService
             $slippageEstimate = (float) ($investigation->slippage_estimate ?? 0.0);
 
             $insightCandidates = $netPnl < 0.0
-                ? $this->buildLossInsights($trade, $entrySnap, $exitSnap, $plannedRr, $slippageEstimate, false, 0.0)
+                ? $this->buildLossInsights($trade, $entrySnap, $exitSnap, $plannedRr, $slippageEstimate, $hasCalculationError, $calcDiff)
                 : $this->buildWinInsights($trade, $entrySnap, $exitSnap, $plannedRr, $realizedRr, $outcomeType);
 
             [$invStatus, $primaryClassification, $confidenceScore] = $this->summarizeInvestigationConfidence(
@@ -1307,7 +1393,7 @@ class PostTradeInvestigationService
                 $insightCandidates,
                 $outcomeType,
                 $exitCategory,
-                false,
+                $hasCalculationError,
                 $plannedRr,
                 $realizedRr,
                 $slippageEstimate
@@ -1319,39 +1405,128 @@ class PostTradeInvestigationService
                 $insightCandidates,
                 $outcomeType,
                 $exitCategory,
-                false,
+                $hasCalculationError,
                 $primaryClassification,
                 $plannedRr,
                 $realizedRr,
                 $mathEvidence
             );
 
+            $newRegime = (string) ($entrySnap['regime'] ?? 'UNKNOWN');
+            $bayesianProb = (float) ($mathEvidence['bayesian_posterior']['posterior_mean'] ?? $confidenceScore);
+            $newMemoryKey = sprintf(
+                'trade:%d:%d:%d:%s',
+                (int) ($trade->portfolio_id ?? 0),
+                (int) ($trade->strategy_id ?? 0),
+                (int) ($trade->instrument_id ?? 0),
+                $newRegime
+            );
+
+            if (! isset($byMode[$dataMode])) {
+                $byMode[$dataMode] = [
+                    'trades' => 0,
+                    'wins' => 0,
+                    'losses' => 0,
+                    'resolved_categories' => [],
+                    'unknown_or_insufficient' => 0,
+                    'memory_keys' => [],
+                ];
+            }
+            $byMode[$dataMode]['trades']++;
+            if ($netPnl > 0.0) {
+                $byMode[$dataMode]['wins']++;
+            } else {
+                $byMode[$dataMode]['losses']++;
+            }
+            $byMode[$dataMode]['resolved_categories'][$decisionQualityCategory] = ($byMode[$dataMode]['resolved_categories'][$decisionQualityCategory] ?? 0) + 1;
             if ($decisionQualityCategory === 'UNKNOWN') {
+                $byMode[$dataMode]['unknown_or_insufficient']++;
+            }
+            $byMode[$dataMode]['memory_keys'][$dataMode.'|'.$newMemoryKey] = true;
+
+            $simulatedMemoryBuckets[$dataMode.'|'.$newMemoryKey][] = $netPnl;
+
+            $items[] = [
+                'trade_id' => $trade->id,
+                'investigation_id' => $investigation->id,
+                'symbol' => $trade->instrument->symbol,
+                'data_mode' => $dataMode,
+                'net_pnl' => round($netPnl, 2),
+                'before_status' => $investigation->status,
+                'after_status' => $invStatus,
+                'before_category' => $currentCategory,
+                'after_category' => $decisionQualityCategory,
+                'before_regime' => $investigation->entry_regime,
+                'after_regime' => $newRegime,
+                'candles_analyzed' => (int) ($entrySnap['candles_analyzed'] ?? 0),
+                'bayesian_posterior_prob' => $bayesianProb,
+                'memory_key' => $newMemoryKey,
+            ];
+
+            if ($dryRun) {
                 continue;
             }
 
-            $investigation->forceFill([
-                'status' => $invStatus,
-                'entry_indicators_json' => $entrySnap,
-                'exit_indicators_json' => $exitSnap,
-                'entry_regime' => $entrySnap['regime'] ?? 'UNKNOWN',
-                'exit_regime' => $exitSnap['regime'] ?? 'UNKNOWN',
-                'primary_classification' => $primaryClassification,
-                'decision_quality_category' => $decisionQualityCategory,
-                'bayesian_posterior_prob' => (float) ($mathEvidence['bayesian_posterior']['posterior_mean'] ?? $confidenceScore),
-                'math_evidence_json' => $mathEvidence,
-                'confidence_score' => $confidenceScore,
-                'reassessed_at' => \Carbon\Carbon::now('UTC'),
-            ])->save();
+            DB::transaction(function () use (
+                $investigation,
+                $trade,
+                $invStatus,
+                $entrySnap,
+                $exitSnap,
+                $newRegime,
+                $primaryClassification,
+                $decisionQualityCategory,
+                $bayesianProb,
+                $mathEvidence,
+                $confidenceScore,
+            ): void {
+                $investigation->forceFill([
+                    'status' => $invStatus,
+                    'entry_indicators_json' => $entrySnap,
+                    'exit_indicators_json' => $exitSnap,
+                    'entry_regime' => $newRegime,
+                    'exit_regime' => $exitSnap['regime'] ?? 'UNKNOWN',
+                    'primary_classification' => $primaryClassification,
+                    'decision_quality_category' => $decisionQualityCategory,
+                    'bayesian_posterior_prob' => $bayesianProb,
+                    'math_evidence_json' => $mathEvidence,
+                    'confidence_score' => $confidenceScore,
+                    'reassessed_at' => \Carbon\Carbon::now('UTC'),
+                ])->save();
 
-            if ($investigation->errorReport !== null) {
-                $this->memoryService->recordTradeMemory($trade, $investigation, $investigation->errorReport);
-            }
+                $report = $investigation->errorReport;
+                if ($report === null) {
+                    $report = TradeErrorReport::query()->where('trade_id', $trade->id)->first();
+                }
 
-            $reassessed++;
+                if ($report !== null) {
+                    $this->memoryService->recordTradeMemory($trade, $investigation->fresh(), $report);
+                }
+            });
+
+            $updated++;
         }
 
-        return $reassessed;
+        foreach ($byMode as $mode => $modeStats) {
+            $byMode[$mode]['unique_memory_keys'] = count($modeStats['memory_keys']);
+            unset($byMode[$mode]['memory_keys']);
+        }
+
+        $memoriesAfter = $dryRun
+            ? max($memoriesBefore, count($simulatedMemoryBuckets))
+            : \App\Models\LearningMemory::query()->count();
+
+        return [
+            'dry_run' => $dryRun,
+            'scanned_investigations' => $investigations->count(),
+            'eligible_for_backfill' => $eligible,
+            'updated_investigations' => $updated,
+            'uninvestigated_trades_found' => $uninvestigatedCount,
+            'memories_before_count' => $memoriesBefore,
+            'memories_after_count' => $memoriesAfter,
+            'by_mode' => $byMode,
+            'items' => $items,
+        ];
     }
 
     /**
@@ -1375,13 +1550,15 @@ class PostTradeInvestigationService
         float $slippageEstimate,
     ): array {
         $dataMode = strtoupper((string) ($trade->data_mode ?: ($trade->portfolio?->data_mode ?: 'DEMO')));
-        $timeframe = (string) ($entrySnap['timeframe'] ?? '15m');
-        $entryTime = ($trade->entered_at ?? $trade->exited_at ?? \Carbon\Carbon::now('UTC'))->copy()->setTimezone('Asia/Kolkata');
+        $timeframe = (string) ($entrySnap['timeframe'] ?? ($trade->trading_style === TradingStyle::Intraday ? '15m' : '1d'));
+        $entryTimeIst = $this->calendarService->utcToCandleQueryString(
+            $this->calendarService->toCanonicalUtc($trade->entered_at ?? $trade->exited_at ?? \Carbon\Carbon::now('UTC'))
+        );
 
         $candlesQuery = \App\Models\MarketCandle::query()
             ->where('instrument_id', $trade->instrument_id)
             ->where('timeframe', $timeframe)
-            ->where('candle_time', '<=', $entryTime->toDateTimeString())
+            ->where('candle_time', '<=', $entryTimeIst)
             ->orderByDesc('candle_time')
             ->limit(60);
 
