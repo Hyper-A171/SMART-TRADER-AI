@@ -103,13 +103,22 @@ class MarketDataIngestionService
                             continue;
                         }
 
+                        $tick = (float) ($item['tick_size'] ?? 0);
+                        if (! in_array($tick, Instrument::EQUITY_TICKS, true)) {
+                            continue;
+                        }
+                        $history = $existing?->tick_history ?? [];
+                        if ($connection->provider_code === 'upstox' && (! $history || (float) end($history) !== $tick)) {
+                            $history[$now->copy()->setTimezone('Asia/Kolkata')->format('Y-m-d H:i:s')] = $tick;
+                        }
                         if ($existing !== null) {
                             $existing->update([
                                 'provider_code' => $connection->provider_code,
                                 'provider_instrument_id' => $item['provider_instrument_id'],
                                 'isin' => $item['isin'] ?: $existing->isin,
                                 'instrument_type' => $item['instrument_type'] ?? 'EQ',
-                                'tick_size' => $item['tick_size'] ?? $existing->tick_size,
+                                'tick_size' => $tick,
+                                'tick_history' => $history,
                                 'lot_size' => $item['lot_size'] ?? $existing->lot_size,
                                 'last_synced_at' => $now,
                             ]);
@@ -125,7 +134,8 @@ class MarketDataIngestionService
                                 'series' => 'EQ',
                                 'instrument_type' => $item['instrument_type'] ?? 'EQ',
                                 'lot_size' => max(1, (int) ($item['lot_size'] ?? 1)),
-                                'tick_size' => max(0.01, (float) ($item['tick_size'] ?? 0.05)),
+                                'tick_size' => $tick,
+                                'tick_history' => $history,
                                 'is_watchlist' => false,
                                 'is_active' => true,
                                 'is_demo_data' => false,

@@ -20,6 +20,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
     'sector',
     'lot_size',
     'tick_size',
+    'tick_history',
     'last_price',
     'previous_close',
     'is_watchlist',
@@ -33,6 +34,30 @@ class Instrument extends Model
 {
     use HasFactory;
 
+    public const EQUITY_TICKS = [0.01, 0.05, 0.10, 0.50, 1.0, 5.0];
+
+    public function executionTickSize(?string $candleTimeIst = null): float
+    {
+        $history = $this->tick_history ?? [];
+        if ($candleTimeIst !== null) {
+            foreach (array_reverse($history, true) as $observedAt => $observedTick) {
+                if ($observedAt <= $candleTimeIst) {
+                    return (float) $observedTick;
+                }
+            }
+        }
+        $tick = $this->tick_size;
+        if ($tick === null && $this->exists && ! array_key_exists('tick_size', $this->getAttributes())) {
+            $tick = $this->fresh()?->tick_size;
+        }
+
+        if ((float) $tick >= 1 && (! $history || (float) end($history) !== (float) $tick)) {
+            throw new \InvalidArgumentException('Ambiguous legacy tick size. Refresh the instrument master before execution.');
+        }
+
+        return (float) $tick;
+    }
+
     /**
      * @return array<string, string>
      */
@@ -41,6 +66,7 @@ class Instrument extends Model
         return [
             'lot_size' => 'integer',
             'tick_size' => 'decimal:4',
+            'tick_history' => 'array',
             'last_price' => 'decimal:4',
             'previous_close' => 'decimal:4',
             'is_watchlist' => 'boolean',

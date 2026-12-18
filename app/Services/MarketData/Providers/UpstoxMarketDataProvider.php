@@ -454,6 +454,18 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
             return;
         }
 
+        $rawTick = $row['tick_size'] ?? null;
+        if (! is_numeric($rawTick)) {
+            return;
+        }
+        $tick = (float) $rawTick;
+        if ($tick >= 1.0) {
+            $tick /= 100;
+        }
+        if (! in_array($tick, \App\Models\Instrument::EQUITY_TICKS, true)) {
+            return;
+        }
+
         $normalized[] = [
             'exchange' => 'NSE',
             'symbol' => $symbol,
@@ -461,7 +473,7 @@ class UpstoxMarketDataProvider implements MarketDataProviderInterface
             'provider_instrument_id' => $key,
             'isin' => isset($row['isin']) ? trim((string) $row['isin']) : null,
             'instrument_type' => 'EQ',
-            'tick_size' => max(0.01, (float) ($row['tick_size'] ?? 0.05)),
+            'tick_size' => $tick,
             'lot_size' => max(1, (int) ($row['lot_size'] ?? 1)),
             'is_active' => true,
         ];

@@ -254,6 +254,7 @@ class RiskManagementService
             referencePrice: $referencePrice,
             limitPrice: $limitPrice,
             stopLossPrice: (float) $stopLossPrice,
+            tickSize: $tickSize,
         );
 
         $expectedEntry = $orderRisk['expected_entry_price'];
@@ -312,6 +313,7 @@ class RiskManagementService
                 orderType: OrderType::Market,
                 marketPrice: (float) $stopLossPrice,
                 quantity: $totalQty,
+                tickSize: $tickSize,
             );
             $combinedSlExitPrice = $combinedSlExitSim['executed_price'];
             $combinedExitCharges = $this->chargesService->calculateCharges(
@@ -447,6 +449,7 @@ class RiskManagementService
         float $maxAggregateRiskPct,
         float $otherEntryToSlRisk = 0.0,
         float $otherCurrentToSlDownside = 0.0,
+        ?float $tickSize = null,
     ): array {
         if ($referencePrice <= 0.0 || $stopLossPrice <= 0.0 || $stopLossPrice >= $referencePrice) {
             return [
@@ -498,6 +501,7 @@ class RiskManagementService
                 maxAggregateRiskPct: $maxAggregateRiskPct,
                 otherEntryToSlRisk: $otherEntryToSlRisk,
                 otherCurrentToSlDownside: $otherCurrentToSlDownside,
+                tickSize: $tickSize,
             );
 
             if (! $eval['passed']) {
@@ -552,6 +556,7 @@ class RiskManagementService
 
         return $this->calculateSafeQuantityFromState(
             lotSize: max(1, (int) $instrument->lot_size),
+            tickSize: $instrument->executionTickSize(),
             style: $style,
             orderType: $orderType,
             referencePrice: $referencePrice,
@@ -683,6 +688,7 @@ class RiskManagementService
 
         if ($side === OrderSide::Buy) {
             return $this->validateBuyOrder(
+                instrument: $instrument,
                 portfolio: $portfolio,
                 orderType: $orderType,
                 style: $style,
@@ -717,6 +723,7 @@ class RiskManagementService
      * @return array{passed: bool, reason: ?string, snapshot: array<string, mixed>}
      */
     private function validateBuyOrder(
+        Instrument $instrument,
         PaperPortfolio $portfolio,
         OrderType $orderType,
         TradingStyle $style,
@@ -768,6 +775,7 @@ class RiskManagementService
             otherEntryToSlRisk: $otherExposure['entry_to_sl_risk'],
             otherCurrentToSlDownside: $otherExposure['current_to_sl_downside'],
             existingPositionState: $existingPositionState,
+            tickSize: $instrument->executionTickSize(),
         );
 
         return [
@@ -789,6 +797,7 @@ class RiskManagementService
         ?int $excludeOrderId = null,
     ): array {
         $openPositions = PaperPosition::query()
+            ->with('instrument')
             ->where('portfolio_id', $portfolio->id)
             ->where('status', PositionStatus::Open->value)
             ->when($excludePositionId !== null, fn ($q) => $q->where('id', '!=', $excludePositionId))
@@ -811,6 +820,7 @@ class RiskManagementService
                 orderType: OrderType::Market,
                 marketPrice: $slPrice,
                 quantity: $pos->quantity,
+                tickSize: $pos->instrument->executionTickSize(),
             );
             $slExitPrice = $slExitSim['executed_price'];
             $exitCharges = $this->chargesService->calculateCharges(
@@ -845,6 +855,7 @@ class RiskManagementService
 
         // Account for pending OPEN BUY limit orders with reserved cash and stop-losses.
         $openBuyLimits = PaperOrder::query()
+            ->with('instrument')
             ->where('portfolio_id', $portfolio->id)
             ->where('status', OrderStatus::Open->value)
             ->where('side', OrderSide::Buy->value)
@@ -869,6 +880,7 @@ class RiskManagementService
                 referencePrice: (float) $limitOrder->limit_price,
                 limitPrice: (float) $limitOrder->limit_price,
                 stopLossPrice: (float) $limitOrder->stop_loss_price,
+                tickSize: $limitOrder->instrument->executionTickSize(),
             );
 
             $entryToSlTotal = DecimalMath::add($entryToSlTotal, $limitRisk['planned_trade_risk']);

@@ -222,14 +222,15 @@ class PhaseP25FinalVerificationTest extends TestCase
 
             // Construct a realistic >8,000-record mixed NSE_FO / BSE_EQ / NSE_EQ gzip stream
             $chunks = ['['];
-            $chunks[] = json_encode(['segment' => 'NSE_EQ', 'instrument_type' => 'EQ', 'trading_symbol' => 'BANKBARODA', 'name' => 'Bank of Baroda', 'instrument_key' => 'NSE_EQ|INE028A01039', 'isin' => 'INE028A01039', 'tick_size' => 0.05, 'lot_size' => 1]);
-            $chunks[] = ','.json_encode(['segment' => 'NSE_EQ', 'instrument_type' => 'EQ', 'trading_symbol' => 'SBIN', 'name' => 'State Bank of India', 'instrument_key' => 'NSE_EQ|INE062A01020', 'isin' => 'INE062A01020', 'tick_size' => 0.05, 'lot_size' => 1]);
+            $chunks[] = json_encode(['segment' => 'NSE_EQ', 'instrument_type' => 'EQ', 'trading_symbol' => 'BANKBARODA', 'name' => 'Bank of Baroda', 'instrument_key' => 'NSE_EQ|INE028A01039', 'isin' => 'INE028A01039', 'tick_size' => 5, 'lot_size' => 1]);
+            $chunks[] = ','.json_encode(['segment' => 'NSE_EQ', 'instrument_type' => 'EQ', 'trading_symbol' => 'SBIN', 'name' => 'State Bank of India', 'instrument_key' => 'NSE_EQ|INE062A01020', 'isin' => 'INE062A01020', 'tick_size' => 5, 'lot_size' => 1]);
             for ($i = 0; $i < 8000; $i++) {
                 $seg = $i % 3 === 0 ? 'NSE_FO' : ($i % 3 === 1 ? 'BSE_EQ' : 'NSE_EQ');
                 $type = $seg === 'NSE_FO' ? 'FUT' : 'EQ';
                 $chunks[] = ','.json_encode([
                     'segment' => $seg,
                     'instrument_type' => $type,
+                    'tick_size' => 1,
                     'trading_symbol' => 'TESTSYM'.$i,
                     'name' => 'Synthetic Instrument Name '.$i,
                     'instrument_key' => $seg.'|INE000A'.$i,
@@ -258,6 +259,7 @@ class PhaseP25FinalVerificationTest extends TestCase
 
             $this->assertSame('OK', $run->status);
             $this->assertGreaterThan(2600, $run->records_fetched);
+            $this->assertSame(0.05, (float) Instrument::query()->where('symbol', 'BANKBARODA')->value('tick_size'));
             $this->assertSame(2, $run->records_upserted);
             $this->assertSame('NSE_EQ|INE028A01039', Instrument::query()->where('symbol', 'BANKBARODA')->value('provider_instrument_id'));
             $this->assertSame('NSE_EQ|INE062A01020', Instrument::query()->where('symbol', 'SBIN')->value('provider_instrument_id'));

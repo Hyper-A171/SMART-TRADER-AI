@@ -60,6 +60,16 @@ class MarketPredictionService
         $minCandles = max(25, (int) config('trading.learning.predictive.min_candles', 35));
 
         $candles = $candlesOverride ?? $this->loadPointInTimeCandles($instrument, $timeframe, $onlyDemo, $asOf, 180);
+        if ($candlesOverride !== null && $asOf !== null) {
+            $cutoff = $this->calendarService->utcToCandleQueryString($this->calendarService->toCanonicalUtc($asOf));
+            $candles = array_values(array_filter($candles, static function (array $candle) use ($cutoff): bool {
+                $time = $candle['candle_time'] ?? null;
+
+                return is_string($time)
+                    && preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/D', $time) === 1
+                    && $time <= $cutoff;
+            }));
+        }
         $candleCount = count($candles);
 
         if ($candleCount < $minCandles) {
@@ -76,7 +86,9 @@ class MarketPredictionService
                 'market_regime' => 'INSUFFICIENT_HISTORY',
                 'direction_label' => 'SIDEWAYS',
                 'predicted_action' => 'HOLD',
-                'entry_reference_price' => $candleCount > 0 ? (float) ($candles[$candleCount - 1]['close'] ?? 0.0) : (float) ($instrument->last_price ?? 0.0),
+                'entry_reference_price' => $candleCount > 0
+                    ? (float) ($candles[$candleCount - 1]['close'] ?? 0.0)
+                    : ($asOf === null ? (float) ($instrument->last_price ?? 0.0) : 0.0),
                 'stop_loss_price' => $stopLossPrice,
                 'target_price' => $targetPrice,
                 'prob_bullish' => 0.3333,
@@ -223,10 +235,13 @@ class MarketPredictionService
             : null;
 
         // Combine logistic log-odds + conditional historical frequency.
-        $empWeight = min(0.55, $empirical['regime_samples'] / 60.0);
-        $rawBull = ((1.0 - $empWeight) * $logisticBull) + ($empWeight * $empirical['cond_bullish']);
-        $rawBear = ((1.0 - $empWeight) * $logisticBear) + ($empWeight * $empirical['cond_bearish']);
-        $sidewaysAnchor = max(0.10, ($curAdx < 18.0 ? 0.42 : 0.22) * ($empirical['cond_sideways'] + 0.35));
+        $samples = $empirical['total_samples'];
+        $empWeight = $samples / ($samples + 20.0);
+        $sidePrior = $curAdx < 18.0 ? 0.42 : 0.22;
+        $trendWeight = (1.0 - $empWeight) * (1.0 - $sidePrior) / max(1e-6, $logisticBull + $logisticBear);
+        $rawBull = $trendWeight * $logisticBull + $empWeight * $empirical['cond_bullish'];
+        $rawBear = $trendWeight * $logisticBear + $empWeight * $empirical['cond_bearish'];
+        $sidewaysAnchor = (1.0 - $empWeight) * $sidePrior + $empWeight * $empirical['cond_sideways'];
 
         $probSum = max(1e-6, $rawBull + $rawBear + $sidewaysAnchor);
         $probBullish = round($rawBull / $probSum, 4);
@@ -274,8 +289,8 @@ class MarketPredictionService
         $estQty = max(1, (int) floor(min($riskBudget / $riskPerShare, $capital / $lastClose)));
 
         $style = ($strategy?->trading_style ?? ($timeframe === '1d' ? TradingStyle::Swing : TradingStyle::Intraday));
-        $buyExec = $this->chargesService->simulateExecutionPrice(OrderSide::Buy, OrderType::Market, $lastClose, $estQty, null, (float) ($instrument->tick_size ?? 0.05));
-        $sellWinExec = $this->chargesService->simulateExecutionPrice(OrderSide::Sell, OrderType::Market, $effTarget, $estQty, null, (float) ($instrument->tick_size ?? 0.05));
+        $buyExec = $this->chargesService->simulateExecutionPrice(OrderSide::Buy, OrderType::Market, $lastClose, $estQty, null, $instrument->executionTickSize());
+        $sellWinExec = $this->chargesService->simulateExecutionPrice(OrderSide::Sell, OrderType::Market, $effTarget, $estQty, null, $instrument->executionTickSize());
 
         $buyCharges = $this->chargesService->calculateCharges(OrderSide::Buy, $style, $buyExec['executed_price'], $estQty);
         $sellCharges = $this->chargesService->calculateCharges(OrderSide::Sell, $style, $sellWinExec['executed_price'], $estQty);
@@ -423,6 +438,7 @@ class MarketPredictionService
         $horizonMinutes = match ($horizonCode) {
             '1d' => 1440,
             '1h' => 60,
+            '15m' => 15,
             default => 15 * max(1, (int) ($forecast['horizon_bars'] ?? 1)),
         };
         $evaluateAfterUtc = $candleTimeUtc->copy()->addMinutes($horizonMinutes);
@@ -524,12 +540,13 @@ class MarketPredictionService
                 ->where('is_demo', $onlyDemo)
                 ->when(! $onlyDemo, fn ($q) => $q->where('is_completed', true))
                 ->where('candle_time', '>', $anchorIstStr)
+                ->where('candle_time', '<=', $this->calendarService->utcToCandleQueryString($nowUtc))
                 ->orderBy('candle_time')
                 ->limit(max(1, (int) $pred->horizon_bars))
                 ->get();
 
             if ($futureCandles->count() < (int) $pred->horizon_bars) {
-                if ($nowUtc->diffInDays($anchorUtc) >= 7) {
+                if ($anchorUtc->copy()->addDays(7)->lte($nowUtc)) {
                     $pred->update([
                         'status' => 'EXPIRED',
                         'actual_outcome' => 'INSUFFICIENT_FUTURE_CANDLES',
@@ -747,10 +764,8 @@ class MarketPredictionService
             ->where('is_demo', $onlyDemo)
             ->when(! $onlyDemo, fn ($q) => $q->where('is_completed', true));
 
-        if ($asOf !== null) {
-            $asOfIstStr = $this->calendarService->utcToCandleQueryString($this->calendarService->toCanonicalUtc($asOf));
-            $query->where('candle_time', '<=', $asOfIstStr);
-        }
+        $cutoff = $this->calendarService->toCanonicalUtc($asOf ?? Carbon::now('UTC'));
+        $query->where('candle_time', '<=', $this->calendarService->utcToCandleQueryString($cutoff));
 
         return $query
             ->orderByDesc('candle_time')
@@ -774,8 +789,17 @@ class MarketPredictionService
         $tf = strtolower(trim($timeframe));
         $h = strtolower(trim($horizonCode));
 
+        if ($h === '15m' && $tf === '5m') {
+            return 3;
+        }
+
         if ($h === '1d') {
-            return $tf === '1d' ? 1 : ($tf === '1h' ? 7 : 25);
+            return match ($tf) {
+                '1d' => 1,
+                '1h' => 7,
+                '5m' => 75,
+                default => 25,
+            };
         }
         if ($h === '1h') {
             return match ($tf) {
@@ -855,7 +879,7 @@ class MarketPredictionService
         for ($i = $start; $i <= $end; $i++) {
             $entry = max(0.05, $closes[$i]);
             $exit = $closes[$i + $horizonBars];
-            $retPct = (($exit - $entry) / $entry) * 100.0;
+            $retPct = round((($exit - $entry) / $entry) * 100.0, 4);
             $horizonReturns[] = $retPct;
 
             $barRegime = $this->classifyRegime(

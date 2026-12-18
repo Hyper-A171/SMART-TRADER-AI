@@ -194,6 +194,49 @@ class PredictiveIntelligenceTest extends TestCase
         $this->assertSame(1, LearningMemory::query()->where('data_mode', 'DEMO')->count());
     }
 
+    public function test_prediction_cutoff_excludes_future_and_undated_override_prices(): void
+    {
+        $forecast = app(MarketPredictionService::class)->predictForInstrument(
+            instrument: $this->liveInstrument,
+            candlesOverride: [
+                ['close' => 999],
+                ['candle_time' => '2026-12-01 09:30:00', 'close' => 101],
+                ['candle_time' => '2026-12-01 09:45:00', 'close' => 555],
+            ],
+            asOf: Carbon::parse('2026-12-01 04:00:00', 'UTC'),
+        );
+
+        $this->assertSame(1, $forecast['candles_analyzed']);
+        $this->assertSame(101.0, $forecast['entry_reference_price']);
+        $this->assertFalse($forecast['is_tradeable']);
+    }
+
+    public function test_fifteen_minute_prediction_uses_three_five_minute_bars(): void
+    {
+        $service = app(MarketPredictionService::class);
+        $forecast = $service->predictForInstrument($this->liveInstrument, '5m', candlesOverride: []);
+        $this->assertSame(3, $forecast['horizon_bars']);
+    }
+
+    public function test_quiet_history_supports_sideways_and_late_candles_cannot_resolve_an_expired_prediction(): void
+    {
+        $start = Carbon::parse('2026-12-01 09:15:00', 'Asia/Kolkata');
+        $this->seedCandles($this->liveInstrument, '15m', 60, false, $start);
+        MarketCandle::query()->where('instrument_id', $this->liveInstrument->id)
+            ->update(['open' => 100, 'high' => 100.05, 'low' => 99.95, 'close' => 100]);
+        $anchor = $start->copy()->addMinutes(59 * 15);
+        $service = app(MarketPredictionService::class);
+        $forecast = $service->predictForInstrument($this->liveInstrument, '15m', $this->livePortfolio, $this->strategy, asOf: $anchor);
+        $this->assertSame('SIDEWAYS', $forecast['direction_label']);
+        $prediction = $service->recordPrediction($forecast, $this->liveInstrument, $this->livePortfolio, $this->strategy, null, null, false, true, $anchor->copy()->utc());
+
+        $this->seedCandles($this->liveInstrument, '15m', 1, false, $anchor->copy()->addDays(8));
+        $service->resolvePendingPredictions($anchor->copy()->addHour()->utc());
+        $this->assertSame('PENDING', $prediction->refresh()->status);
+        $service->resolvePendingPredictions($anchor->copy()->addDays(7)->utc());
+        $this->assertSame('EXPIRED', $prediction->refresh()->status);
+    }
+
     public function test_market_prediction_multi_horizon_and_pre_outcome_resolution_update_memory(): void
     {
         $start = Carbon::parse('2026-12-01 09:15:00', 'Asia/Kolkata');

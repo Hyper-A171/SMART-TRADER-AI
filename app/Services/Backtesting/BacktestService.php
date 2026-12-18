@@ -249,6 +249,8 @@ class BacktestService
             'timeframe' => $timeframe,
             'effective_trading_style' => $style->value,
             'execution_model' => 'NEXT_BAR_OPEN_CAUSAL',
+            'tick_history_start_ist' => array_key_first($instrument->tick_history ?? []),
+            'uses_unverified_historical_tick' => ! $instrument->tick_history || $candles[$evalStartIdx]['candle_time'] < array_key_first($instrument->tick_history),
             'period_start' => $candles[$evalStartIdx]['candle_time'],
             'period_end' => $candles[$loopEnd - 1]['candle_time'],
             'is_out_of_sample' => $outOfSampleOnly,
@@ -260,6 +262,7 @@ class BacktestService
 
         for ($i = $evalStartIdx; $i < $loopEnd; $i++) {
             $bar = $candles[$i];
+            $barTick = $instrument->executionTickSize($bar['candle_time']);
             $barDay = substr($bar['candle_time'], 0, 10);
             $barTimeHi = substr($bar['candle_time'], 11, 5);
             $diagnostics['candles_evaluated']++;
@@ -282,7 +285,8 @@ class BacktestService
                     OrderSide::Sell,
                     OrderType::Market,
                     $exitRefPrice,
-                    $openPos['qty']
+                    $openPos['qty'],
+                    tickSize: $barTick,
                 )['executed_price'];
 
                 $sellCharges = $this->chargesService->calculateCharges(OrderSide::Sell, $style, $exitPrice, $openPos['qty']);
@@ -307,6 +311,11 @@ class BacktestService
                 $openPos = null;
             } elseif ($openPos === null && $pendingEntry !== null) {
                 $sig = $pendingEntry;
+                foreach (['stop_loss_price', 'target_price'] as $level) {
+                    if (isset($sig[$level]) && $sig[$level] > 0) {
+                        $sig[$level] = $this->chargesService->alignToTick((float) $sig[$level], $barTick, OrderSide::Sell);
+                    }
+                }
                 $pendingEntry = null;
 
                 if ($isIntradayClockEnforced && $barTimeHi >= $entryCutoffTime && $barTimeHi <= '15:35') {
@@ -317,6 +326,7 @@ class BacktestService
                 } else {
                     $sizing = $this->riskService->calculateSafeQuantityFromState(
                         lotSize: max(1, (int) $instrument->lot_size),
+                        tickSize: $barTick,
                         style: $style,
                         orderType: OrderType::Market,
                         referencePrice: (float) $bar['open'],
@@ -369,7 +379,8 @@ class BacktestService
                         OrderSide::Sell,
                         OrderType::Market,
                         $bar['open'],
-                        $openPos['qty']
+                        $openPos['qty'],
+                        tickSize: $barTick,
                     )['executed_price'];
                     $exitReason = 'INTRADAY_SQUAREOFF';
                 } elseif ($bar['low'] <= $openPos['stop_loss']) {
@@ -379,18 +390,23 @@ class BacktestService
                         OrderSide::Sell,
                         OrderType::Market,
                         $slTriggerRef,
-                        $openPos['qty']
+                        $openPos['qty'],
+                        tickSize: $barTick,
                     )['executed_price'];
                     $exitReason = 'STOP_LOSS';
                 } elseif ($openPos['target'] !== null && $bar['high'] >= $openPos['target']) {
-                    $exitPrice = $openPos['target'];
+                    $exitPrice = $this->chargesService->simulateExecutionPrice(
+                        OrderSide::Sell, OrderType::Market, $openPos['target'], $openPos['qty'],
+                        tickSize: $barTick,
+                    )['executed_price'];
                     $exitReason = 'TARGET';
                 } elseif ($isIntradayClockEnforced && $barTimeHi >= $squareOffTime && $barTimeHi <= '15:35') {
                     $exitPrice = $this->chargesService->simulateExecutionPrice(
                         OrderSide::Sell,
                         OrderType::Market,
                         $bar['close'],
-                        $openPos['qty']
+                        $openPos['qty'],
+                        tickSize: $barTick,
                     )['executed_price'];
                     $exitReason = 'INTRADAY_SQUAREOFF';
                 } elseif ($i === $loopEnd - 1) {
@@ -398,7 +414,8 @@ class BacktestService
                         OrderSide::Sell,
                         OrderType::Market,
                         $bar['close'],
-                        $openPos['qty']
+                        $openPos['qty'],
+                        tickSize: $barTick,
                     )['executed_price'];
                     $exitReason = 'END_OF_BACKTEST';
                 } else {
@@ -414,7 +431,7 @@ class BacktestService
                         OrderSide::Sell,
                         $style,
                         $exitPrice,
-                        $openPos['qty']
+                        $openPos['qty'],
                     );
 
                     $grossPnl = DecimalMath::mul(DecimalMath::sub($exitPrice, $openPos['entry_price']), $openPos['qty']);

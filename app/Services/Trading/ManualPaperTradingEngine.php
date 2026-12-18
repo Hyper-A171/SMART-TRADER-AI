@@ -179,6 +179,16 @@ class ManualPaperTradingEngine
                     throw new PaperOrderRejectedException('MARKET_CLOSED');
                 }
 
+                $tick = $instrument->executionTickSize();
+                if ($limitPrice !== null && $limitPrice > 0) {
+                    $limitPrice = $this->chargesService->alignToTick($limitPrice, $tick, $side);
+                }
+                if ($stopLossPrice !== null && $stopLossPrice > 0) {
+                    $stopLossPrice = $this->chargesService->alignToTick($stopLossPrice, $tick, OrderSide::Sell);
+                }
+                if ($targetPrice !== null && $targetPrice > 0) {
+                    $targetPrice = $this->chargesService->alignToTick($targetPrice, $tick, OrderSide::Sell);
+                }
                 $marketPrice = $replayExecutionPriceOverride !== null
                     ? round($replayExecutionPriceOverride, 4)
                     : $this->portfolioService->resolveMarketPrice($instrument, $lockedPortfolio->user_id, $lockedPortfolio);
@@ -206,13 +216,16 @@ class ManualPaperTradingEngine
                     }
                 }
 
+                if ($portfolioDataMode === 'LIVE_MARKET_PAPER' && $marketPrice <= 0) {
+                    throw new PaperOrderRejectedException('Fresh market quote unavailable. Paper order rejected.');
+                }
                 $execSim = $this->chargesService->simulateExecutionPrice(
                     side: $side,
                     orderType: $orderType,
                     marketPrice: $marketPrice,
                     quantity: max(1, $quantity),
                     limitPrice: $limitPrice,
-                    tickSize: (float) ($instrument->tick_size ?? config('trading.default_tick_size', 0.05)),
+                    tickSize: $tick,
                     applyMarketableLimitSlippage: true,
                 );
 
@@ -503,8 +516,8 @@ class ManualPaperTradingEngine
                 throw new InvalidArgumentException('Market price unavailable for limit fill.');
             }
 
-            $limitPrice = (float) $lockedOrder->limit_price;
             $side = $lockedOrder->side;
+            $limitPrice = $this->chargesService->alignToTick((float) $lockedOrder->limit_price, $instrument->executionTickSize(), $side);
             $style = $lockedOrder->trading_style;
 
             $canFill = ($side === OrderSide::Buy && $marketPrice <= $limitPrice)
@@ -540,7 +553,7 @@ class ManualPaperTradingEngine
                 marketPrice: $marketPrice,
                 quantity: $execQty,
                 limitPrice: $limitPrice,
-                tickSize: (float) ($instrument->tick_size ?? config('trading.default_tick_size', 0.05)),
+                tickSize: $instrument->executionTickSize(),
                 applyMarketableLimitSlippage: false,
             );
 

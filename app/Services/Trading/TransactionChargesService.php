@@ -8,19 +8,25 @@ use App\Enums\TradingStyle;
 
 class TransactionChargesService
 {
-    public function alignToTick(float $price, ?float $tickSize = null): float
+    public function alignToTick(float $price, ?float $tickSize = null, ?OrderSide $limitSide = null): float
     {
-        $tick = ($tickSize !== null && $tickSize > 0.0)
-            ? $tickSize
-            : (float) config('trading.default_tick_size', 0.05);
-
-        if ($tick <= 0.0) {
-            return round(max(0.01, $price), 4);
+        if (! in_array($tickSize, \App\Models\Instrument::EQUITY_TICKS, true) || ! is_finite($price) || $price <= 0) {
+            throw new \InvalidArgumentException('Invalid NSE equity price or tick size. Refresh instrument metadata.');
         }
 
-        $aligned = round($price / $tick) * $tick;
+        $units = (int) round($price * 100000000);
+        $tick = (int) round($tickSize * 100000000);
+        $offset = match ($limitSide) {
+            OrderSide::Buy => 0,
+            OrderSide::Sell => $tick - 1,
+            null => intdiv($tick, 2),
+        };
+        $ticks = intdiv($units + $offset, $tick);
+        if ($ticks < 1 && $limitSide === OrderSide::Buy) {
+            throw new \InvalidArgumentException('BUY limit below one tick.');
+        }
 
-        return round(max($tick, $aligned), 4);
+        return max(1, $ticks) * $tick / 100000000;
     }
 
     /**
@@ -41,6 +47,9 @@ class TransactionChargesService
         $slippageRate = $slippageBps / 10000.0;
 
         if ($orderType === OrderType::Limit && $limitPrice !== null) {
+            if ($tickSize !== null) {
+                $limitPrice = $this->alignToTick($limitPrice, $tickSize, $side);
+            }
             $isMarketable = ($side === OrderSide::Buy && $limitPrice >= $marketPrice)
                 || ($side === OrderSide::Sell && $limitPrice <= $marketPrice);
 
@@ -78,7 +87,7 @@ class TransactionChargesService
 
         $rawExec = $side === OrderSide::Buy
             ? $marketPrice + ($marketPrice * $slippageRate)
-            : max(0.05, $marketPrice - ($marketPrice * $slippageRate));
+            : max($tickSize ?? 0.01, $marketPrice - ($marketPrice * $slippageRate));
         $executedPrice = $tickSize !== null ? $this->alignToTick($rawExec, $tickSize) : round($rawExec, 4);
         $slippagePerUnit = round(abs($executedPrice - $marketPrice), 4);
 
@@ -112,36 +121,36 @@ class TransactionChargesService
         int $quantity,
     ): array {
         $cfg = config('trading.charges');
-        $grossValue = round($executedPrice * $quantity, 4);
+        $grossValue = DecimalMath::mul($executedPrice, $quantity);
 
         if ($style === TradingStyle::Intraday) {
-            $rawBrokerage = $grossValue * (float) ($cfg['intraday_brokerage_pct'] ?? 0.0003);
+            $rawBrokerage = DecimalMath::mul($grossValue, (float) ($cfg['intraday_brokerage_pct'] ?? 0.0003));
             $brokerage = round(min((float) ($cfg['max_brokerage_per_order'] ?? 20.0), $rawBrokerage), 4);
             $stt = $side === OrderSide::Sell
-                ? round($grossValue * (float) ($cfg['intraday_stt_sell_pct'] ?? 0.00025), 4)
+                ? DecimalMath::mul($grossValue, (float) ($cfg['intraday_stt_sell_pct'] ?? 0.00025), 4)
                 : 0.0000;
             $stampDuty = $side === OrderSide::Buy
-                ? round($grossValue * (float) ($cfg['intraday_stamp_buy_pct'] ?? 0.00003), 4)
+                ? DecimalMath::mul($grossValue, (float) ($cfg['intraday_stamp_buy_pct'] ?? 0.00003), 4)
                 : 0.0000;
         } else {
-            $rawBrokerage = $grossValue * (float) ($cfg['swing_brokerage_pct'] ?? 0.0);
+            $rawBrokerage = DecimalMath::mul($grossValue, (float) ($cfg['swing_brokerage_pct'] ?? 0.0));
             $brokerage = round(min((float) ($cfg['max_brokerage_per_order'] ?? 20.0), $rawBrokerage), 4);
-            $stt = round($grossValue * (float) ($cfg['swing_stt_pct'] ?? 0.0010), 4);
+            $stt = DecimalMath::mul($grossValue, (float) ($cfg['swing_stt_pct'] ?? 0.0010), 4);
             $stampDuty = $side === OrderSide::Buy
-                ? round($grossValue * (float) ($cfg['swing_stamp_buy_pct'] ?? 0.00015), 4)
+                ? DecimalMath::mul($grossValue, (float) ($cfg['swing_stamp_buy_pct'] ?? 0.00015), 4)
                 : 0.0000;
         }
 
-        $exchangeTxn = round($grossValue * (float) ($cfg['exchange_txn_pct'] ?? 0.0000297), 4);
-        $sebiCharge = round($grossValue * (float) ($cfg['sebi_turnover_pct'] ?? 0.000001), 4);
-        $gst = round(($brokerage + $exchangeTxn + $sebiCharge) * (float) ($cfg['gst_pct'] ?? 0.18), 4);
+        $exchangeTxn = DecimalMath::mul($grossValue, (float) ($cfg['exchange_txn_pct'] ?? 0.0000297), 4);
+        $sebiCharge = DecimalMath::mul($grossValue, (float) ($cfg['sebi_turnover_pct'] ?? 0.000001), 4);
+        $gst = DecimalMath::mul($brokerage + $exchangeTxn + $sebiCharge, (float) ($cfg['gst_pct'] ?? 0.18), 4);
 
         $taxesAndCharges = round($stt + $exchangeTxn + $sebiCharge + $stampDuty + $gst, 4);
         $totalCharges = round($brokerage + $taxesAndCharges, 4);
 
         $netValue = $side === OrderSide::Buy
-            ? round($grossValue + $totalCharges, 4)
-            : round($grossValue - $totalCharges, 4);
+            ? DecimalMath::add($grossValue, $totalCharges)
+            : DecimalMath::sub($grossValue, $totalCharges);
 
         return [
             'gross_value' => $grossValue,

@@ -157,6 +157,72 @@ class MasterRemediationTradingEngineTest extends TestCase
         $this->assertSame(OrderStatus::Filled, $secondBuy->status);
     }
 
+    public function test_reported_one_share_swing_round_trips_preserve_sub_rupee_gains(): void
+    {
+        foreach ([
+            ['NHPC', 0.01, 78.94, 79.28, 78.98, 79.24, 0.0842],
+            ['NTPC', 0.05, 318.05, 319.50, 318.20, 319.35, 0.4415],
+            ['PNB', 0.01, 137.80, 138.27, 137.87, 138.20, 0.0232],
+        ] as [$symbol, $tick, $entry, $exit, $buyFill, $sellFill, $profit]) {
+            $stock = $this->stock->replicate();
+            $stock->fill(['symbol' => $symbol, 'tick_size' => $tick, 'last_price' => $entry])->save();
+            $order = ['instrument_id' => $stock->id, 'order_type' => 'MARKET', 'trading_style' => 'SWING', 'quantity' => 1];
+            $buy = $this->engine->placeOrder($this->portfolio->fresh(), $order + ['side' => 'BUY', 'stop_loss_price' => $entry - 1]);
+            $this->assertSame($buyFill, (float) $buy->executed_price, $symbol);
+            $stock->update(['last_price' => $exit]);
+            $sell = $this->engine->placeOrder($this->portfolio->fresh(), $order + ['side' => 'SELL']);
+            $this->assertSame($sellFill, (float) $sell->executed_price, $symbol);
+            $trade = PaperTrade::query()->where('sell_order_id', $sell->id)->firstOrFail();
+            $this->assertSame($profit, (float) $trade->net_pnl, sprintf('%s charges %s / %s, gross %s', $symbol, $buy->total_charges, $sell->total_charges, $trade->gross_pnl));
+        }
+    }
+
+    public function test_invalid_ticks_never_fall_back_to_a_default(): void
+    {
+        foreach ([null, 0.0, -1.0, 10.0, 0.03] as $tick) {
+            try {
+                app(TransactionChargesService::class)->alignToTick(77.33, $tick);
+                $this->fail('Invalid tick was accepted.');
+            } catch (\InvalidArgumentException $exception) {
+                $this->assertStringContainsString('tick size', $exception->getMessage());
+            }
+        }
+    }
+
+    public function test_tick_history_and_legacy_unit_guard(): void
+    {
+        $this->stock->tick_history = ['2026-01-01 09:00:00' => 0.01, '2026-02-01 09:00:00' => 0.05];
+        $this->assertSame(0.01, $this->stock->executionTickSize('2026-01-28 12:00:00'));
+        $this->assertSame(0.05, $this->stock->executionTickSize('2026-02-01 09:00:00'));
+        $this->stock->tick_size = 5;
+        $this->expectException(\InvalidArgumentException::class);
+        $this->stock->executionTickSize();
+    }
+
+    public function test_tick_boundaries_and_protective_levels(): void
+    {
+        $pricing = app(TransactionChargesService::class);
+        $this->assertSame(150.08, $pricing->alignToTick(150.075, 0.01));
+        $this->assertSame(150.08, $pricing->simulateExecutionPrice(OrderSide::Buy, OrderType::Market, 150, 1, null, 0.01)['executed_price']);
+        foreach ([false, true] as $slippage) {
+            $buy = $pricing->simulateExecutionPrice(OrderSide::Buy, OrderType::Limit, 100.00, 1, 100.03, 0.05, $slippage);
+            $sell = $pricing->simulateExecutionPrice(OrderSide::Sell, OrderType::Limit, 100.05, 1, 100.02, 0.05, $slippage);
+            $this->assertSame(100.0, $buy['executed_price']);
+            $this->assertSame(100.05, $sell['executed_price']);
+        }
+        $order = $this->engine->placeOrder($this->portfolio, [
+            'instrument_id' => $this->stock->id,
+            'side' => 'BUY',
+            'order_type' => 'MARKET',
+            'trading_style' => 'INTRADAY',
+            'quantity' => 1,
+            'stop_loss_price' => 95.03,
+            'target_price' => 105.02,
+        ]);
+        $this->assertSame(95.05, (float) $order->stop_loss_price);
+        $this->assertSame(105.05, (float) $order->target_price);
+    }
+
     public function test_marketable_limit_orders_simulate_bounded_slippage_and_tick_alignment(): void
     {
         $chargesService = app(TransactionChargesService::class);
