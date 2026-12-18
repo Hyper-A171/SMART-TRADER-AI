@@ -1,6 +1,7 @@
 param(
     [switch]$Full,
     [switch]$IncludeVendor,
+    [switch]$ApplyTickFix,
     [switch]$SkipBuild
 )
 
@@ -191,6 +192,10 @@ function Deploy-ViaSsh {
 
     $phpBin = if ([string]::IsNullOrWhiteSpace($Cfg.RemotePhpBin)) { '/opt/alt/php84/usr/bin/php' } else { $Cfg.RemotePhpBin }
     $remoteCmd = "cd $($Cfg.RemotePath) && unzip -oq .deploy_tmp_pkg.zip -d $($Cfg.RemotePath) && rm -f .deploy_tmp_pkg.zip && $phpBin artisan optimize:clear"
+    if ($ApplyTickFix) {
+        $remoteCmd += " && $phpBin artisan migrate --force --path=database/migrations/2026_12_18_000003_add_tick_history_to_instruments.php"
+        $remoteCmd += " && $phpBin artisan trading:verify-ticks --apply && $phpBin artisan trading:verify-ticks && $phpBin artisan queue:restart"
+    }
     & ssh.exe @sshOpts -p $Cfg.SshPort "$($Cfg.SshUser)@$($Cfg.SshHost)" $remoteCmd
     if ($LASTEXITCODE -ne 0) {
         throw "Remote extraction or artisan optimize:clear failed."
@@ -295,6 +300,9 @@ Push-Location $ProjectRoot
 try {
     Assert-PaperTradingSafety -EnvFile $EnvProductionPath
     $cfg = Ensure-ConfigFile
+    if ($ApplyTickFix -and $cfg.Mode -ne 'ssh') {
+        throw 'Tick repair requires SSH to verify the migration and instrument master.'
+    }
 
     Invoke-ViteBuildIfNeeded
 
@@ -306,18 +314,17 @@ try {
         throw "Unsupported deploy Mode '$($cfg.Mode)'. Use 'ssh' or 'ftps'."
     }
 
+    Write-Host "[5/5] Checking live URL: $($cfg.HealthCheckUrl)..." -ForegroundColor Cyan
+    $status = & curl.exe -sS -o NUL -w "%{http_code}" $cfg.HealthCheckUrl
+    Write-Host "      HTTP Status: $status" -ForegroundColor Green
+    if ($LASTEXITCODE -ne 0 -or [int]$status -ge 400 -or [int]$status -lt 200) {
+        throw "Live health check returned HTTP $status."
+    }
     if (Get-Command 'git.exe' -ErrorAction SilentlyContinue) {
         $head = (& git.exe -C $ProjectRoot rev-parse HEAD 2>$null)
         if ($head) {
             Set-Content -Path $LastCommitFile -Value $head.Trim() -NoNewline
         }
-    }
-
-    Write-Host "[5/5] Checking live URL: $($cfg.HealthCheckUrl)..." -ForegroundColor Cyan
-    $status = & curl.exe -sS -o NUL -w "%{http_code}" $cfg.HealthCheckUrl
-    Write-Host "      HTTP Status: $status" -ForegroundColor Green
-    if ([int]$status -ge 500 -or [int]$status -eq 0) {
-        throw "Live health check returned HTTP $status."
     }
 } finally {
     if (Test-Path $TempStage) { Remove-Item $TempStage -Recurse -Force -ErrorAction SilentlyContinue }

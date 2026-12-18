@@ -35,7 +35,7 @@ class LearningMemoryService
         PaperTrade $trade,
         TradeInvestigation $investigation,
         TradeErrorReport $report,
-    ): LearningMemory {
+    ): ?LearningMemory {
         $portfolio = $trade->portfolio;
         $userId = $portfolio?->user_id;
         $ownerScopeId = (int) ($userId ?? 0);
@@ -43,6 +43,11 @@ class LearningMemoryService
         $regime = (string) ($investigation->entry_regime ?: 'UNKNOWN');
         $strategyId = $trade->strategy_id;
         $instrumentId = $trade->instrument_id;
+        $history = $dataMode === 'LIVE_MARKET_PAPER' ? ($trade->instrument?->tick_history ?? []) : [];
+        $verifiedFrom = $history ? Carbon::parse(min(array_keys($history)), 'Asia/Kolkata')->utc() : null;
+        if ($verifiedFrom && (! $trade->entered_at || $trade->entered_at->lt($verifiedFrom))) {
+            return null;
+        }
 
         $memoryType = match ($investigation->decision_quality_category) {
             'SUCCESSFUL_REPEATABLE' => 'SUCCESS_PATTERN',
@@ -61,8 +66,9 @@ class LearningMemoryService
         $trades = PaperTrade::query()
             ->where('portfolio_id', $trade->portfolio_id)
             ->where('data_mode', $dataMode)
-            ->when($strategyId !== null, fn ($q) => $q->where('strategy_id', $strategyId))
-            ->when($instrumentId !== null, fn ($q) => $q->where('instrument_id', $instrumentId))
+            ->where('strategy_id', $strategyId)
+            ->where('instrument_id', $instrumentId)
+            ->when($verifiedFrom, fn ($q) => $q->where('entered_at', '>=', $verifiedFrom))
             ->whereHas('investigation', fn ($q) => $q->where('entry_regime', $regime))
             ->orderBy('id')
             ->get();
@@ -112,6 +118,7 @@ class LearningMemoryService
             'avg_charges' => $avgCharges,
             'evidence_json' => [
                 'latest_trade_id' => $trade->id,
+                'tick_verified_from' => $verifiedFrom?->toDateTimeString(),
                 'latest_root_cause' => $report->root_cause_category,
                 'decision_quality_category' => $investigation->decision_quality_category,
                 'wilson_ci' => $wilson,
@@ -226,6 +233,13 @@ class LearningMemoryService
             ->where('market_regime', $regime)
             ->whereIn('memory_type', ['SUCCESS_PATTERN', 'MISTAKE_PATTERN', 'DECISION_EVIDENCE'])
             ->get();
+
+        if ($dataMode === 'LIVE_MARKET_PAPER' && $instrument->tick_history) {
+            $since = Carbon::parse(min(array_keys($instrument->tick_history)), 'Asia/Kolkata')->utc()->toDateTimeString();
+            $strategyRegimeRows = $strategyRegimeRows->filter(static fn (LearningMemory $row): bool =>
+                (int) $row->instrument_id === (int) $instrument->id && ($row->evidence_json['tick_verified_from'] ?? null) === $since);
+            $exact = $strategyRegimeRows->firstWhere('memory_key', $exactKey);
+        }
 
         $sampleSize = $exact !== null ? (int) $exact->sample_size : (int) $strategyRegimeRows->sum('sample_size');
         $wins = $exact !== null ? (int) $exact->win_count : (int) $strategyRegimeRows->sum('win_count');

@@ -192,6 +192,23 @@ class PredictiveIntelligenceTest extends TestCase
         $this->assertSame(2, LearningMemory::query()->count());
         $this->assertSame(1, LearningMemory::query()->where('data_mode', 'LIVE_MARKET_PAPER')->count());
         $this->assertSame(1, LearningMemory::query()->where('data_mode', 'DEMO')->count());
+        $memory = app(\App\Services\Learning\LearningMemoryService::class);
+        $this->liveInstrument->update(['tick_history' => ['2026-12-18 18:00:00' => 0.05]]);
+        $context = $memory->queryContextMemory($this->livePortfolio, $this->strategy, $this->liveInstrument, $liveInv->entry_regime ?: 'UNKNOWN');
+        $this->assertFalse($context['has_memory']);
+        $this->assertSame(2, LearningMemory::query()->count());
+    }
+
+    public function test_historical_forecast_cannot_use_a_tick_observed_later(): void
+    {
+        $this->liveInstrument->update(['tick_history' => ['2026-12-18 18:00:00' => 0.05]]);
+        $this->seedCandles($this->liveInstrument, '15m', 60, false, Carbon::parse('2026-12-01 09:15:00', 'Asia/Kolkata'));
+        $result = app(MarketPredictionService::class)->predictForInstrument(
+            $this->liveInstrument, asOf: Carbon::parse('2026-12-03 12:00:00', 'Asia/Kolkata'),
+        );
+        $this->assertSame('UNVERIFIED_TICK', $result['rejection_code']);
+        $this->assertFalse($result['is_tradeable']);
+        $this->assertSame('HOLD', $result['predicted_action']);
     }
 
     public function test_prediction_cutoff_excludes_future_and_undated_override_prices(): void

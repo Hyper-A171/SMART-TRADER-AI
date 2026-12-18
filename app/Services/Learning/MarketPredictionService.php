@@ -72,12 +72,21 @@ class MarketPredictionService
         }
         $candleCount = count($candles);
 
-        if ($candleCount < $minCandles) {
+        $tick = null;
+        if ($candleCount >= $minCandles) {
+            try {
+                $tick = $instrument->executionTickSize($asOf !== null ? (string) ($candles[$candleCount - 1]['candle_time'] ?? '') : null);
+            } catch (\InvalidArgumentException) {
+                $tick = null;
+            }
+        }
+        if ($tick === null) {
+            $missingTick = $candleCount >= $minCandles;
             return [
                 'status' => 'INSUFFICIENT_DATA',
                 'insufficient_data' => true,
                 'is_tradeable' => false,
-                'rejection_code' => 'INSUFFICIENT_DATA',
+                'rejection_code' => $missingTick ? 'UNVERIFIED_TICK' : 'INSUFFICIENT_DATA',
                 'data_mode' => $dataMode,
                 'timeframe' => $timeframe,
                 'horizon_code' => $horizonCode,
@@ -112,8 +121,8 @@ class MarketPredictionService
                 'uncertainty_score' => 1.0,
                 'learning_memory_id' => null,
                 'features' => [],
-                'reasoning' => [sprintf('Only %d %s candles available; minimum %d required.', $candleCount, $timeframe, $minCandles)],
-                'explanation' => sprintf('Insufficient historical evidence (%d/%d %s candles) for %s; returning HOLD.', $candleCount, $minCandles, $timeframe, $instrument->symbol),
+                'reasoning' => [$missingTick ? 'No verified tick at forecast time.' : sprintf('Only %d %s candles available; minimum %d required.', $candleCount, $timeframe, $minCandles)],
+                'explanation' => $missingTick ? 'Tick size unavailable for this date. HOLD.' : sprintf('Insufficient historical evidence (%d/%d %s candles) for %s; returning HOLD.', $candleCount, $minCandles, $timeframe, $instrument->symbol),
             ];
         }
 
@@ -203,6 +212,8 @@ class MarketPredictionService
 
         $effSl = $stopLossPrice ?? round(max(0.05, $lastClose - (1.5 * $curAtr)), 2);
         $effTarget = $targetPrice ?? round($lastClose + (3.0 * $curAtr), 2);
+        $effSl = $this->chargesService->alignToTick($effSl, $tick, OrderSide::Sell);
+        $effTarget = $this->chargesService->alignToTick($effTarget, $tick, OrderSide::Sell);
         $riskPerShare = max(0.05, $lastClose - $effSl);
         $rewardPerShare = max(0.05, $effTarget - $lastClose);
 
@@ -222,11 +233,11 @@ class MarketPredictionService
         );
 
         // Query mode-isolated persistent LearningMemory to blend learned experience.
-        $memoryContext = ($portfolio !== null && $strategy !== null)
+        $memoryContext = ($asOf === null && $portfolio !== null && $strategy !== null)
             ? $this->memoryService->queryContextMemory($portfolio, $strategy, $instrument, $regime)
             : ['has_memory' => false, 'sample_size' => 0, 'win_count' => 0, 'loss_count' => 0, 'posterior_win_prob' => 0.5, 'ci_low' => 0.0, 'ci_high' => 1.0, 'expectancy' => 0.0];
 
-        $memoryRecord = ($portfolio !== null && $strategy !== null)
+        $memoryRecord = ($memoryContext['has_memory'] && $portfolio !== null && $strategy !== null)
             ? LearningMemory::query()
                 ->where('owner_scope_id', (int) ($portfolio->user_id ?? 0))
                 ->where('data_mode', $dataMode)
@@ -289,8 +300,8 @@ class MarketPredictionService
         $estQty = max(1, (int) floor(min($riskBudget / $riskPerShare, $capital / $lastClose)));
 
         $style = ($strategy?->trading_style ?? ($timeframe === '1d' ? TradingStyle::Swing : TradingStyle::Intraday));
-        $buyExec = $this->chargesService->simulateExecutionPrice(OrderSide::Buy, OrderType::Market, $lastClose, $estQty, null, $instrument->executionTickSize());
-        $sellWinExec = $this->chargesService->simulateExecutionPrice(OrderSide::Sell, OrderType::Market, $effTarget, $estQty, null, $instrument->executionTickSize());
+        $buyExec = $this->chargesService->simulateExecutionPrice(OrderSide::Buy, OrderType::Market, $lastClose, $estQty, null, $tick);
+        $sellWinExec = $this->chargesService->simulateExecutionPrice(OrderSide::Sell, OrderType::Market, $effTarget, $estQty, null, $tick);
 
         $buyCharges = $this->chargesService->calculateCharges(OrderSide::Buy, $style, $buyExec['executed_price'], $estQty);
         $sellCharges = $this->chargesService->calculateCharges(OrderSide::Sell, $style, $sellWinExec['executed_price'], $estQty);

@@ -1159,7 +1159,7 @@ class ExperimentValidationService
         $predReturns = [];
         $dirCorrect = 0;
 
-        for ($i = $splitIdx; $i < $n - 2; $i++) {
+        for ($i = $splitIdx; $i < $n - 1; $i++) {
             $historySlice = array_slice($candles, 0, $i + 1);
             $signal = $this->signalEvaluator->evaluate($strategy, $historySlice, null, $timeframe);
             $forecast = $predictionSvc->predictForInstrument(
@@ -1168,6 +1168,7 @@ class ExperimentValidationService
                 portfolio: null,
                 strategy: $strategy,
                 candlesOverride: $historySlice,
+                asOf: \Carbon\Carbon::parse($candles[$i]['candle_time'], 'Asia/Kolkata'),
                 stopLossPrice: isset($signal['stop_loss_price']) ? (float) $signal['stop_loss_price'] : null,
                 targetPrice: isset($signal['target_price']) ? (float) $signal['target_price'] : null,
                 horizonCode: $timeframe === '1d' ? '1d' : '15m',
@@ -1178,17 +1179,28 @@ class ExperimentValidationService
             }
 
             $entry = max(0.05, (float) $candles[$i]['close']);
-            $nextClose = (float) $candles[$i + 1]['close'];
-            $nextHigh = (float) $candles[$i + 1]['high'];
-            $nextLow = (float) $candles[$i + 1]['low'];
-            $barRetPct = (($nextClose - $entry) / $entry) * 100.0;
+            $end = $i + max(1, (int) $forecast['horizon_bars']);
+            if ($end >= $n) {
+                continue;
+            }
+            $nextClose = (float) $candles[$end]['close'];
+            $barRetPct = round((($nextClose - $entry) / $entry) * 100.0, 4);
 
             $actualDir = $barRetPct >= 0.20 ? 'BULLISH' : ($barRetPct <= -0.20 ? 'BEARISH' : 'SIDEWAYS');
             if ($actualDir === ($forecast['direction_label'] ?? 'SIDEWAYS')) {
                 $dirCorrect++;
             }
 
-            $targetHit = ($forecast['target_price'] !== null && $nextHigh >= (float) $forecast['target_price'] && ($forecast['stop_loss_price'] === null || $nextLow > (float) $forecast['stop_loss_price'])) ? 1.0 : 0.0;
+            $targetHit = 0.0;
+            for ($j = $i + 1; $j <= $end; $j++) {
+                if ($forecast['stop_loss_price'] !== null && $candles[$j]['low'] <= $forecast['stop_loss_price']) {
+                    break;
+                }
+                if ($forecast['target_price'] !== null && $candles[$j]['high'] >= $forecast['target_price']) {
+                    $targetHit = 1.0;
+                    break;
+                }
+            }
             $probs[] = (float) ($forecast['prob_target_before_sl'] ?? 0.0);
             $outcomes[] = $targetHit;
 

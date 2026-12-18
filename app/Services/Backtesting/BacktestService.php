@@ -249,8 +249,9 @@ class BacktestService
             'timeframe' => $timeframe,
             'effective_trading_style' => $style->value,
             'execution_model' => 'NEXT_BAR_OPEN_CAUSAL',
-            'tick_history_start_ist' => array_key_first($instrument->tick_history ?? []),
-            'uses_unverified_historical_tick' => ! $instrument->tick_history || $candles[$evalStartIdx]['candle_time'] < array_key_first($instrument->tick_history),
+            'tick_history_start_ist' => $instrument->tick_history ? min(array_keys($instrument->tick_history)) : null,
+            'uses_unverified_historical_tick' => ! $instrument->tick_history,
+            'skipped_unverified_tick_bars' => 0,
             'period_start' => $candles[$evalStartIdx]['candle_time'],
             'period_end' => $candles[$loopEnd - 1]['candle_time'],
             'is_out_of_sample' => $outOfSampleOnly,
@@ -262,6 +263,10 @@ class BacktestService
 
         for ($i = $evalStartIdx; $i < $loopEnd; $i++) {
             $bar = $candles[$i];
+            if ($instrument->tick_history && $bar['candle_time'] < $diagnostics['tick_history_start_ist']) {
+                $diagnostics['skipped_unverified_tick_bars']++;
+                continue;
+            }
             $barTick = $instrument->executionTickSize($bar['candle_time']);
             $barDay = substr($bar['candle_time'], 0, 10);
             $barTimeHi = substr($bar['candle_time'], 11, 5);

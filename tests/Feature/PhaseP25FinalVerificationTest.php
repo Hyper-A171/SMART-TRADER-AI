@@ -260,6 +260,14 @@ class PhaseP25FinalVerificationTest extends TestCase
             $this->assertSame('OK', $run->status);
             $this->assertGreaterThan(2600, $run->records_fetched);
             $this->assertSame(0.05, (float) Instrument::query()->where('symbol', 'BANKBARODA')->value('tick_size'));
+            $stock = Instrument::query()->where('symbol', 'BANKBARODA')->firstOrFail();
+            $stock->update(['tick_size' => 5.0, 'tick_history' => null]);
+            $this->artisan('trading:verify-ticks')->assertFailed();
+            $this->assertSame(5.0, (float) $stock->refresh()->tick_size);
+            $this->artisan('trading:verify-ticks --apply')->assertSuccessful();
+            $this->assertSame(0.05, $stock->refresh()->executionTickSize());
+            $this->artisan('trading:verify-ticks')->assertSuccessful();
+            $this->assertCount(1, $stock->refresh()->tick_history);
             $this->assertSame(2, $run->records_upserted);
             $this->assertSame('NSE_EQ|INE028A01039', Instrument::query()->where('symbol', 'BANKBARODA')->value('provider_instrument_id'));
             $this->assertSame('NSE_EQ|INE062A01020', Instrument::query()->where('symbol', 'SBIN')->value('provider_instrument_id'));

@@ -39,11 +39,19 @@ class Instrument extends Model
     public function executionTickSize(?string $candleTimeIst = null): float
     {
         $history = $this->tick_history ?? [];
+        ksort($history);
         if ($candleTimeIst !== null) {
             foreach (array_reverse($history, true) as $observedAt => $observedTick) {
                 if ($observedAt <= $candleTimeIst) {
+                    if (! in_array((float) $observedTick, self::EQUITY_TICKS, true)) {
+                        throw new \InvalidArgumentException('Invalid historical tick.');
+                    }
+
                     return (float) $observedTick;
                 }
+            }
+            if ($history) {
+                throw new \InvalidArgumentException('No verified tick for this historical date.');
             }
         }
         $tick = $this->tick_size;
@@ -51,7 +59,9 @@ class Instrument extends Model
             $tick = $this->fresh()?->tick_size;
         }
 
-        if ((float) $tick >= 1 && (! $history || (float) end($history) !== (float) $tick)) {
+        if (! in_array((float) $tick, self::EQUITY_TICKS, true)
+            || ($history && (float) end($history) !== (float) $tick)
+            || (! $history && (float) $tick >= 1)) {
             throw new \InvalidArgumentException('Ambiguous legacy tick size. Refresh the instrument master before execution.');
         }
 
