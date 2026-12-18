@@ -159,14 +159,15 @@ class RunAutomatedPaperTradingCommand extends Command
                 }
 
                 $instruments ??= Instrument::query()->active()->watchlist()->orderBy('id')->get();
+                $useSelector = (bool) config('trading.learning.predictive.strategy_selection_enabled', true);
 
-                foreach ($strategies as $strategy) {
+                if ($useSelector) {
                     foreach ($instruments as $instrument) {
                         $dispatched++;
                         if ($useQueue) {
                             RunAutomatedStrategyJob::dispatch(
                                 $portfolio->id,
-                                $strategy->id,
+                                0,
                                 $instrument->id,
                                 $timeframe,
                                 true,
@@ -176,13 +177,40 @@ class RunAutomatedPaperTradingCommand extends Command
                         } else {
                             RunAutomatedStrategyJob::dispatchSync(
                                 $portfolio->id,
-                                $strategy->id,
+                                0,
                                 $instrument->id,
                                 $timeframe,
                                 true,
                                 $asOfIso,
                                 $runUuid
                             );
+                        }
+                    }
+                } else {
+                    foreach ($strategies as $strategy) {
+                        foreach ($instruments as $instrument) {
+                            $dispatched++;
+                            if ($useQueue) {
+                                RunAutomatedStrategyJob::dispatch(
+                                    $portfolio->id,
+                                    $strategy->id,
+                                    $instrument->id,
+                                    $timeframe,
+                                    true,
+                                    $asOfIso,
+                                    $runUuid
+                                );
+                            } else {
+                                RunAutomatedStrategyJob::dispatchSync(
+                                    $portfolio->id,
+                                    $strategy->id,
+                                    $instrument->id,
+                                    $timeframe,
+                                    true,
+                                    $asOfIso,
+                                    $runUuid
+                                );
+                            }
                         }
                     }
                 }

@@ -197,6 +197,82 @@
             </div>
         @endif
 
+        @if (!empty($predStats['drift_reasons']))
+            <div class="alert alert-danger small py-2 mb-3">
+                <strong>Active Drift Signals:</strong> {{ implode(' | ', $predStats['drift_reasons']) }}
+            </div>
+        @endif
+
+        @if (($predStats['resolved_count'] ?? 0) > 0)
+            <div class="row g-2 small mb-3">
+                <div class="col-md-4">
+                    <div class="p-2 rounded border bg-light h-100">
+                        <div class="fw-semibold text-muted mb-1">Multiclass Quality vs Baseline</div>
+                        <div class="mono">
+                            BalAcc: <strong>{{ $predStats['balanced_accuracy_pct'] !== null ? number_format((float) $predStats['balanced_accuracy_pct'], 1).'%' : '—' }}</strong>
+                            &bull; MacroF1: <strong>{{ $predStats['macro_f1'] !== null ? number_format((float) $predStats['macro_f1'], 3) : '—' }}</strong>
+                            &bull; Baseline ({{ $predStats['majority_baseline_class'] ?? 'SIDEWAYS' }}): <strong>{{ $predStats['majority_baseline_pct'] !== null ? number_format((float) $predStats['majority_baseline_pct'], 1).'%' : '—' }}</strong>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="p-2 rounded border bg-light h-100">
+                        <div class="fw-semibold text-muted mb-1">By Timeframe (15m / 1h / 1d)</div>
+                        <div class="mono">
+                            @foreach (['15m', '1h', '1d'] as $hz)
+                                @php $hRow = $predStats['by_horizon'][$hz] ?? ['resolved' => 0, 'accuracy_pct' => null]; @endphp
+                                <span class="me-2">{{ $hz }}: <strong>{{ $hRow['resolved'] > 0 && $hRow['accuracy_pct'] !== null ? number_format((float) $hRow['accuracy_pct'], 1).'%' : '0 res' }}</strong></span>
+                            @endforeach
+                        </div>
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="p-2 rounded border bg-light h-100">
+                        <div class="fw-semibold text-muted mb-1">Bullish / Bearish / Sideways Precision</div>
+                        <div class="mono">
+                            @foreach (['BULLISH', 'BEARISH', 'SIDEWAYS'] as $clsName)
+                                @php $cStat = $predStats['per_class'][$clsName] ?? ['precision' => 0, 'recall' => 0]; @endphp
+                                <span class="me-2">{{ substr($clsName, 0, 4) }} P:{{ number_format((float) $cStat['precision'] * 100.0, 0) }}%/R:{{ number_format((float) $cStat['recall'] * 100.0, 0) }}%</span>
+                            @endforeach
+                        </div>
+                    </div>
+                </div>
+            </div>
+        @endif
+
+        @php $hypAudit = $adv['hypothetical_trade_audit'] ?? null; @endphp
+        @if (is_array($hypAudit) && ($hypAudit['trades_count'] ?? 0) > 0)
+            <div class="alert alert-light border small py-2 mb-3">
+                <strong>Actual vs Hypothetical Tick-Audited P&amp;L ({{ $hypAudit['trades_count'] }} trades):</strong>
+                Recorded Net: <span class="mono">₹{{ number_format((float) ($hypAudit['original_summary']['total_net_pnl'] ?? 0.0), 2) }}</span>
+                &bull; Corrected Hypothetical: <span class="mono">₹{{ number_format((float) ($hypAudit['hypothetical_corrected_summary']['total_net_pnl'] ?? 0.0), 2) }}</span>
+                &bull; Tick-Bug Affected: <span class="mono">{{ (int) ($hypAudit['tick_bug_affected_count'] ?? 0) }}</span>
+            </div>
+        @endif
+
+        @if (!empty($adv['recent_strategy_selections']) && $adv['recent_strategy_selections']->isNotEmpty())
+            <div class="mb-3">
+                <div class="small fw-semibold text-muted mb-1">Recent Strategy Selection &amp; Rejection Audit</div>
+                <div class="table-responsive">
+                    <table class="table table-sm table-bordered mb-0 small">
+                        <thead class="table-light">
+                            <tr><th>Symbol / TF</th><th>Selected Strategy</th><th>Decision / Evaluations</th></tr>
+                        </thead>
+                        <tbody>
+                            @foreach ($adv['recent_strategy_selections']->take(5) as $selLog)
+                                @php $sel = $selLog->indicators_json['strategy_selection'] ?? []; @endphp
+                                <tr>
+                                    <td class="mono">{{ $selLog->instrument?->symbol ?? 'NSE' }} ({{ $selLog->timeframe }})</td>
+                                    <td class="fw-semibold">{{ $sel['selected_strategy_code'] ?? 'NONE (HOLD)' }}</td>
+                                    <td class="text-muted">{{ $sel['reason'] ?? ($selLog->reason ?? 'Evaluated') }}</td>
+                                </tr>
+                            @endforeach
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        @endif
+
         @if (!empty($predStats['calibration_bins']))
             <div class="mb-3" style="height: 170px; position: relative;">
                 <canvas id="predictionCalibrationChart"></canvas>

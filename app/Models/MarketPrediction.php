@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 #[Fillable([
     'prediction_uuid',
+    'dedup_scope_key',
     'user_id',
     'portfolio_id',
     'strategy_id',
@@ -25,6 +26,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'direction_label',
     'is_shadow_mode',
     'was_executed',
+    'is_strategy_specific',
     'entry_reference_price',
     'stop_loss_price',
     'target_price',
@@ -78,6 +80,7 @@ class MarketPrediction extends Model
         return [
             'is_shadow_mode' => 'boolean',
             'was_executed' => 'boolean',
+            'is_strategy_specific' => 'boolean',
             'entry_reference_price' => 'decimal:4',
             'stop_loss_price' => 'decimal:4',
             'target_price' => 'decimal:4',

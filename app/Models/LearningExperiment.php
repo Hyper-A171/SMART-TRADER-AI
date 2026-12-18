@@ -27,6 +27,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'requires_manual_approval',
     'validated_at',
     'rollback_locked_until',
+    'statistical_audit_status',
+    'statistical_audit_notes',
 ])]
 class LearningExperiment extends Model
 {
@@ -47,6 +49,7 @@ class LearningExperiment extends Model
             'requires_manual_approval' => 'boolean',
             'validated_at' => 'datetime',
             'rollback_locked_until' => 'datetime',
+            'statistical_audit_notes' => 'array',
         ];
     }
 

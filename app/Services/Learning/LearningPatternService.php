@@ -748,6 +748,26 @@ class LearningPatternService
             ->limit(15)
             ->get();
 
+        $recentStrategySelections = \App\Models\AutomationLog::query()
+            ->when(! $user->isAdmin(), fn ($q) => $q->where('user_id', $user->id))
+            ->with(['instrument:id,symbol', 'strategy:id,code'])
+            ->whereNotNull('indicators_json')
+            ->latest('id')
+            ->limit(25)
+            ->get()
+            ->filter(static fn (\App\Models\AutomationLog $log): bool => is_array($log->indicators_json['strategy_selection'] ?? null))
+            ->take(8)
+            ->values();
+
+        $livePortfolio = \App\Models\PaperPortfolio::query()
+            ->where('user_id', $user->id)
+            ->where('is_paper_only', true)
+            ->where('data_mode', 'LIVE_MARKET_PAPER')
+            ->first();
+        $hypotheticalAudit = $livePortfolio !== null
+            ? app(\App\Services\Trading\HistoricalTradeAuditService::class)->auditPortfolioTrades($livePortfolio, false)
+            : null;
+
         return [
             'paper_adaptation_enabled' => (bool) config('trading.learning.paper_adaptation', false),
             'optimization_enabled' => (bool) config('trading.learning.optimization_enabled', true),
@@ -767,6 +787,8 @@ class LearningPatternService
             'predictive_shadow_mode' => (bool) config('trading.learning.predictive.shadow_mode', true),
             'prediction_metrics' => $predictionMetrics,
             'recent_predictions' => $recentPredictions,
+            'recent_strategy_selections' => $recentStrategySelections,
+            'hypothetical_trade_audit' => $hypotheticalAudit,
         ];
     }
 

@@ -60,15 +60,29 @@ class MarketPredictionService
         $minCandles = max(25, (int) config('trading.learning.predictive.min_candles', 35));
 
         $candles = $candlesOverride ?? $this->loadPointInTimeCandles($instrument, $timeframe, $onlyDemo, $asOf, 180);
-        if ($candlesOverride !== null && $asOf !== null) {
-            $cutoff = $this->calendarService->utcToCandleQueryString($this->calendarService->toCanonicalUtc($asOf));
-            $candles = array_values(array_filter($candles, static function (array $candle) use ($cutoff): bool {
-                $time = $candle['candle_time'] ?? null;
+        if ($candlesOverride !== null) {
+            if (! $onlyDemo) {
+                $candles = array_values(array_filter($candles, static function (array $candle): bool {
+                    return ! array_key_exists('is_completed', $candle) || (bool) $candle['is_completed'] === true;
+                }));
+            }
+            if ($asOf !== null) {
+                $cutoffUtc = $this->calendarService->toCanonicalUtc($asOf);
+                $cutoff = $this->calendarService->utcToCandleQueryString($cutoffUtc);
+                $candles = array_values(array_filter($candles, static function (array $candle) use ($cutoff, $cutoffUtc): bool {
+                    $time = $candle['candle_time'] ?? null;
+                    if (! is_string($time) || preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/D', $time) !== 1 || $time > $cutoff) {
+                        return false;
+                    }
+                    if (! empty($candle['candle_end_time'])) {
+                        $endUtc = Carbon::parse((string) $candle['candle_end_time'], 'UTC')->utc();
 
-                return is_string($time)
-                    && preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/D', $time) === 1
-                    && $time <= $cutoff;
-            }));
+                        return $endUtc->lessThanOrEqualTo($cutoffUtc);
+                    }
+
+                    return true;
+                }));
+            }
         }
         $candleCount = count($candles);
 
@@ -156,10 +170,12 @@ class MarketPredictionService
 
         $regime = $this->classifyRegime($curAdx, $curEma21, $curEma50);
 
-        $returns = $this->statisticsMath->percentageReturns(array_slice($closes, -40));
-        $realizedVolPct = count($returns) >= 2
-            ? round($this->statisticsMath->standardDeviation($returns, true), 4)
-            : round(($curAtr / $lastClose) * 100.0, 4);
+        $barReturns = $this->statisticsMath->percentageReturns(array_slice($closes, -30));
+        $barVolPct = count($barReturns) >= 3
+            ? max(0.06, $this->statisticsMath->standardDeviation($barReturns, true))
+            : max(0.08, ($curAtr / $lastClose) * 45.0);
+        $realizedVolPct = round($barVolPct, 4);
+        $horizonVolPct = max(0.08, $barVolPct * sqrt((float) $horizonBars));
 
         $trendWindow = array_slice($closes, -20);
         $trend = count($trendWindow) >= 3
@@ -174,41 +190,32 @@ class MarketPredictionService
             $obvSlope = max(-1.0, min(1.0, $obvTrend['slope'] / max(1.0, abs((float) $obvSlice[0]))));
         }
 
-        // Logistic feature vector for directional log-odds estimation.
+        // Completely symmetric normalized feature vector around 0 (zero directional bias constant).
+        $diTotal = max(15.0, $curPlusDi + $curMinusDi);
         $features = [
             'ema_spread_pct' => (($curEma9 - $curEma21) / $lastClose) * 100.0,
+            'ema_spread_atr' => max(-2.5, min(2.5, ($curEma9 - $curEma21) / $curAtr)),
             'trend_slope_pct' => $slopePct,
-            'rsi_centered' => ($curRsi - 50.0) / 20.0,
-            'di_imbalance' => ($curPlusDi - $curMinusDi) / 35.0,
+            'trend_slope_z' => max(-2.5, min(2.5, (($trend['slope'] * sqrt(20.0)) / $curAtr) * max(0.15, (float) $trend['r_squared']))),
+            'rsi_centered' => max(-1.5, min(1.5, ($curRsi - 50.0) / 20.0)),
+            'di_imbalance' => max(-1.0, min(1.0, ($curPlusDi - $curMinusDi) / $diTotal)),
             'macd_atr_ratio' => $curAtr > 0.0 ? max(-2.0, min(2.0, $curMacdHist / $curAtr)) : 0.0,
-            'rvol_excess' => max(-1.0, min(2.0, $curRvol - 1.0)),
+            'rvol_excess' => max(-0.5, min(1.5, $curRvol - 1.0)),
             'obv_slope' => $obvSlope,
             'bb_position' => $this->resolveBollingerPosition($lastClose, $bb['lower'][$lastIdx] ?? null, $bb['upper'][$lastIdx] ?? null),
+            'anchor_bar' => [
+                'candle_time' => $lastCandleTime,
+                'open' => (float) ($candles[$lastIdx]['open'] ?? $lastClose),
+                'high' => (float) ($candles[$lastIdx]['high'] ?? $lastClose),
+                'low' => (float) ($candles[$lastIdx]['low'] ?? $lastClose),
+                'close' => $lastClose,
+                'volume' => (int) ($candles[$lastIdx]['volume'] ?? 0),
+            ],
         ];
 
-        $bullWeights = [
-            'ema_spread_pct' => 0.85,
-            'trend_slope_pct' => 1.15,
-            'rsi_centered' => 0.45,
-            'di_imbalance' => 0.75,
-            'macd_atr_ratio' => 0.65,
-            'rvol_excess' => 0.30,
-            'obv_slope' => 0.40,
-            'bb_position' => -0.15,
-        ];
-        $bearWeights = [
-            'ema_spread_pct' => -0.85,
-            'trend_slope_pct' => -1.15,
-            'rsi_centered' => -0.45,
-            'di_imbalance' => -0.75,
-            'macd_atr_ratio' => -0.65,
-            'rvol_excess' => 0.15,
-            'obv_slope' => -0.40,
-            'bb_position' => 0.20,
-        ];
-
-        $logisticBull = $this->statisticsMath->logisticProbability($features, $bullWeights, 0.0);
-        $logisticBear = $this->statisticsMath->logisticProbability($features, $bearWeights, -0.10);
+        $momentumSign = ($curEma9 > $curEma21 && $curMacdHist >= 0.0)
+            ? 1
+            : (($curEma9 < $curEma21 && $curMacdHist <= 0.0) ? -1 : 0);
 
         $effSl = $stopLossPrice ?? round(max(0.05, $lastClose - (1.5 * $curAtr)), 2);
         $effTarget = $targetPrice ?? round($lastClose + (3.0 * $curAtr), 2);
@@ -221,10 +228,12 @@ class MarketPredictionService
         $empirical = $this->estimateEmpiricalHistoricalStats(
             candles: $candles,
             closes: $closes,
+            ema9: $ema9,
             ema21: $ema21,
             ema50: $ema50,
             adxSeries: $adx14['adx'],
             regime: $regime,
+            momentumSign: $momentumSign,
             horizonBars: $horizonBars,
             riskAtrMult: $riskPerShare / $curAtr,
             rewardAtrMult: $rewardPerShare / $curAtr,
@@ -245,16 +254,42 @@ class MarketPredictionService
                 ->first()
             : null;
 
-        // Combine logistic log-odds + conditional historical frequency.
-        $samples = $empirical['total_samples'];
-        $empWeight = $samples / ($samples + 20.0);
-        $sidePrior = $curAdx < 18.0 ? 0.42 : 0.22;
-        $trendWeight = (1.0 - $empWeight) * (1.0 - $sidePrior) / max(1e-6, $logisticBull + $logisticBear);
-        $rawBull = $trendWeight * $logisticBull + $empWeight * $empirical['cond_bullish'];
-        $rawBear = $trendWeight * $logisticBear + $empWeight * $empirical['cond_bearish'];
-        $sidewaysAnchor = (1.0 - $empWeight) * $sidePrior + $empWeight * $empirical['cond_sideways'];
+        // Symmetric directional composite score & conditional Gaussian threshold model over +/- 0.20% move boundaries.
+        // Exhaustion dampening: overextended RSI/Bollinger without volume expansion reduces chase bias symmetrically.
+        $overboughtFade = ($curRsi >= 66.0 && $curRvol < 1.05) ? -min(0.65, (($curRsi - 66.0) / 14.0) * (1.10 - min(1.0, $curRvol))) : 0.0;
+        $oversoldFade = ($curRsi <= 34.0 && $curRvol < 1.05) ? min(0.65, ((34.0 - $curRsi) / 14.0) * (1.10 - min(1.0, $curRvol))) : 0.0;
+        $exhaustionAdj = $overboughtFade + $oversoldFade;
 
-        $probSum = max(1e-6, $rawBull + $rawBear + $sidewaysAnchor);
+        $dirComposite = (0.28 * $features['ema_spread_atr'])
+            + (0.24 * $features['trend_slope_z'])
+            + (0.22 * $features['di_imbalance'])
+            + (0.16 * $features['macd_atr_ratio'])
+            + (0.06 * $features['rsi_centered'])
+            + (0.04 * $features['obv_slope'])
+            + $exhaustionAdj;
+
+        $volConviction = max(0.80, min(1.30, 1.0 + (0.20 * $features['rvol_excess'])));
+        $adxConviction = max(0.55, min(1.35, $curAdx / 25.0));
+        $scaledSignal = tanh($dirComposite * $volConviction * $adxConviction * 0.72);
+
+        $samples = $empirical['total_samples'];
+        $condSamples = (int) ($empirical['matched_state_samples'] ?? 0);
+        $empReturnShrink = $samples > 0 ? ($samples / ($samples + 25.0)) * (float) $empirical['mean_horizon_return_pct'] : 0.0;
+        $condDriftPct = (0.78 * ($scaledSignal * 1.35 * max($horizonVolPct, 0.22))) + (0.22 * $empReturnShrink);
+
+        $modelBull = 1.0 - $this->statisticsMath->normalCdf((0.20 - $condDriftPct) / $horizonVolPct);
+        $modelBear = $this->statisticsMath->normalCdf((-0.20 - $condDriftPct) / $horizonVolPct);
+        $modelSide = max(0.0, 1.0 - $modelBull - $modelBear);
+
+        $empWeight = $condSamples >= 5
+            ? min(0.45, $condSamples / ($condSamples + 18.0))
+            : min(0.25, $samples / ($samples + 40.0));
+
+        $rawBull = ((1.0 - $empWeight) * $modelBull) + ($empWeight * $empirical['cond_bullish']);
+        $rawBear = ((1.0 - $empWeight) * $modelBear) + ($empWeight * $empirical['cond_bearish']);
+        $rawSide = ((1.0 - $empWeight) * $modelSide) + ($empWeight * $empirical['cond_sideways']);
+
+        $probSum = max(1e-6, $rawBull + $rawBear + $rawSide);
         $probBullish = round($rawBull / $probSum, 4);
         $probBearish = round($rawBear / $probSum, 4);
         $probSideways = round(max(0.0, 1.0 - $probBullish - $probBearish), 4);
@@ -268,12 +303,12 @@ class MarketPredictionService
         $probContinuation = round(max(0.05, min(0.95, (0.55 * $empirical['continuation_prob']) + (0.45 * ($curAdx >= 22.0 ? 0.65 : 0.40)))), 4);
         $probReversal = round(1.0 - $probContinuation, 4);
 
-        $breakoutLogit = ($features['rvol_excess'] * 0.9) + ($features['di_imbalance'] * 0.8) + ($features['trend_slope_pct'] * 0.6);
+        $breakoutLogit = ($features['rvol_excess'] * 0.9) + (abs($features['di_imbalance']) * 0.8) + (abs($features['trend_slope_z']) * 0.5) - ($curAdx < 18.0 ? 0.45 : 0.0);
         $logisticBreakout = $this->statisticsMath->sigmoid($breakoutLogit);
         $probBreakout = round(max(0.05, min(0.95, (0.50 * $logisticBreakout) + (0.50 * $empirical['breakout_followthrough']))), 4);
         $probFalseBreakout = round(1.0 - $probBreakout, 4);
 
-        // First-passage probability for target before stop-loss within horizon.
+        // First-passage probability for target before stop-loss within horizon (calibrated, zero artificial multiplier).
         $empWinBayes = $this->statisticsMath->bayesianBetaPosterior(
             priorAlpha: 2.0 + ($memoryContext['has_memory'] ? (int) $memoryContext['win_count'] : 0),
             priorBeta: 2.0 + ($memoryContext['has_memory'] ? (int) $memoryContext['loss_count'] : 0),
@@ -281,17 +316,19 @@ class MarketPredictionService
             losses: $empirical['sl_hits']
         );
 
-        $dirEdgeScale = max(0.25, min(1.35, $probBullish / max(0.20, $probBullish + $probBearish)));
-        $rawTargetProb = (0.65 * $empWinBayes['posterior_mean']) + (0.35 * ($probBullish * $dirEdgeScale));
-        $rawTimeoutProb = max(0.05, min(0.75, $empirical['timeout_rate']));
+        $rawTimeoutProb = max(0.02, min(0.90, (float) $empirical['timeout_rate']));
+        $availableHitMass = max(0.05, 1.0 - $rawTimeoutProb);
+        $directionalBullShare = ($probBullish + $probBearish) > 1e-4
+            ? $probBullish / ($probBullish + $probBearish)
+            : 0.50;
+        $rawTargetShare = max(0.05, min(0.95, (0.60 * $empWinBayes['posterior_mean']) + (0.40 * $directionalBullShare)));
 
-        $availableHitMass = max(0.10, 1.0 - $rawTimeoutProb);
-        $probTargetBeforeSl = round(max(0.0, min($availableHitMass, $rawTargetProb * $availableHitMass * 1.15)), 4);
-        $probSlBeforeTarget = round(max(0.0, min($availableHitMass - $probTargetBeforeSl, $availableHitMass - $probTargetBeforeSl)), 4);
+        $probTargetBeforeSl = round(max(0.0, min($availableHitMass, $availableHitMass * $rawTargetShare)), 4);
+        $probSlBeforeTarget = round(max(0.0, $availableHitMass - $probTargetBeforeSl), 4);
         $probTimeoutNeutral = round(max(0.0, 1.0 - $probTargetBeforeSl - $probSlBeforeTarget), 4);
 
-        $expectedMovePct = round((float) $empirical['mean_horizon_return_pct'] + (($probBullish - $probBearish) * $realizedVolPct * 0.65), 4);
-        $expectedMoveStdPct = round(max(0.10, $realizedVolPct * sqrt((float) $horizonBars)), 4);
+        $expectedMovePct = round($condDriftPct, 4);
+        $expectedMoveStdPct = round(max(0.10, $horizonVolPct), 4);
 
         // Portfolio sizing + exact NSE cost & slippage drag.
         $capital = max(100.0, (float) ($portfolio?->available_cash ?? config('trading.initial_capital', 1000.0)));
@@ -394,7 +431,9 @@ class MarketPredictionService
             'expected_value_amount' => $evSummary['expected_value'],
             'calibrated_confidence' => $calibratedConfidence,
             'uncertainty_score' => $uncertaintyScore,
+            'has_custom_barriers' => ($stopLossPrice !== null || $targetPrice !== null),
             'learning_memory_id' => $memoryRecord?->id,
+            'model_version_id' => $strategy?->current_model_version_id,
             'features' => $features,
             'reasoning' => $reasoning,
             'explanation' => implode(' | ', $reasoning),
@@ -440,29 +479,47 @@ class MarketPredictionService
         }
 
         $nowUtc = ($predictedAt ?? Carbon::now('UTC'))->copy()->utc();
+        $tz = $this->calendarService->timezone();
         $candleTimeIst = ! empty($forecast['predicted_candle_time'])
-            ? Carbon::parse((string) $forecast['predicted_candle_time'], 'Asia/Kolkata')
-            : $nowUtc->copy()->setTimezone('Asia/Kolkata');
+            ? Carbon::parse((string) $forecast['predicted_candle_time'], $tz)
+            : $nowUtc->copy()->setTimezone($tz);
         $candleTimeUtc = $candleTimeIst->copy()->utc();
 
+        $timeframe = (string) ($forecast['timeframe'] ?? '15m');
         $horizonCode = (string) ($forecast['horizon_code'] ?? '15m');
-        $horizonMinutes = match ($horizonCode) {
-            '1d' => 1440,
-            '1h' => 60,
-            '15m' => 15,
-            default => 15 * max(1, (int) ($forecast['horizon_bars'] ?? 1)),
-        };
-        $evaluateAfterUtc = $candleTimeUtc->copy()->addMinutes($horizonMinutes);
+        $horizonBars = max(1, (int) ($forecast['horizon_bars'] ?? 1));
+        $evaluateAfterUtc = $this->resolveEvaluateAfterUtc($candleTimeIst, $timeframe, $horizonBars);
         $dataMode = strtoupper((string) ($forecast['data_mode'] ?? ($portfolio?->data_mode ?: 'LIVE_MARKET_PAPER')));
 
+        $isStrategySpecific = $strategy !== null
+            && ((bool) ($forecast['has_custom_barriers'] ?? false) || $modelVersionId !== null);
+        $storedStrategyId = $isStrategySpecific ? $strategy->id : null;
+        $resolvedModelVersionId = $modelVersionId ?? ($forecast['model_version_id'] ?? ($isStrategySpecific ? $strategy->current_model_version_id : null));
+
+        $dedupScopeKey = sprintf(
+            '%d:%s:%d:%s:%s:%s',
+            (int) ($portfolio?->id ?? 0),
+            $dataMode,
+            $instrument->id,
+            $isStrategySpecific ? 's'.$storedStrategyId : 'agnostic',
+            $horizonCode,
+            $candleTimeUtc->format('Y-m-d H:i:s')
+        );
+
         $existing = MarketPrediction::query()
-            ->where('portfolio_id', $portfolio?->id)
-            ->where('data_mode', $dataMode)
-            ->where('instrument_id', $instrument->id)
-            ->where('strategy_id', $strategy?->id)
-            ->where('horizon_code', $horizonCode)
-            ->where('predicted_candle_time', $candleTimeUtc)
+            ->where('dedup_scope_key', $dedupScopeKey)
             ->first();
+
+        if ($existing === null) {
+            $existing = MarketPrediction::query()
+                ->where('portfolio_id', $portfolio?->id)
+                ->where('data_mode', $dataMode)
+                ->where('instrument_id', $instrument->id)
+                ->where('strategy_id', $storedStrategyId)
+                ->where('horizon_code', $horizonCode)
+                ->where('predicted_candle_time', $candleTimeUtc)
+                ->first();
+        }
 
         if ($existing !== null) {
             return $existing;
@@ -470,54 +527,62 @@ class MarketPredictionService
 
         $isShadow = $shadowModeOverride ?? (bool) config('trading.learning.predictive.shadow_mode', true);
 
-        return MarketPrediction::query()->create([
-            'prediction_uuid' => (string) Str::uuid(),
-            'user_id' => $portfolio?->user_id,
-            'portfolio_id' => $portfolio?->id,
-            'strategy_id' => $strategy?->id,
-            'model_version_id' => $modelVersionId,
-            'instrument_id' => $instrument->id,
-            'automation_log_id' => $automationLogId,
-            'learning_memory_id' => $forecast['learning_memory_id'] ?? null,
-            'data_mode' => $dataMode,
-            'timeframe' => (string) ($forecast['timeframe'] ?? '15m'),
-            'horizon_code' => $horizonCode,
-            'horizon_bars' => (int) ($forecast['horizon_bars'] ?? 1),
-            'market_regime' => $forecast['market_regime'] ?? 'NORMAL',
-            'predicted_action' => (string) ($forecast['predicted_action'] ?? 'HOLD'),
-            'direction_label' => (string) ($forecast['direction_label'] ?? 'SIDEWAYS'),
-            'is_shadow_mode' => $isShadow,
-            'was_executed' => $wasExecuted,
-            'entry_reference_price' => (float) $forecast['entry_reference_price'],
-            'stop_loss_price' => $forecast['stop_loss_price'],
-            'target_price' => $forecast['target_price'],
-            'prob_bullish' => (float) $forecast['prob_bullish'],
-            'prob_bearish' => (float) $forecast['prob_bearish'],
-            'prob_sideways' => (float) $forecast['prob_sideways'],
-            'prob_trend_continuation' => (float) $forecast['prob_trend_continuation'],
-            'prob_reversal' => (float) $forecast['prob_reversal'],
-            'prob_breakout' => (float) $forecast['prob_breakout'],
-            'prob_false_breakout' => (float) $forecast['prob_false_breakout'],
-            'prob_target_before_sl' => (float) $forecast['prob_target_before_sl'],
-            'prob_sl_before_target' => (float) $forecast['prob_sl_before_target'],
-            'prob_timeout_neutral' => (float) $forecast['prob_timeout_neutral'],
-            'expected_move_pct' => (float) $forecast['expected_move_pct'],
-            'expected_move_std_pct' => (float) $forecast['expected_move_std_pct'],
-            'realized_volatility_pct' => (float) $forecast['realized_volatility_pct'],
-            'expected_win_amount' => (float) $forecast['expected_win_amount'],
-            'expected_loss_amount' => (float) $forecast['expected_loss_amount'],
-            'estimated_trading_costs' => (float) $forecast['estimated_trading_costs'],
-            'expected_value_amount' => (float) $forecast['expected_value_amount'],
-            'calibrated_confidence' => (float) $forecast['calibrated_confidence'],
-            'uncertainty_score' => (float) $forecast['uncertainty_score'],
-            'features_json' => $forecast['features'] ?? [],
-            'reasoning_json' => $forecast['reasoning'] ?? [],
-            'explanation' => $forecast['explanation'] ?? null,
-            'predicted_at' => $nowUtc,
-            'predicted_candle_time' => $candleTimeUtc,
-            'evaluate_after_at' => $evaluateAfterUtc,
-            'status' => 'PENDING',
-        ]);
+        try {
+            return MarketPrediction::query()->create([
+                'prediction_uuid' => (string) Str::uuid(),
+                'dedup_scope_key' => $dedupScopeKey,
+                'user_id' => $portfolio?->user_id,
+                'portfolio_id' => $portfolio?->id,
+                'strategy_id' => $storedStrategyId,
+                'model_version_id' => $resolvedModelVersionId,
+                'instrument_id' => $instrument->id,
+                'automation_log_id' => $automationLogId,
+                'learning_memory_id' => $forecast['learning_memory_id'] ?? null,
+                'data_mode' => $dataMode,
+                'timeframe' => $timeframe,
+                'horizon_code' => $horizonCode,
+                'horizon_bars' => $horizonBars,
+                'market_regime' => $forecast['market_regime'] ?? 'NORMAL',
+                'predicted_action' => (string) ($forecast['predicted_action'] ?? 'HOLD'),
+                'direction_label' => (string) ($forecast['direction_label'] ?? 'SIDEWAYS'),
+                'is_shadow_mode' => $isShadow,
+                'was_executed' => $wasExecuted,
+                'is_strategy_specific' => $isStrategySpecific,
+                'entry_reference_price' => (float) $forecast['entry_reference_price'],
+                'stop_loss_price' => $forecast['stop_loss_price'],
+                'target_price' => $forecast['target_price'],
+                'prob_bullish' => (float) $forecast['prob_bullish'],
+                'prob_bearish' => (float) $forecast['prob_bearish'],
+                'prob_sideways' => (float) $forecast['prob_sideways'],
+                'prob_trend_continuation' => (float) $forecast['prob_trend_continuation'],
+                'prob_reversal' => (float) $forecast['prob_reversal'],
+                'prob_breakout' => (float) $forecast['prob_breakout'],
+                'prob_false_breakout' => (float) $forecast['prob_false_breakout'],
+                'prob_target_before_sl' => (float) $forecast['prob_target_before_sl'],
+                'prob_sl_before_target' => (float) $forecast['prob_sl_before_target'],
+                'prob_timeout_neutral' => (float) $forecast['prob_timeout_neutral'],
+                'expected_move_pct' => (float) $forecast['expected_move_pct'],
+                'expected_move_std_pct' => (float) $forecast['expected_move_std_pct'],
+                'realized_volatility_pct' => (float) $forecast['realized_volatility_pct'],
+                'expected_win_amount' => (float) $forecast['expected_win_amount'],
+                'expected_loss_amount' => (float) $forecast['expected_loss_amount'],
+                'estimated_trading_costs' => (float) $forecast['estimated_trading_costs'],
+                'expected_value_amount' => (float) $forecast['expected_value_amount'],
+                'calibrated_confidence' => (float) $forecast['calibrated_confidence'],
+                'uncertainty_score' => (float) $forecast['uncertainty_score'],
+                'features_json' => $forecast['features'] ?? [],
+                'reasoning_json' => $forecast['reasoning'] ?? [],
+                'explanation' => $forecast['explanation'] ?? null,
+                'predicted_at' => $nowUtc,
+                'predicted_candle_time' => $candleTimeUtc,
+                'evaluate_after_at' => $evaluateAfterUtc,
+                'status' => 'PENDING',
+            ]);
+        } catch (\Illuminate\Database\QueryException) {
+            return MarketPrediction::query()
+                ->where('dedup_scope_key', $dedupScopeKey)
+                ->first();
+        }
     }
 
     /**
@@ -528,6 +593,7 @@ class MarketPredictionService
     public function resolvePendingPredictions(?Carbon $asOfUtc = null, int $limit = 100): array
     {
         $nowUtc = ($asOfUtc ?? Carbon::now('UTC'))->copy()->utc();
+        $nowIstStr = $this->calendarService->utcToCandleQueryString($nowUtc);
 
         $pending = MarketPrediction::query()
             ->where('status', 'PENDING')
@@ -549,15 +615,24 @@ class MarketPredictionService
                 ->where('instrument_id', $pred->instrument_id)
                 ->where('timeframe', $pred->timeframe)
                 ->where('is_demo', $onlyDemo)
-                ->when(! $onlyDemo, fn ($q) => $q->where('is_completed', true))
+                ->when(! $onlyDemo, function ($q) use ($nowUtc): void {
+                    $q->where('is_completed', true)
+                        ->where(function ($sub) use ($nowUtc): void {
+                            $sub->whereNull('candle_end_time')
+                                ->orWhere('candle_end_time', '<=', $nowUtc);
+                        });
+                })
                 ->where('candle_time', '>', $anchorIstStr)
-                ->where('candle_time', '<=', $this->calendarService->utcToCandleQueryString($nowUtc))
+                ->where('candle_time', '<=', $nowIstStr)
                 ->orderBy('candle_time')
                 ->limit(max(1, (int) $pred->horizon_bars))
                 ->get();
 
             if ($futureCandles->count() < (int) $pred->horizon_bars) {
-                if ($anchorUtc->copy()->addDays(7)->lte($nowUtc)) {
+                $evalAnchor = $pred->evaluate_after_at ?? $anchorUtc;
+                $tradingDaysSinceAnchor = $this->countTradingDaysBetween($anchorUtc, $nowUtc);
+                $expiryDeadlineUtc = $evalAnchor->copy()->addDays(7);
+                if ($anchorUtc->copy()->addDays(7)->lte($nowUtc) && ($tradingDaysSinceAnchor >= 4 || $expiryDeadlineUtc->lte($nowUtc))) {
                     $pred->update([
                         'status' => 'EXPIRED',
                         'actual_outcome' => 'INSUFFICIENT_FUTURE_CANDLES',
@@ -652,13 +727,19 @@ class MarketPredictionService
      */
     public function getCalibrationAndDriftMetrics(?User $user = null, ?string $dataMode = null): array
     {
+        $nowUtc = Carbon::now('UTC');
         $baseQuery = MarketPrediction::query()
             ->when($user !== null && ! $user->isAdmin(), fn ($q) => $q->where('user_id', $user->id))
             ->when($dataMode !== null, fn ($q) => $q->where('data_mode', strtoupper($dataMode)));
 
         $totalPredictions = (clone $baseQuery)->count();
         $pendingCount = (clone $baseQuery)->where('status', 'PENDING')->count();
-        $resolvedRows = (clone $baseQuery)->where('status', 'RESOLVED')->orderBy('id')->get();
+        $overduePendingCount = (clone $baseQuery)
+            ->where('status', 'PENDING')
+            ->where('evaluate_after_at', '<=', $nowUtc)
+            ->count();
+        $expiredCount = (clone $baseQuery)->where('status', 'EXPIRED')->count();
+        $resolvedRows = (clone $baseQuery)->with('instrument:id,symbol')->where('status', 'RESOLVED')->orderBy('id')->get();
         $resolvedCount = $resolvedRows->count();
         $correctCount = $resolvedRows->where('direction_correct', true)->count();
         $incorrectCount = $resolvedCount - $correctCount;
@@ -667,24 +748,123 @@ class MarketPredictionService
         $outcomes = $resolvedRows->map(fn (MarketPrediction $p): float => $p->actual_outcome === 'TARGET_HIT' ? 1.0 : 0.0)->values()->all();
         $calibration = $this->statisticsMath->calibrationSummary($probs, $outcomes, 5);
 
+        $multiProbs = $resolvedRows->map(static fn (MarketPrediction $p): array => [
+            'BULLISH' => (float) $p->prob_bullish,
+            'BEARISH' => (float) $p->prob_bearish,
+            'SIDEWAYS' => (float) $p->prob_sideways,
+        ])->values()->all();
+        $actualDirs = $resolvedRows->map(static fn (MarketPrediction $p): string => (string) ($p->actual_direction ?: 'SIDEWAYS'))->values()->all();
+        $predDirs = $resolvedRows->map(static fn (MarketPrediction $p): string => (string) ($p->direction_label ?: 'SIDEWAYS'))->values()->all();
+        $multiclass = $this->statisticsMath->multiclassMetrics($multiProbs, $actualDirs, $predDirs);
+
+        $byHorizon = [];
+        foreach (['15m', '1h', '1d'] as $hCode) {
+            $sub = $resolvedRows->where('horizon_code', $hCode)->values();
+            if ($sub->isEmpty()) {
+                $byHorizon[$hCode] = ['resolved' => 0, 'correct' => 0, 'accuracy_pct' => null, 'balanced_accuracy_pct' => null, 'macro_f1' => null];
+                continue;
+            }
+            $subMc = $this->statisticsMath->multiclassMetrics(
+                $sub->map(static fn (MarketPrediction $p): array => [
+                    'BULLISH' => (float) $p->prob_bullish,
+                    'BEARISH' => (float) $p->prob_bearish,
+                    'SIDEWAYS' => (float) $p->prob_sideways,
+                ])->all(),
+                $sub->map(static fn (MarketPrediction $p): string => (string) ($p->actual_direction ?: 'SIDEWAYS'))->all(),
+                $sub->map(static fn (MarketPrediction $p): string => (string) ($p->direction_label ?: 'SIDEWAYS'))->all()
+            );
+            $subCorrect = $sub->where('direction_correct', true)->count();
+            $byHorizon[$hCode] = [
+                'resolved' => $sub->count(),
+                'correct' => $subCorrect,
+                'accuracy_pct' => $subMc['accuracy_pct'],
+                'balanced_accuracy_pct' => $subMc['balanced_accuracy_pct'],
+                'macro_f1' => $subMc['macro_f1'],
+                'majority_baseline_pct' => $subMc['majority_baseline_pct'],
+                'multiclass_brier' => $subMc['multiclass_brier'],
+            ];
+        }
+
+        $byStock = [];
+        foreach ($resolvedRows->groupBy('instrument_id') as $instId => $group) {
+            $sym = $group->first()?->instrument?->symbol ?? ('#'.$instId);
+            $grpResolved = $group->count();
+            $grpCorrect = $group->where('direction_correct', true)->count();
+            $byStock[$sym] = [
+                'symbol' => $sym,
+                'resolved' => $grpResolved,
+                'correct' => $grpCorrect,
+                'accuracy_pct' => round(($grpCorrect / max(1, $grpResolved)) * 100.0, 2),
+                'avg_confidence' => round((float) $group->avg('calibrated_confidence'), 4),
+                'avg_expected_value' => round((float) $group->avg('expected_value_amount'), 4),
+            ];
+        }
+        uasort($byStock, static fn (array $a, array $b): int => $b['accuracy_pct'] <=> $a['accuracy_pct']);
+
         $minDriftSamples = max(5, (int) config('trading.learning.predictive.drift_min_resolved', 15));
         $maxBrier = (float) config('trading.learning.predictive.drift_brier_threshold', 0.28);
-        $isDrifted = $resolvedCount >= $minDriftSamples
-            && $calibration['mean_brier'] !== null
-            && $calibration['mean_brier'] >= $maxBrier;
+        $maxMulticlassBrier = (float) config('trading.learning.predictive.drift_multiclass_brier_threshold', 0.62);
+        $maxEce = (float) config('trading.learning.predictive.drift_ece_threshold', 0.18);
+
+        $driftReasons = [];
+        if ($resolvedCount >= $minDriftSamples) {
+            if ($calibration['mean_brier'] !== null && $calibration['mean_brier'] >= $maxBrier) {
+                $driftReasons[] = sprintf('BINARY_BRIER_DRIFT (%.4f >= %.2f)', $calibration['mean_brier'], $maxBrier);
+            }
+            if (($multiclass['multiclass_brier'] ?? 0.0) >= $maxMulticlassBrier) {
+                $driftReasons[] = sprintf('MULTICLASS_BRIER_DRIFT (%.4f >= %.2f)', $multiclass['multiclass_brier'], $maxMulticlassBrier);
+            }
+            if (($multiclass['accuracy_pct'] ?? 100.0) < 45.0 || ($multiclass['excess_over_baseline_pct'] ?? 0.0) < -12.0) {
+                $driftReasons[] = sprintf(
+                    'DIRECTIONAL_ACCURACY_DEGRADED (%.1f%% vs naive baseline %.1f%%)',
+                    (float) ($multiclass['accuracy_pct'] ?? 0.0),
+                    (float) ($multiclass['majority_baseline_pct'] ?? 0.0)
+                );
+            }
+            if (($multiclass['balanced_accuracy_pct'] ?? 100.0) < 35.0) {
+                $driftReasons[] = sprintf('BALANCED_ACCURACY_LOW (%.1f%% < 35.0%%)', (float) $multiclass['balanced_accuracy_pct']);
+            }
+            foreach (['BULLISH', 'BEARISH'] as $dirClass) {
+                $clsStats = $multiclass['per_class'][$dirClass] ?? null;
+                if ($clsStats !== null && ($clsStats['actual_count'] ?? 0) >= 3 && ($clsStats['predicted_count'] ?? 0) === 0) {
+                    $driftReasons[] = sprintf('%s_RECALL_COLLAPSE (0/%d predicted)', $dirClass, $clsStats['actual_count']);
+                }
+            }
+            if (($multiclass['directional_ece'] ?? 0.0) >= $maxEce) {
+                $driftReasons[] = sprintf('CALIBRATION_ECE_DRIFT (%.4f >= %.2f)', $multiclass['directional_ece'], $maxEce);
+            }
+        }
+        $isDrifted = $driftReasons !== [];
 
         return [
             'total_predictions' => $totalPredictions,
             'pending_count' => $pendingCount,
+            'overdue_pending_count' => $overduePendingCount,
+            'expired_count' => $expiredCount,
             'resolved_count' => $resolvedCount,
             'correct_count' => $correctCount,
             'incorrect_count' => $incorrectCount,
-            'direction_accuracy_pct' => $resolvedCount > 0 ? round(($correctCount / $resolvedCount) * 100.0, 2) : null,
+            'direction_accuracy_pct' => $multiclass['accuracy_pct'],
+            'balanced_accuracy_pct' => $multiclass['balanced_accuracy_pct'],
+            'macro_f1' => $multiclass['macro_f1'],
+            'majority_baseline_class' => $multiclass['majority_baseline_class'],
+            'majority_baseline_pct' => $multiclass['majority_baseline_pct'],
+            'excess_over_baseline_pct' => $multiclass['excess_over_baseline_pct'],
+            'per_class' => $multiclass['per_class'],
+            'confusion_matrix' => $multiclass['confusion_matrix'],
+            'multiclass_brier' => $multiclass['multiclass_brier'],
+            'multiclass_log_loss' => $multiclass['multiclass_log_loss'],
+            'directional_ece' => $multiclass['directional_ece'],
             'mean_brier_score' => $calibration['mean_brier'],
             'mean_log_loss' => $calibration['mean_log_loss'],
             'ece' => $calibration['ece'],
             'calibration_bins' => $calibration['bins'],
+            'avg_confidence' => $resolvedCount > 0 ? round((float) $resolvedRows->avg('calibrated_confidence'), 4) : null,
+            'avg_expected_value' => $resolvedCount > 0 ? round((float) $resolvedRows->avg('expected_value_amount'), 4) : null,
+            'by_horizon' => $byHorizon,
+            'by_stock' => array_values($byStock),
             'is_drifted' => $isDrifted,
+            'drift_reasons' => $driftReasons,
             'drift_min_resolved' => $minDriftSamples,
             'drift_brier_threshold' => $maxBrier,
             'insufficient_sample' => $resolvedCount < $minDriftSamples,
@@ -696,14 +876,18 @@ class MarketPredictionService
      */
     private function updateContinuousPredictionMemory(MarketPrediction $prediction): void
     {
-        $ownerScopeId = (int) ($prediction->user_id ?? 0);
         $dataMode = strtoupper((string) ($prediction->data_mode ?: 'LIVE_MARKET_PAPER'));
         $regime = (string) ($prediction->market_regime ?: 'NORMAL');
+        $horizon = (string) ($prediction->horizon_code ?: '15m');
 
         $bucket = MarketPrediction::query()
             ->where('user_id', $prediction->user_id)
+            ->where('portfolio_id', $prediction->portfolio_id)
             ->where('data_mode', $dataMode)
+            ->where('strategy_id', $prediction->strategy_id)
+            ->where('model_version_id', $prediction->model_version_id)
             ->where('instrument_id', $prediction->instrument_id)
+            ->where('horizon_code', $horizon)
             ->where('market_regime', $regime)
             ->where('status', 'RESOLVED')
             ->get();
@@ -721,9 +905,19 @@ class MarketPredictionService
         $meanLogLoss = round((float) $bucket->avg('log_loss'), 6);
         $meanEv = round((float) $bucket->avg('expected_value_amount'), 4);
 
+        $memoryKey = sprintf(
+            'pred:%d:%d:%d:%s:%s:mv%d',
+            (int) ($prediction->portfolio_id ?? 0),
+            (int) ($prediction->strategy_id ?? 0),
+            $prediction->instrument_id,
+            $horizon,
+            $regime,
+            (int) ($prediction->model_version_id ?? 0)
+        );
+
         $this->memoryService->recordLifecycleEvent(
             memoryType: 'PREDICTION_OUTCOME',
-            memoryKey: sprintf('pred:%d:%d:%s', (int) ($prediction->portfolio_id ?? 0), $prediction->instrument_id, $regime),
+            memoryKey: $memoryKey,
             userId: $prediction->user_id,
             portfolioId: $prediction->portfolio_id,
             dataMode: $dataMode,
@@ -732,9 +926,12 @@ class MarketPredictionService
             strategyVersionId: $prediction->model_version_id,
             experimentId: null,
             notes: sprintf(
-                'Prediction feedback (%s %s): %d/%d direction hits | Brier %.4f | LogLoss %.4f | Avg EV ₹%.2f.',
+                'Prediction feedback (%s s%d %s %s mv%d): %d/%d direction hits | Brier %.4f | LogLoss %.4f | Avg EV ₹%.2f.',
                 $dataMode,
+                (int) ($prediction->strategy_id ?? 0),
+                $horizon,
                 $regime,
+                (int) ($prediction->model_version_id ?? 0),
                 $correct,
                 $n,
                 $meanBrier,
@@ -743,6 +940,9 @@ class MarketPredictionService
             ),
             evidence: [
                 'market_regime' => $regime,
+                'horizon_code' => $horizon,
+                'strategy_id' => $prediction->strategy_id,
+                'model_version_id' => $prediction->model_version_id,
                 'sample_size' => $n,
                 'win_count' => $correct,
                 'loss_count' => $incorrect,
@@ -754,9 +954,92 @@ class MarketPredictionService
                 'expectancy' => $meanEv,
                 'mean_brier_score' => $meanBrier,
                 'mean_log_loss' => $meanLogLoss,
-                'owner_scope_id' => $ownerScopeId,
-            ]
+                'owner_scope_id' => (int) ($prediction->user_id ?? 0),
+            ],
+            horizonCode: $horizon,
         );
+    }
+
+    /**
+     * Resolve exact exchange-session-aware UTC timestamp after which the complete target horizon finishes.
+     */
+    private function resolveEvaluateAfterUtc(Carbon $anchorIst, string $timeframe, int $horizonBars): Carbon
+    {
+        $tz = $this->calendarService->timezone();
+        $local = $anchorIst->copy()->setTimezone($tz);
+        $tf = strtolower(trim($timeframe));
+        $bars = max(1, $horizonBars);
+
+        if ($tf === '1d') {
+            $cursor = $local->copy()->startOfDay();
+            $step = 0;
+            $guard = 0;
+            while ($step < $bars && $guard < 60) {
+                $cursor->addDay();
+                $guard++;
+                if ($this->calendarService->isTradingDay($cursor)) {
+                    $step++;
+                }
+            }
+            $closeStr = (string) config('trading.nse_calendar.close_time', '15:30');
+            $delay = max(1, (int) config('trading.nse_calendar.post_close_delay_minutes', 10));
+
+            return Carbon::parse($cursor->toDateString().' '.$closeStr.':00', $tz)->addMinutes($delay)->utc();
+        }
+
+        $barMinutes = match ($tf) {
+            '5m' => 5,
+            '1h' => 60,
+            default => 15,
+        };
+
+        $openStr = (string) config('trading.nse_calendar.open_time', '09:15');
+        $closeStr = (string) config('trading.nse_calendar.close_time', '15:30');
+        $anchorHi = $local->format('H:i');
+
+        // Synthetic outside-session fixtures advance sequentially past anchor bar close + horizon bars.
+        if (! $this->calendarService->isTradingDay($local) || $anchorHi < $openStr || $anchorHi > $closeStr) {
+            return $local->copy()->addMinutes($barMinutes * (1 + $bars))->utc();
+        }
+
+        $cursor = $local->copy()->addMinutes($barMinutes);
+        for ($k = 0; $k < $bars; $k++) {
+            $dayClose = Carbon::parse($cursor->toDateString().' '.$closeStr.':00', $tz);
+            if ($cursor->greaterThanOrEqualTo($dayClose)) {
+                $nextDay = $cursor->copy()->addDay()->startOfDay();
+                $guard = 0;
+                while (! $this->calendarService->isTradingDay($nextDay) && $guard < 30) {
+                    $nextDay->addDay();
+                    $guard++;
+                }
+                $cursor = Carbon::parse($nextDay->toDateString().' '.$openStr.':00', $tz);
+            }
+            $cursor->addMinutes($barMinutes);
+            $dayCloseAfter = Carbon::parse($cursor->toDateString().' '.$closeStr.':00', $tz);
+            if ($cursor->greaterThan($dayCloseAfter)) {
+                $cursor = $dayCloseAfter;
+            }
+        }
+
+        return $cursor->utc();
+    }
+
+    private function countTradingDaysBetween(Carbon $fromUtc, Carbon $toUtc): int
+    {
+        $tz = $this->calendarService->timezone();
+        $cur = $fromUtc->copy()->setTimezone($tz)->startOfDay()->addDay();
+        $end = $toUtc->copy()->setTimezone($tz)->startOfDay();
+        $count = 0;
+        $guard = 0;
+        while ($cur->lessThanOrEqualTo($end) && $guard < 45) {
+            if ($this->calendarService->isTradingDay($cur)) {
+                $count++;
+            }
+            $cur->addDay();
+            $guard++;
+        }
+
+        return $count;
     }
 
     /**
@@ -769,14 +1052,20 @@ class MarketPredictionService
         ?Carbon $asOf,
         int $limit,
     ): array {
+        $cutoffUtc = $this->calendarService->toCanonicalUtc($asOf ?? Carbon::now('UTC'));
         $query = MarketCandle::query()
             ->where('instrument_id', $instrument->id)
             ->where('timeframe', $timeframe)
             ->where('is_demo', $onlyDemo)
-            ->when(! $onlyDemo, fn ($q) => $q->where('is_completed', true));
+            ->when(! $onlyDemo, function ($q) use ($cutoffUtc): void {
+                $q->where('is_completed', true)
+                    ->where(function ($sub) use ($cutoffUtc): void {
+                        $sub->whereNull('candle_end_time')
+                            ->orWhere('candle_end_time', '<=', $cutoffUtc);
+                    });
+            });
 
-        $cutoff = $this->calendarService->toCanonicalUtc($asOf ?? Carbon::now('UTC'));
-        $query->where('candle_time', '<=', $this->calendarService->utcToCandleQueryString($cutoff));
+        $query->where('candle_time', '<=', $this->calendarService->utcToCandleQueryString($cutoffUtc));
 
         return $query
             ->orderByDesc('candle_time')
@@ -849,10 +1138,12 @@ class MarketPredictionService
 
     /**
      * Measure historical conditional frequencies, barrier first-passage hit rates,
-     * breakout follow-through, and continuation rates strictly prior to $lastIdx.
+     * breakout follow-through, and continuation rates strictly prior to $lastIdx,
+     * conditioned symmetrically on regime AND momentum sign (+1 / -1 / 0).
      *
      * @param  array<int, array<string, mixed>>  $candles
      * @param  array<int, float>  $closes
+     * @param  array<int, ?float>  $ema9
      * @param  array<int, ?float>  $ema21
      * @param  array<int, ?float>  $ema50
      * @param  array<int, ?float>  $adxSeries
@@ -862,10 +1153,12 @@ class MarketPredictionService
     private function estimateEmpiricalHistoricalStats(
         array $candles,
         array $closes,
+        array $ema9,
         array $ema21,
         array $ema50,
         array $adxSeries,
         string $regime,
+        int $momentumSign,
         int $horizonBars,
         float $riskAtrMult,
         float $rewardAtrMult,
@@ -886,6 +1179,7 @@ class MarketPredictionService
         $timeouts = 0;
         $horizonReturns = [];
         $regimeMatches = 0;
+        $stateMatches = 0;
 
         for ($i = $start; $i <= $end; $i++) {
             $entry = max(0.05, $closes[$i]);
@@ -898,17 +1192,30 @@ class MarketPredictionService
                 (float) ($ema21[$i] ?? $entry),
                 (float) ($ema50[$i] ?? $entry)
             );
-            $weight = $barRegime === $regime ? 2 : 1;
+            $barSign = isset($ema9[$i], $ema21[$i])
+                ? ($ema9[$i] > $ema21[$i] ? 1 : ($ema9[$i] < $ema21[$i] ? -1 : 0))
+                : 0;
+
+            $weight = 1;
             if ($barRegime === $regime) {
                 $regimeMatches++;
+                $weight += 1;
+            }
+            if ($momentumSign !== 0 && $barSign === $momentumSign) {
+                $stateMatches++;
+                $weight += 2;
+            } elseif ($momentumSign !== 0 && $barSign === -$momentumSign) {
+                $weight = 0;
             }
 
-            if ($retPct >= 0.20) {
-                $bullCount += $weight;
-            } elseif ($retPct <= -0.20) {
-                $bearCount += $weight;
-            } else {
-                $sideCount += $weight;
+            if ($weight > 0) {
+                if ($retPct >= 0.20) {
+                    $bullCount += $weight;
+                } elseif ($retPct <= -0.20) {
+                    $bearCount += $weight;
+                } else {
+                    $sideCount += $weight;
+                }
             }
 
             $prevSlope = $i >= 5 ? ($closes[$i] - $closes[$i - 5]) : 0.0;
@@ -952,12 +1259,25 @@ class MarketPredictionService
             }
         }
 
+        if (($bullCount + $bearCount + $sideCount) === 0) {
+            foreach ($horizonReturns as $retPct) {
+                if ($retPct >= 0.20) {
+                    $bullCount++;
+                } elseif ($retPct <= -0.20) {
+                    $bearCount++;
+                } else {
+                    $sideCount++;
+                }
+            }
+        }
+
         $totalWeight = max(1, $bullCount + $bearCount + $sideCount);
         $totalBarsEvaluated = count($horizonReturns);
 
         return [
             'total_samples' => $totalBarsEvaluated,
             'regime_samples' => $regimeMatches,
+            'matched_state_samples' => $stateMatches,
             'cond_bullish' => round($bullCount / $totalWeight, 4),
             'cond_bearish' => round($bearCount / $totalWeight, 4),
             'cond_sideways' => round($sideCount / $totalWeight, 4),

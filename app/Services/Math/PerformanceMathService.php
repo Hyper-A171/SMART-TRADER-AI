@@ -276,6 +276,7 @@ class PerformanceMathService
             'gross_profit' => round($grossProfit, 4),
             'gross_loss' => round($grossLoss, 4),
             'profit_factor' => $pf,
+            'profit_factor_zero_loss' => $pf === null && $grossProfit > 0.0,
         ];
     }
 

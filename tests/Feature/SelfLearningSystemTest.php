@@ -175,9 +175,9 @@ class SelfLearningSystemTest extends TestCase
             ]),
         ]);
 
-        $t0 = Carbon::parse('2026-11-01 09:15:00');
+        $t0 = Carbon::parse('2026-10-01 09:15:00');
         $price = 80.0;
-        for ($i = 0; $i < 260; $i++) {
+        for ($i = 0; $i < 480; $i++) {
             $phase = $i % 9;
             $delta = match ($phase) {
                 0 => 0.9, 1 => 0.8, 2 => 0.7, 3 => -0.9, 4 => 0.8, 5 => 0.9, 6 => -0.8, 7 => 0.6, default => -0.5,
@@ -216,13 +216,13 @@ class SelfLearningSystemTest extends TestCase
         ]);
 
         $validator = app(ExperimentValidationService::class);
-        $validated = $validator->validateOnUnseenData($experiment, $validationStock, '15m');
+        $validated = $validator->validateExperimentWithWalkForward($experiment, $validationStock, '15m');
 
         $this->assertSame('VALIDATED', $validated->status);
         $this->assertTrue($validated->passed_unseen_validation);
         $this->assertNotNull($validated->candidate_model_version_id);
         $this->assertNotNull($validated->validation_results_json);
-        $this->assertGreaterThanOrEqual(5, $validated->validation_results_json['candidate']['total_trades']);
+        $this->assertGreaterThanOrEqual(10, $validated->validation_results_json['candidate']['total_trades']);
 
         $promoted = $validator->promoteExperiment($validated->fresh());
         $this->assertSame('PROMOTED', $promoted->status);

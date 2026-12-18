@@ -45,6 +45,7 @@ class BacktestService
         ?string $dataMode = null,
         ?array $parameterOverrides = null,
         ?TradingStyle $tradingStyleOverride = null,
+        bool $strictTickHistory = false,
     ): BacktestResult {
         $capitalStart = $initialCapital ?? (float) config('trading.initial_capital', 1000.00);
         if ($capitalStart <= 0.0) {
@@ -250,7 +251,9 @@ class BacktestService
             'effective_trading_style' => $style->value,
             'execution_model' => 'NEXT_BAR_OPEN_CAUSAL',
             'tick_history_start_ist' => $instrument->tick_history ? min(array_keys($instrument->tick_history)) : null,
+            'strict_tick_history' => $strictTickHistory,
             'uses_unverified_historical_tick' => ! $instrument->tick_history,
+            'unverified_tick_bars' => 0,
             'skipped_unverified_tick_bars' => 0,
             'period_start' => $candles[$evalStartIdx]['candle_time'],
             'period_end' => $candles[$loopEnd - 1]['candle_time'],
@@ -263,11 +266,16 @@ class BacktestService
 
         for ($i = $evalStartIdx; $i < $loopEnd; $i++) {
             $bar = $candles[$i];
-            if ($instrument->tick_history && $bar['candle_time'] < $diagnostics['tick_history_start_ist']) {
+            if ($strictTickHistory && $instrument->tick_history && $bar['candle_time'] < $diagnostics['tick_history_start_ist']) {
                 $diagnostics['skipped_unverified_tick_bars']++;
                 continue;
             }
-            $barTick = $instrument->executionTickSize($bar['candle_time']);
+            $tickResolution = $instrument->resolveHistoricalBacktestTick($bar['candle_time']);
+            $barTick = $tickResolution['tick_size'];
+            if (! $tickResolution['verified_at_date']) {
+                $diagnostics['uses_unverified_historical_tick'] = true;
+                $diagnostics['unverified_tick_bars']++;
+            }
             $barDay = substr($bar['candle_time'], 0, 10);
             $barTimeHi = substr($bar['candle_time'], 11, 5);
             $diagnostics['candles_evaluated']++;
@@ -546,6 +554,10 @@ class BacktestService
                 'gross_profit' => $pfData['gross_profit'],
                 'gross_loss' => $pfData['gross_loss'],
                 'profit_factor' => $pfData['profit_factor'],
+                'profit_factor_zero_loss' => $pfData['profit_factor'] === null && $pfData['gross_profit'] > 0.0,
+                'profit_factor_display' => ($pfData['profit_factor'] === null && $pfData['gross_profit'] > 0.0)
+                    ? 'INF (0 losses)'
+                    : number_format((float) ($pfData['profit_factor'] ?? 0.0), 4, '.', ''),
                 'max_drawdown_amount' => $mddData['max_drawdown_amount'],
                 'annualization_periods' => $periodsPerYear,
                 'annualized_sortino' => $sortinoValue,

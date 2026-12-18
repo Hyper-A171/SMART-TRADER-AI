@@ -461,6 +461,33 @@ class PhaseP22EndToEndReadinessTest extends TestCase
         $this->assertSame('PROPOSED', $experiment->status);
         $this->assertEqualsWithDelta(1.5, (float) $this->strategy->fresh()->parameters['atr_sl_multiplier'], 0.001);
 
+        // Extend genuine series (bars 300..479) for >= 10 statistically significant OOS trades in walk-forward validation.
+        for ($i = 300; $i < 480; $i++) {
+            $phase = $i % 9;
+            $delta = match ($phase) {
+                0 => 0.9, 1 => 0.8, 2 => 0.7, 3 => -0.9, 4 => 0.8, 5 => 0.9, 6 => -0.8, 7 => 0.6, default => -0.5,
+            };
+            $price = round($price + $delta, 2);
+            $open = round($price - ($delta * 0.4), 2);
+            $barIst = $t0Ist->copy()->addMinutes($i * 15);
+            MarketCandle::query()->create([
+                'instrument_id' => $stock->id,
+                'timeframe' => '15m',
+                'candle_time' => $barIst->format('Y-m-d H:i:s'),
+                'candle_end_time' => $barIst->copy()->addMinutes(15)->format('Y-m-d H:i:s'),
+                'open' => $open,
+                'high' => round(max($open, $price) + 0.6, 2),
+                'low' => round(min($open, $price) - 0.9, 2),
+                'close' => $price,
+                'volume' => 30000 + ($i * 100),
+                'source' => 'upstox',
+                'provider' => 'upstox',
+                'is_demo' => false,
+                'is_completed' => true,
+                'is_adjusted' => true,
+            ]);
+        }
+
         // Step 20-22: Walk-forward validation on non-overlapping genuine candles validates wider SL candidate (1.5) against tighter baseline (0.6), while strategy parameters require explicit admin approval.
         $baselineParams = app(StrategySignalEvaluator::class)->validateParametersForCode((string) $this->strategy->code, $this->strategy->parameters ?? []);
         $tightBaseline = array_merge($baselineParams, [

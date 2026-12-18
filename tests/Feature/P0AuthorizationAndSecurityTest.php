@@ -130,7 +130,7 @@ class P0AuthorizationAndSecurityTest extends TestCase
         ]);
         $t0 = Carbon::parse('2026-11-01 09:15:00');
         $price = 80.0;
-        for ($i = 0; $i < 260; $i++) {
+        for ($i = 0; $i < 480; $i++) {
             $phase = $i % 9;
             $delta = match ($phase) {
                 0 => 0.9, 1 => 0.8, 2 => 0.7, 3 => -0.9, 4 => 0.8, 5 => 0.9, 6 => -0.8, 7 => 0.6, default => -0.5,
@@ -152,7 +152,7 @@ class P0AuthorizationAndSecurityTest extends TestCase
         }
 
         $experimentB = app(ExperimentValidationService::class)
-            ->validateOnUnseenData($experimentB, $this->demoStock, '15m');
+            ->validateExperimentWithWalkForward($experimentB, $this->demoStock, '15m');
         $this->assertSame('VALIDATED', $experimentB->status);
 
         $alertB = LearningAlert::query()->create([

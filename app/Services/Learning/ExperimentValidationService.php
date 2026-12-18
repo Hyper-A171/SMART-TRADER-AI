@@ -451,7 +451,19 @@ class ExperimentValidationService
             );
         }
 
-        return DB::transaction(function () use ($experiment, $strategy, $candidateParams, $currentBaselineParams, $recheck): LearningExperiment {
+        $promoAudit = $this->evaluatePromotionStatisticalReadiness($experiment, $recheck['summary_json']);
+        if (! $promoAudit['eligible']) {
+            $experiment->update([
+                'statistical_audit_status' => 'REJECTED_UNSUPPORTED_STATS',
+                'statistical_audit_notes' => $promoAudit,
+            ]);
+
+            throw new InvalidArgumentException(
+                'Statistical promotion gate rejected experiment: '.implode(' ', $promoAudit['reasons'])
+            );
+        }
+
+        return DB::transaction(function () use ($experiment, $strategy, $candidateParams, $currentBaselineParams, $recheck, $promoAudit): LearningExperiment {
             $lockedStrategy = TradingStrategy::query()->whereKey($strategy->id)->lockForUpdate()->firstOrFail();
             $now = Carbon::now();
 
@@ -493,6 +505,8 @@ class ExperimentValidationService
             $experiment->update([
                 'status' => 'PROMOTED',
                 'validation_results_json' => $recheck['summary_json'],
+                'statistical_audit_status' => 'STATISTICALLY_SUPPORTED',
+                'statistical_audit_notes' => $promoAudit,
             ]);
 
             if ($experiment->hypothesis_id !== null) {
@@ -790,7 +804,9 @@ class ExperimentValidationService
                 'total_trades' => $candTrades,
                 'final_capital' => $candCapital,
                 'net_pnl' => $candNetPnl,
-                'profit_factor' => $candPf,
+                'profit_factor' => $candNoLoss ? null : $candPf,
+                'profit_factor_zero_loss' => $candNoLoss,
+                'profit_factor_display' => $candNoLoss ? 'INF (0 losses)' : number_format($candPf, 2, '.', ''),
                 'expectancy' => $candExp,
                 'max_drawdown_pct' => $candMdd,
                 'win_rate' => (float) $candidateResult->win_rate,
@@ -1226,5 +1242,115 @@ class ExperimentValidationService
             'predictive_mean_return_pct' => $predReturns !== [] ? round($this->statisticsMath->mean($predReturns), 4) : null,
             'calibration' => $calibration,
         ];
+    }
+
+    /**
+     * Evaluate whether an experiment meets strict statistical promotion standards (sample size,
+     * positive expectancy, drawdown bounds, multi-fold walk-forward, and Welch/Bonferroni significance).
+     *
+     * @param  array<string, mixed>|null  $summaryOverride
+     * @return array{eligible: bool, status: string, reasons: array<int, string>, metrics: array<string, mixed>}
+     */
+    public function evaluatePromotionStatisticalReadiness(LearningExperiment $experiment, ?array $summaryOverride = null): array
+    {
+        $summary = $summaryOverride ?? (is_array($experiment->validation_results_json) ? $experiment->validation_results_json : []);
+        $stat = is_array($summary['statistical_confidence'] ?? null)
+            ? $summary['statistical_confidence']
+            : (is_array($experiment->statistical_confidence_json) ? $experiment->statistical_confidence_json : []);
+        $wf = is_array($experiment->walk_forward_json) ? $experiment->walk_forward_json : ($summary['walk_forward'] ?? []);
+
+        $candTrades = (int) ($summary['candidate']['total_trades'] ?? $stat['candidate_sample_size'] ?? 0);
+        $candExp = (float) ($summary['candidate']['expectancy'] ?? 0.0);
+        $candMdd = (float) ($summary['candidate']['max_drawdown_pct'] ?? 0.0);
+        $minPromoTrades = max(1, (int) config('trading.learning.promotion_min_trades', 10));
+        $maxPromoMdd = (float) config('trading.learning.rollback_max_drawdown_pct', 4.0);
+        $requireWf = (bool) config('trading.learning.require_walk_forward_for_promotion', true);
+        $requireBonf = (bool) config('trading.learning.require_bonferroni_promotion', true);
+
+        $reasons = [];
+        if ($candTrades < $minPromoTrades) {
+            $reasons[] = sprintf('Insufficient candidate OOS trades for promotion (%d < required %d).', $candTrades, $minPromoTrades);
+        }
+        if ($candExp <= 0.0) {
+            $reasons[] = sprintf('Candidate net expectancy (₹%.2f) must be strictly positive after transaction costs.', $candExp);
+        }
+        if ($candMdd > $maxPromoMdd) {
+            $reasons[] = sprintf('Candidate max drawdown (%.2f%%) exceeds %.2f%% promotion limit.', $candMdd, $maxPromoMdd);
+        }
+
+        if ($requireWf) {
+            $wfEval = (int) ($wf['folds_evaluated'] ?? 0);
+            $wfPassed = (bool) ($wf['passed_walk_forward'] ?? false);
+            if (! $wfPassed || $wfEval < 2) {
+                $reasons[] = sprintf('Walk-forward validation with >= 2 non-overlapping folds must pass before promotion (evaluated=%d, passed=%s).', $wfEval, $wfPassed ? 'true' : 'false');
+            }
+        }
+
+        $welch = $stat['welch_t_test_vs_baseline'] ?? null;
+        if ($requireBonf) {
+            if (! is_array($welch)) {
+                $reasons[] = 'Welch two-sample t-test evidence is missing or sample size per arm < 2.';
+            } elseif (! ($stat['passes_bonferroni_alpha'] ?? false)) {
+                $reasons[] = sprintf(
+                    'Failed Bonferroni significance gate (Welch two-tailed p=%.4f > alpha=%.4f, t=%.4f).',
+                    (float) ($welch['two_tailed_p'] ?? 1.0),
+                    (float) ($stat['bonferroni_alpha'] ?? 0.05),
+                    (float) ($welch['t_stat'] ?? 0.0)
+                );
+            }
+        }
+
+        $eligible = $reasons === [];
+
+        return [
+            'eligible' => $eligible,
+            'status' => $eligible ? 'STATISTICALLY_SUPPORTED' : 'UNSUPPORTED_HISTORICAL_PROMOTION',
+            'reasons' => $reasons,
+            'metrics' => [
+                'candidate_trades' => $candTrades,
+                'min_promotion_trades' => $minPromoTrades,
+                'candidate_expectancy' => $candExp,
+                'welch_two_tailed_p' => is_array($welch) ? ($welch['two_tailed_p'] ?? null) : null,
+                'bonferroni_alpha' => $stat['bonferroni_alpha'] ?? null,
+                'passes_bonferroni_alpha' => (bool) ($stat['passes_bonferroni_alpha'] ?? false),
+                'walk_forward_passed' => (bool) ($wf['passed_walk_forward'] ?? false),
+                'walk_forward_folds' => (int) ($wf['folds_evaluated'] ?? 0),
+            ],
+        ];
+    }
+
+    /**
+     * Audit all previously promoted experiments and flag statistically unsupported historical promotions
+     * (e.g. Experiment #5 promoted under legacy n=5 / p=0.9225 thresholds) without overwriting trade history.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function auditPromotedModels(bool $persistAuditFields = true): array
+    {
+        $promoted = LearningExperiment::query()
+            ->where('status', 'PROMOTED')
+            ->orderBy('id')
+            ->get();
+
+        $results = [];
+        foreach ($promoted as $experiment) {
+            $audit = $this->evaluatePromotionStatisticalReadiness($experiment);
+            if ($persistAuditFields) {
+                $experiment->update([
+                    'statistical_audit_status' => $audit['status'],
+                    'statistical_audit_notes' => $audit,
+                ]);
+            }
+            $results[] = [
+                'experiment_id' => $experiment->id,
+                'strategy_id' => $experiment->strategy_id,
+                'eligible' => $audit['eligible'],
+                'status' => $audit['status'],
+                'reasons' => $audit['reasons'],
+                'metrics' => $audit['metrics'],
+            ];
+        }
+
+        return $results;
     }
 }

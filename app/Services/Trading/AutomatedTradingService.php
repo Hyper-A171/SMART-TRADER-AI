@@ -12,6 +12,7 @@ use App\Models\AutomationLog;
 use App\Models\Instrument;
 use App\Models\LearningAlert;
 use App\Models\MarketCandle;
+use App\Models\MarketIntelligenceSnapshot;
 use App\Models\ModelVersion;
 use App\Models\PaperOrder;
 use App\Models\PaperPortfolio;
@@ -19,6 +20,9 @@ use App\Models\PaperPosition;
 use App\Models\QueuedStrategySignal;
 use App\Models\TradingStrategy;
 use App\Models\UserStrategySetting;
+use App\Services\Intelligence\MarketIntelligenceService;
+use App\Services\Learning\MarketPredictionService;
+use App\Services\Learning\StrategySelectorService;
 use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\MarketData\MarketDataAccessService;
 use App\Services\MarketData\MarketDataHealthService;
@@ -1655,12 +1659,12 @@ class AutomatedTradingService
         $executed = 0;
         $rejected = 0;
         $hold = 0;
+        $useSelector = (bool) config('trading.learning.predictive.strategy_selection_enabled', true);
 
-        foreach ($enabledStrategies as $strategy) {
+        if ($useSelector) {
             foreach ($instruments as $instrument) {
-                $res = $this->evaluateAndExecute(
+                $res = $this->evaluateInstrumentWithSelector(
                     portfolio: $portfolio->fresh(),
-                    strategy: $strategy,
                     instrument: $instrument,
                     timeframe: $timeframe,
                     enforceScheduleGates: $enforceScheduleGates,
@@ -1677,6 +1681,29 @@ class AutomatedTradingService
                     $hold++;
                 }
             }
+        } else {
+            foreach ($enabledStrategies as $strategy) {
+                foreach ($instruments as $instrument) {
+                    $res = $this->evaluateAndExecute(
+                        portfolio: $portfolio->fresh(),
+                        strategy: $strategy,
+                        instrument: $instrument,
+                        timeframe: $timeframe,
+                        enforceScheduleGates: $enforceScheduleGates,
+                        asOf: $clock,
+                        runUuid: $runUuid,
+                    );
+                    $evaluated++;
+
+                    if ($res['status'] === 'EXECUTED') {
+                        $executed++;
+                    } elseif (in_array($res['status'], ['REJECTED', 'SKIPPED', 'BLOCKED', 'ERROR'], true)) {
+                        $rejected++;
+                    } else {
+                        $hold++;
+                    }
+                }
+            }
         }
 
         return [
@@ -1688,6 +1715,239 @@ class AutomatedTradingService
             'queued' => $queuedStats,
             'square_off' => $squareOffStats,
         ];
+    }
+
+    /**
+     * Evaluate an instrument cohesively across all enabled strategies via StrategySelectorService,
+     * persisting a single strategy-agnostic prediction + market intelligence snapshot, handling
+     * any open-position strategy exits, and executing at most one ranked BUY candidate per candle.
+     *
+     * @return array{status: string, action: string, order_id: ?int, message: string, rejection_code?: ?string, selection?: array<string, mixed>}
+     */
+    public function evaluateInstrumentWithSelector(
+        PaperPortfolio $portfolio,
+        Instrument $instrument,
+        string $timeframe = '15m',
+        bool $enforceScheduleGates = false,
+        ?Carbon $asOf = null,
+        ?string $runUuid = null,
+    ): array {
+        $startedAt = microtime(true);
+        $runUuid ??= (string) Str::uuid();
+        $portfolio->refresh();
+        $dataMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        $clock = $this->resolveSimulationClock($portfolio, $asOf);
+
+        if (! $this->controlService->isPaperOnlyRuntimeValid() || ! $portfolio->is_paper_only || ! $this->controlService->isEnvironmentRunnerEnabled()) {
+            return [
+                'status' => 'BLOCKED',
+                'action' => 'HOLD',
+                'order_id' => null,
+                'message' => 'Paper runner or runtime safety check blocked execution.',
+                'rejection_code' => 'RUNNER_DISABLED',
+            ];
+        }
+
+        if ($this->controlService->isGlobalEmergencyStopped() || $portfolio->emergency_stop_active) {
+            return [
+                'status' => 'BLOCKED',
+                'action' => 'HOLD',
+                'order_id' => null,
+                'message' => $portfolio->emergency_stop_reason ?: 'Emergency stop is active.',
+                'rejection_code' => 'EMERGENCY_STOP',
+            ];
+        }
+
+        if ($enforceScheduleGates && ! $portfolio->automation_enabled) {
+            return [
+                'status' => 'SKIPPED',
+                'action' => 'HOLD',
+                'order_id' => null,
+                'message' => 'Portfolio automation disabled.',
+                'rejection_code' => 'PAUSED',
+            ];
+        }
+
+        // First allow any existing open position's owning strategy (or active exit-capable strategy) to execute SELL exits.
+        $openPos = PaperPosition::query()
+            ->where('portfolio_id', $portfolio->id)
+            ->where('instrument_id', $instrument->id)
+            ->where('status', PositionStatus::Open->value)
+            ->first();
+
+        if ($openPos !== null) {
+            $ownerStrategyId = PaperOrder::query()
+                ->where('portfolio_id', $portfolio->id)
+                ->where('instrument_id', $instrument->id)
+                ->where('side', OrderSide::Buy->value)
+                ->where('status', OrderStatus::Filled->value)
+                ->whereNotNull('strategy_id')
+                ->latest('id')
+                ->value('strategy_id');
+
+            $exitStrategy = $ownerStrategyId !== null
+                ? TradingStrategy::query()->whereKey($ownerStrategyId)->where('status', 'ACTIVE')->first()
+                : null;
+
+            if ($exitStrategy !== null) {
+                return $this->evaluateAndExecute(
+                    portfolio: $portfolio,
+                    strategy: $exitStrategy,
+                    instrument: $instrument,
+                    timeframe: $timeframe,
+                    enforceScheduleGates: $enforceScheduleGates,
+                    asOf: $asOf,
+                    runUuid: $runUuid,
+                );
+            }
+        }
+
+        $feed = $this->marketDataService->fetchEligibleFeedForPortfolio(
+            portfolio: $portfolio,
+            instrument: $instrument,
+            timeframe: $timeframe,
+            minBars: 20,
+            asOf: $clock,
+            validateStaleness: $enforceScheduleGates,
+        );
+
+        if (! ($feed['ok'] ?? false)) {
+            return [
+                'status' => 'SKIPPED',
+                'action' => 'HOLD',
+                'order_id' => null,
+                'message' => (string) ($feed['reason'] ?? 'Insufficient market feed.'),
+                'rejection_code' => $feed['rejection_code'] ?? 'INSUFFICIENT_DATA',
+            ];
+        }
+
+        $candles = $feed['candles'];
+        $latestCandleTime = $feed['latest_candle_time'];
+
+        // Persist MarketIntelligenceSnapshot idempotently once per candle when data is eligible.
+        if ($latestCandleTime !== null && count($candles) >= 21) {
+            $snapshotExists = MarketIntelligenceSnapshot::query()
+                ->where('instrument_id', $instrument->id)
+                ->where('timeframe', $timeframe)
+                ->where('data_mode', $dataMode)
+                ->where('candle_time', $latestCandleTime->format('Y-m-d H:i:s'))
+                ->exists();
+            if (! $snapshotExists) {
+                try {
+                    app(MarketIntelligenceService::class)->persistSnapshot($instrument, $timeframe, $portfolio->user, $portfolio);
+                } catch (Throwable) {
+                    // Telemetry snapshot failure must never abort trading scan.
+                }
+            }
+        }
+
+        $predictiveShadowMode = (bool) config('trading.learning.predictive.shadow_mode', true);
+        $baselineForecast = null;
+        if ((bool) config('trading.learning.predictive.enabled', true)) {
+            $predSvc = app(MarketPredictionService::class);
+            $baselineForecast = $predSvc->predictForInstrument(
+                instrument: $instrument,
+                timeframe: $timeframe,
+                portfolio: $portfolio,
+                strategy: null,
+                candlesOverride: $candles,
+                horizonCode: $timeframe === '1d' ? '1d' : '15m',
+                asOf: $clock,
+            );
+            $predSvc->recordPrediction(
+                forecast: $baselineForecast,
+                instrument: $instrument,
+                portfolio: $portfolio,
+                strategy: null,
+                wasExecuted: false,
+                shadowModeOverride: $predictiveShadowMode,
+                predictedAt: $clock?->copy()->utc(),
+            );
+        }
+
+        $selection = app(StrategySelectorService::class)->selectBestStrategy(
+            portfolio: $portfolio,
+            instrument: $instrument,
+            timeframe: $timeframe,
+            candles: $candles,
+            asOf: $clock,
+            enforcePredictiveFilter: ! $predictiveShadowMode,
+        );
+
+        $selectedStrategyId = $selection['selected_strategy_id'] ?? null;
+        if ($selection['decision'] === 'BUY' && $selectedStrategyId !== null) {
+            $chosen = TradingStrategy::query()->find($selectedStrategyId);
+            if ($chosen !== null) {
+                $execResult = $this->evaluateAndExecute(
+                    portfolio: $portfolio,
+                    strategy: $chosen,
+                    instrument: $instrument,
+                    timeframe: $timeframe,
+                    enforceScheduleGates: $enforceScheduleGates,
+                    asOf: $asOf,
+                    runUuid: $runUuid,
+                );
+                $execResult['selection'] = $selection;
+
+                return $execResult;
+            }
+        }
+
+        $anchorStrategy = TradingStrategy::query()
+            ->where('status', 'ACTIVE')
+            ->where('is_experimental', false)
+            ->orderBy('id')
+            ->first();
+
+        if ($anchorStrategy !== null) {
+            $this->logDecision(
+                runUuid: $runUuid,
+                portfolio: $portfolio,
+                strategy: $anchorStrategy,
+                instrument: $instrument,
+                orderId: null,
+                strategyVersion: $this->resolveStrategyVersionLabel($anchorStrategy),
+                executionMode: $dataMode,
+                dataSource: $feed['data_source'] ?? $this->resolveEffectiveDataSource($portfolio, $instrument),
+                timeframe: $timeframe,
+                candleTime: $latestCandleTime,
+                durationMs: $this->elapsedMs($startedAt),
+                decision: 'HOLD',
+                rejectionCode: 'NO_QUALIFYING_STRATEGY',
+                reason: (string) ($selection['reason'] ?? 'StrategySelector recommended HOLD.'),
+                indicators: [
+                    'predictive_shadow_mode' => $predictiveShadowMode,
+                    'predictive_forecast' => $baselineForecast,
+                    'strategy_selection' => $selection,
+                ],
+            );
+        }
+
+        return [
+            'status' => 'HOLD',
+            'action' => 'HOLD',
+            'order_id' => null,
+            'message' => (string) ($selection['reason'] ?? 'StrategySelector recommended HOLD.'),
+            'rejection_code' => 'NO_QUALIFYING_STRATEGY',
+            'selection' => $selection,
+        ];
+    }
+
+    private function resolveEffectiveDataSource(PaperPortfolio $portfolio, Instrument $instrument): string
+    {
+        $mode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        if ($mode === 'DEMO') {
+            return 'demo_simulated';
+        }
+        if ($mode === 'LIVE_MARKET_PAPER') {
+            $src = strtolower(trim((string) ($instrument->data_source ?: '')));
+
+            return (! $instrument->is_demo_data && $src !== '' && $src !== 'demo' && $src !== 'demo_simulated')
+                ? (string) $instrument->data_source
+                : (string) config('trading.market_data.primary_provider', 'upstox');
+        }
+
+        return $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'historical_replay');
     }
 
     /**
@@ -2030,13 +2290,15 @@ class AutomatedTradingService
         $sl = (float) $position->stop_loss_price;
         $tp = $position->target_price !== null ? (float) $position->target_price : null;
 
+        $spotSource = $this->resolveEffectiveDataSource($portfolio, $position->instrument);
+
         if ($sl > 0.0 && $ltp <= $sl) {
             return [
                 'stale' => false,
                 'exit_reason' => 'STOP_LOSS',
                 'execution_price' => $ltp,
                 'policy' => 'SPOT_LTP_TRIGGER',
-                'data_source' => $position->instrument->is_demo_data ? 'demo_simulated' : 'market_quote',
+                'data_source' => $spotSource,
                 'candle_time' => $clock,
             ];
         }
@@ -2047,7 +2309,7 @@ class AutomatedTradingService
                 'exit_reason' => 'TARGET',
                 'execution_price' => $ltp,
                 'policy' => 'SPOT_LTP_TRIGGER',
-                'data_source' => $position->instrument->is_demo_data ? 'demo_simulated' : 'market_quote',
+                'data_source' => $spotSource,
                 'candle_time' => $clock,
             ];
         }
@@ -2057,7 +2319,7 @@ class AutomatedTradingService
             'exit_reason' => null,
             'execution_price' => $ltp,
             'policy' => 'SPOT_HOLD',
-            'data_source' => $position->instrument->is_demo_data ? 'demo_simulated' : 'market_quote',
+            'data_source' => $spotSource,
             'candle_time' => $clock,
         ];
     }

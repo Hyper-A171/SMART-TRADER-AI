@@ -56,11 +56,23 @@ Schedule::command('trading:sync-market-data --mode=candles --timeframe=15m')
     ->withoutOverlapping(5)
     ->name('nse-market-data-sync-15m');
 
+Schedule::command('trading:sync-market-data --mode=candles --timeframe=15m')
+    ->dailyAt('15:35')
+    ->timezone($timezone)
+    ->withoutOverlapping(5)
+    ->name('nse-market-data-sync-15m-close');
+
 Schedule::command('trading:sync-market-data --mode=candles --timeframe=1d')
     ->dailyAt($dailySync->format('H:i'))
     ->timezone($timezone)
     ->withoutOverlapping(5)
     ->name('nse-market-data-sync-1d');
+
+Schedule::command('trading:sync-market-data --mode=candles --timeframe=1d')
+    ->dailyAt('16:05')
+    ->timezone($timezone)
+    ->withoutOverlapping(5)
+    ->name('nse-market-data-sync-1d-retry');
 
 Schedule::command('trading:run-automation --timeframe=15m --queued')
     ->cron('2,17,32,47 * * * *')

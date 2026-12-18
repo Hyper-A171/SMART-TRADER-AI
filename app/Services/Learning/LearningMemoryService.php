@@ -49,6 +49,47 @@ class LearningMemoryService
             return null;
         }
 
+        // Prevent system calculation or legacy tick-size bugs from contaminating genuine strategy performance memories.
+        if ($investigation->decision_quality_category === 'DATA_OR_EXECUTION_ERROR') {
+            $errKey = sprintf(
+                'syserr:%d:%d:%d:%s',
+                (int) ($trade->portfolio_id ?? 0),
+                (int) ($strategyId ?? 0),
+                (int) ($instrumentId ?? 0),
+                $regime
+            );
+
+            return $this->upsertSafe($ownerScopeId, $dataMode, $errKey, [
+                'user_id' => $userId,
+                'portfolio_id' => $trade->portfolio_id,
+                'strategy_id' => $strategyId,
+                'instrument_id' => $instrumentId,
+                'memory_type' => 'SYSTEM_EXECUTION_ERROR',
+                'market_regime' => $regime,
+                'sample_size' => 1,
+                'win_count' => 0,
+                'loss_count' => 0,
+                'bayesian_alpha' => 2.0,
+                'bayesian_beta' => 2.0,
+                'posterior_win_prob' => 0.5000,
+                'confidence_low' => 0.0,
+                'confidence_high' => 1.0,
+                'expectancy' => 0.0,
+                'profit_factor' => 0.0,
+                'max_drawdown_pct' => 0.0,
+                'avg_slippage' => 0.0,
+                'avg_charges' => round((float) $trade->total_charges, 4),
+                'evidence_json' => [
+                    'latest_trade_id' => $trade->id,
+                    'excluded_from_strategy_edge' => true,
+                    'latest_root_cause' => $report->root_cause_category,
+                    'decision_quality_category' => 'DATA_OR_EXECUTION_ERROR',
+                ],
+                'notes' => sprintf('System execution/tick contamination excluded from strategy edge (%s): Trade #%d.', $regime, $trade->id),
+                'last_observed_at' => Carbon::now(),
+            ]);
+        }
+
         $memoryType = match ($investigation->decision_quality_category) {
             'SUCCESSFUL_REPEATABLE' => 'SUCCESS_PATTERN',
             'NORMAL_MARKET_LOSS', 'UNKNOWN' => 'DECISION_EVIDENCE',
@@ -69,7 +110,9 @@ class LearningMemoryService
             ->where('strategy_id', $strategyId)
             ->where('instrument_id', $instrumentId)
             ->when($verifiedFrom, fn ($q) => $q->where('entered_at', '>=', $verifiedFrom))
-            ->whereHas('investigation', fn ($q) => $q->where('entry_regime', $regime))
+            ->whereHas('investigation', fn ($q) => $q
+                ->where('entry_regime', $regime)
+                ->where('decision_quality_category', '!=', 'DATA_OR_EXECUTION_ERROR'))
             ->orderBy('id')
             ->get();
 
@@ -157,6 +200,7 @@ class LearningMemoryService
         ?int $experimentId,
         string $notes,
         array $evidence = [],
+        ?string $horizonCode = null,
     ): LearningMemory {
         $ownerScopeId = (int) ($userId ?? 0);
         $normalizedMode = strtoupper(trim($dataMode ?: 'DEMO'));
@@ -170,6 +214,7 @@ class LearningMemoryService
             'experiment_id' => $experimentId,
             'memory_type' => $memoryType,
             'market_regime' => (string) ($evidence['market_regime'] ?? 'ANY'),
+            'horizon_code' => $horizonCode ?? ($evidence['horizon_code'] ?? null),
             'sample_size' => (int) ($evidence['sample_size'] ?? 0),
             'win_count' => (int) ($evidence['win_count'] ?? 0),
             'loss_count' => (int) ($evidence['loss_count'] ?? 0),

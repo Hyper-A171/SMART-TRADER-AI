@@ -38,7 +38,10 @@ return [
         // Only affects scoped, validated LIVE_MARKET_PAPER entry rules.
         'paper_adaptation' => (bool) env('PAPER_LEARNING_ENABLED', true),
         'min_validation_trades' => (int) env('TRADING_MIN_VALIDATION_TRADES', 5),
-        'statistical_min_trades' => (int) env('TRADING_STATISTICAL_MIN_TRADES', 5),
+        'statistical_min_trades' => (int) env('TRADING_STATISTICAL_MIN_TRADES', 10),
+        'promotion_min_trades' => (int) env('TRADING_PROMOTION_MIN_TRADES', 10),
+        'require_walk_forward_for_promotion' => (bool) env('TRADING_REQUIRE_WF_PROMOTION', true),
+        'require_bonferroni_promotion' => (bool) env('TRADING_REQUIRE_BONFERRONI_PROMOTION', true),
         'full_statistical_sample_target' => (int) env('TRADING_FULL_STAT_SAMPLE_TARGET', 30),
         'min_decision_sample' => (int) env('TRADING_LEARNING_DECISION_MIN_SAMPLE', 5),
         'min_adaptive_confidence' => (float) env('TRADING_LEARNING_MIN_CONFIDENCE', 0.32),

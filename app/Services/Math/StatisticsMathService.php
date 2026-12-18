@@ -672,4 +672,149 @@ class StatisticsMathService
             'is_positive_ev' => $ev > 0.0,
         ];
     }
+
+    /**
+     * Compute multiclass Brier, log-loss, directional ECE, balanced accuracy, macro F1,
+     * per-class precision/recall/F1, confusion matrix, and naive majority baseline.
+     *
+     * @param  array<int, array<string, float>>  $predictedProbsRows
+     * @param  array<int, string>  $actualLabels
+     * @param  array<int, string>  $predictedLabels
+     * @param  array<int, string>  $classes
+     * @return array<string, mixed>
+     */
+    public function multiclassMetrics(
+        array $predictedProbsRows,
+        array $actualLabels,
+        array $predictedLabels,
+        array $classes = ['BULLISH', 'BEARISH', 'SIDEWAYS'],
+    ): array {
+        $n = min(count($predictedProbsRows), count($actualLabels), count($predictedLabels));
+        if ($n === 0) {
+            return [
+                'count' => 0,
+                'accuracy_pct' => null,
+                'balanced_accuracy_pct' => null,
+                'macro_f1' => null,
+                'multiclass_brier' => null,
+                'multiclass_log_loss' => null,
+                'directional_ece' => null,
+                'majority_baseline_class' => null,
+                'majority_baseline_pct' => null,
+                'excess_over_baseline_pct' => null,
+                'per_class' => [],
+                'confusion_matrix' => [],
+                'predicted_distribution' => [],
+                'actual_distribution' => [],
+            ];
+        }
+
+        $brierSum = 0.0;
+        $logLossSum = 0.0;
+        $correct = 0;
+        $actualCounts = array_fill_keys($classes, 0);
+        $predCounts = array_fill_keys($classes, 0);
+        $confusion = [];
+        foreach ($classes as $a) {
+            $confusion[$a] = array_fill_keys($classes, 0);
+        }
+
+        $maxConfs = [];
+        $hitBins = [];
+
+        for ($i = 0; $i < $n; $i++) {
+            $actual = in_array($actualLabels[$i], $classes, true) ? $actualLabels[$i] : $classes[count($classes) - 1];
+            $pred = in_array($predictedLabels[$i], $classes, true) ? $predictedLabels[$i] : $classes[count($classes) - 1];
+            $probs = $predictedProbsRows[$i];
+
+            $actualCounts[$actual] = ($actualCounts[$actual] ?? 0) + 1;
+            $predCounts[$pred] = ($predCounts[$pred] ?? 0) + 1;
+            $confusion[$actual][$pred] = ($confusion[$actual][$pred] ?? 0) + 1;
+
+            $isHit = $actual === $pred;
+            if ($isHit) {
+                $correct++;
+            }
+
+            $sumP = 0.0;
+            $normProbs = [];
+            foreach ($classes as $c) {
+                $p = max(0.0, (float) ($probs[$c] ?? 0.0));
+                $normProbs[$c] = $p;
+                $sumP += $p;
+            }
+            if ($sumP <= 1e-9) {
+                $uniform = 1.0 / count($classes);
+                foreach ($classes as $c) {
+                    $normProbs[$c] = $uniform;
+                }
+            } else {
+                foreach ($classes as $c) {
+                    $normProbs[$c] /= $sumP;
+                }
+            }
+
+            $rowBrier = 0.0;
+            foreach ($classes as $c) {
+                $y = $actual === $c ? 1.0 : 0.0;
+                $diff = $normProbs[$c] - $y;
+                $rowBrier += $diff * $diff;
+            }
+            $brierSum += $rowBrier;
+            $logLossSum += -log(max(1e-6, min(1.0 - 1e-6, $normProbs[$actual])));
+
+            $maxConfs[] = (float) ($normProbs[$pred] ?? (1.0 / count($classes)));
+            $hitBins[] = $isHit ? 1.0 : 0.0;
+        }
+
+        $perClass = [];
+        $recallSum = 0.0;
+        $recallClasses = 0;
+        $f1Sum = 0.0;
+        foreach ($classes as $c) {
+            $tp = $confusion[$c][$c];
+            $act = $actualCounts[$c];
+            $pred = $predCounts[$c];
+            $precision = $pred > 0 ? $tp / $pred : 0.0;
+            $recall = $act > 0 ? $tp / $act : 0.0;
+            $f1 = ($precision + $recall) > 0.0 ? (2.0 * $precision * $recall) / ($precision + $recall) : 0.0;
+            $perClass[$c] = [
+                'precision' => round($precision, 4),
+                'recall' => round($recall, 4),
+                'f1' => round($f1, 4),
+                'actual_count' => $act,
+                'predicted_count' => $pred,
+                'true_positive' => $tp,
+            ];
+            if ($act > 0) {
+                $recallSum += $recall;
+                $recallClasses++;
+            }
+            $f1Sum += $f1;
+        }
+
+        arsort($actualCounts);
+        $majorityClass = (string) array_key_first($actualCounts);
+        $majorityCount = (int) ($actualCounts[$majorityClass] ?? 0);
+        $accuracyPct = round(($correct / $n) * 100.0, 2);
+        $baselinePct = round(($majorityCount / $n) * 100.0, 2);
+        $eceSummary = $this->calibrationSummary($maxConfs, $hitBins, 5);
+
+        return [
+            'count' => $n,
+            'accuracy_pct' => $accuracyPct,
+            'balanced_accuracy_pct' => $recallClasses > 0 ? round(($recallSum / $recallClasses) * 100.0, 2) : null,
+            'macro_f1' => round($f1Sum / count($classes), 4),
+            'multiclass_brier' => round($brierSum / $n, 6),
+            'multiclass_log_loss' => round($logLossSum / $n, 6),
+            'directional_ece' => $eceSummary['ece'],
+            'majority_baseline_class' => $majorityClass,
+            'majority_baseline_pct' => $baselinePct,
+            'excess_over_baseline_pct' => round($accuracyPct - $baselinePct, 2),
+            'per_class' => $perClass,
+            'confusion_matrix' => $confusion,
+            'predicted_distribution' => $predCounts,
+            'actual_distribution' => $actualCounts,
+        ];
+    }
 }

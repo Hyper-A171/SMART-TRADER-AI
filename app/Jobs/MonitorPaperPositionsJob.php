@@ -80,9 +80,7 @@ class MonitorPaperPositionsJob implements ShouldBeUnique, ShouldQueue
             }
 
             try {
-                if (! $protectionOnly) {
-                    $this->refreshDelayedQuotes($portfolio);
-                }
+                $this->refreshDelayedQuotes($portfolio);
             } catch (Throwable $error) {
                 // The monitor must still record the outage if synchronization failed.
                 report($error);
@@ -144,9 +142,9 @@ class MonitorPaperPositionsJob implements ShouldBeUnique, ShouldQueue
         }
         $sync->release();
 
-        // Coalesce catch-up requests across portfolios. The command retains cooldown and token guards.
-        if (Cache::add('monitor:refresh:'.$provider, true, 30)) {
-            Artisan::call('trading:sync-market-data', ['--mode' => 'quotes']);
+        // Coalesce catch-up requests across portfolios (15s TTL stays inside 30s REALTIME boundary).
+        if (Cache::add('monitor:refresh:'.$provider, true, 15)) {
+            Artisan::call('trading:sync-market-data', ['--mode' => 'quotes', '--positions-only' => true]);
         }
     }
 

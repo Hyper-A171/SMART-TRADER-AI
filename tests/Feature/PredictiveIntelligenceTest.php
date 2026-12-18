@@ -296,7 +296,11 @@ class PredictiveIntelligenceTest extends TestCase
             'is_completed' => true,
         ]);
 
-        $res = $predSvc->resolvePendingPredictions($nextCandleTime->copy()->addMinutes(5)->utc());
+        // Wait while target 15m candle is still forming (+5m < +15m close), then resolve once completed (+16m).
+        $waitingRes = $predSvc->resolvePendingPredictions($nextCandleTime->copy()->addMinutes(5)->utc());
+        $this->assertSame(0, $waitingRes['resolved']);
+
+        $res = $predSvc->resolvePendingPredictions($nextCandleTime->copy()->addMinutes(16)->utc());
         $this->assertSame(1, $res['resolved']);
 
         $p1->refresh();

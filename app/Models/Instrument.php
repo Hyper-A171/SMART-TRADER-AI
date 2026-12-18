@@ -69,6 +69,44 @@ class Instrument extends Model
     }
 
     /**
+     * Resolve tick size for historical backtesting without fabricating tick_history verification dates.
+     * Rejects ambiguous legacy integer ticks (>= 1.0); flags pre-observation dates explicitly as unverified.
+     *
+     * @return array{tick_size: float, verified_at_date: bool, tick_status: string, verification_start_ist: ?string}
+     */
+    public function resolveHistoricalBacktestTick(?string $candleTimeIst = null): array
+    {
+        $history = $this->tick_history ?? [];
+        ksort($history);
+        $earliestIst = $history !== [] ? (string) array_key_first($history) : null;
+
+        try {
+            return [
+                'tick_size' => $this->executionTickSize($candleTimeIst),
+                'verified_at_date' => true,
+                'tick_status' => 'VERIFIED_TICK_AT_DATE',
+                'verification_start_ist' => $earliestIst,
+            ];
+        } catch (\InvalidArgumentException $e) {
+            if ($e->getMessage() !== 'No verified tick for this historical date.') {
+                throw $e;
+            }
+
+            $tick = $this->tick_size !== null ? (float) $this->tick_size : 0.0;
+            if (! in_array($tick, self::EQUITY_TICKS, true) || $tick >= 1.0) {
+                throw $e;
+            }
+
+            return [
+                'tick_size' => $tick,
+                'verified_at_date' => false,
+                'tick_status' => 'UNVERIFIED_HISTORICAL_TICK',
+                'verification_start_ist' => $earliestIst,
+            ];
+        }
+    }
+
+    /**
      * @return array<string, string>
      */
     protected function casts(): array

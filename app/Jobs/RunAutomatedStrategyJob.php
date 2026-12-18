@@ -97,6 +97,24 @@ class RunAutomatedStrategyJob implements ShouldBeUnique, ShouldQueue
             }
         }
 
+        if ($this->strategyId <= 0) {
+            $instrument = Instrument::query()->find($this->instrumentId);
+            if ($instrument === null) {
+                return;
+            }
+
+            $automatedTrading->evaluateInstrumentWithSelector(
+                portfolio: $portfolio,
+                instrument: $instrument,
+                timeframe: $this->timeframe,
+                enforceScheduleGates: $this->enforceScheduleGates,
+                asOf: $asOf,
+                runUuid: $this->runUuid,
+            );
+
+            return;
+        }
+
         $strategy = TradingStrategy::query()->find($this->strategyId);
         $instrument = Instrument::query()->find($this->instrumentId);
 

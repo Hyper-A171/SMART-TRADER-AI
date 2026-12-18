@@ -205,6 +205,14 @@
                         <span>&bull; False: {{ number_format((float) $f15['prob_false_breakout'] * 100.0, 0) }}%</span>
                         <span>&bull; Logged: {{ (int) ($predMetrics['total_predictions'] ?? 0) }} ({{ (int) ($predMetrics['resolved_count'] ?? 0) }} res)</span>
                     </div>
+                    @php $latestSelLog = ($adv['recent_strategy_selections'] ?? collect())->first(); @endphp
+                    @if ($latestSelLog !== null)
+                        @php $latestSel = $latestSelLog->indicators_json['strategy_selection'] ?? []; @endphp
+                        <div class="mt-1 small text-muted" style="font-size:0.72rem;">
+                            Selector: <strong>{{ $latestSel['selected_strategy_code'] ?? 'HOLD' }}</strong>
+                            ({{ $latestSelLog->instrument?->symbol ?? 'NSE' }})
+                        </div>
+                    @endif
                 @else
                     <div class="text-muted py-2">
                         {{ $f15['explanation'] ?? 'Insufficient historical candles (minimum 35) for quantitative probability prediction.' }}

@@ -89,11 +89,15 @@ class PostTradeInvestigationService
             $predictedReturnPct = round((((float) $trade->target_price - $entry) / $entry) * 100.0, 4);
         }
 
-        // 1. Calculation verification (accounting reconciliation).
+        // 1. Calculation verification (accounting reconciliation + historical tick-bug detection).
         $expectedGross = ($exit - $entry) * $qty;
         $expectedNet = $grossPnl - $charges;
         $calcDiff = max(abs($grossPnl - $expectedGross), abs($netPnl - $expectedNet));
         $hasCalculationError = $calcDiff > 0.05;
+        $isTickContaminated = $this->detectHistoricalTickContamination($trade);
+        if ($isTickContaminated) {
+            $findings[] = 'System execution bug detected: trade fill reflects integer/paise tick-size contamination rather than genuine strategy alpha.';
+        }
 
         // 2. Risk/Reward entry & realized audit.
         $plannedRr = null;
@@ -137,7 +141,10 @@ class PostTradeInvestigationService
         $findings = [];
         $severity = 'LOW';
 
-        if ($hasCalculationError) {
+        if ($isTickContaminated) {
+            $rootCause = 'EXECUTION_TICK_SIZE_ERROR';
+            $severity = 'HIGH';
+        } elseif ($hasCalculationError) {
             $rootCause = 'CALCULATION_DISCREPANCY';
             $severity = 'HIGH';
             $findings[] = sprintf('P&L reconciliation discrepancy of ₹%.4f detected.', $calcDiff);
@@ -454,7 +461,18 @@ class PostTradeInvestigationService
         $netLossAbs = abs((float) $trade->net_pnl);
         $entryPrice = (float) $trade->entry_price;
 
-        if ($hasCalculationError) {
+        if ($this->detectHistoricalTickContamination($trade)) {
+            $insights[] = [
+                'insight_type' => 'EXECUTION_NOTE',
+                'category_code' => 'EXECUTION_TICK_SIZE_ERROR',
+                'classification' => 'CONFIRMED',
+                'confidence_score' => 0.9900,
+                'market_regime' => $exitRegime,
+                'is_reusable_pattern' => false,
+                'evidence_json' => ['entry_price' => $entryPrice, 'exit_price' => (float) $trade->exit_price, 'tick_size' => $trade->instrument?->tick_size],
+                'description' => 'System execution error: legacy integer tick-size rounding contaminated trade P&L (excluded from strategy edge).',
+            ];
+        } elseif ($hasCalculationError) {
             $insights[] = [
                 'insight_type' => 'LOSS_FACTOR',
                 'category_code' => 'CALCULATION_DISCREPANCY',
@@ -1335,7 +1353,7 @@ class PostTradeInvestigationService
             $needsWork = $investigation->status === 'INSUFFICIENT_DATA'
                 || $currentCategory === null
                 || $currentCategory === 'UNKNOWN'
-                || ! $hasMemoryRow;
+                || (! $onlyMissingOrUnknown && ! $hasMemoryRow);
 
             if (! $needsWork) {
                 continue;
@@ -1644,8 +1662,32 @@ class PostTradeInvestigationService
             'outcome_type' => $outcomeType,
             'exit_category' => $exitCategory,
             'has_calculation_error' => $hasCalculationError,
+            'is_system_tick_bug' => $this->detectHistoricalTickContamination($trade),
             'insight_codes' => array_values(array_unique(array_column($insightCandidates, 'category_code'))),
         ];
+    }
+
+    private function detectHistoricalTickContamination(PaperTrade $trade): bool
+    {
+        if ($trade->historical_tick_status === 'SYSTEM_TICK_BUG_AFFECTED') {
+            return true;
+        }
+
+        $instrument = $trade->instrument;
+        if ($instrument !== null && $instrument->tick_size !== null && (float) $instrument->tick_size >= 1.0) {
+            return true;
+        }
+
+        $mode = strtoupper((string) ($trade->data_mode ?: ($trade->portfolio?->data_mode ?: 'DEMO')));
+        $entry = (float) $trade->entry_price;
+        $exit = (float) $trade->exit_price;
+        $bothIntegerPrices = abs($entry - round($entry)) < 1e-6 && abs($exit - round($exit)) < 1e-6;
+
+        return $mode === 'LIVE_MARKET_PAPER'
+            && strtolower((string) $trade->data_source) === 'demo_simulated'
+            && $bothIntegerPrices
+            && $instrument !== null
+            && (float) ($instrument->tick_size ?? 0.05) < 1.0;
     }
 
     /**
@@ -1671,7 +1713,14 @@ class PostTradeInvestigationService
     ): string {
         $codes = array_column($insightCandidates, 'category_code');
 
-        if ($hasCalculationError || in_array('CALCULATION_DISCREPANCY', $codes, true) || ($entrySnap['is_stale'] ?? false) || ($exitSnap['is_stale'] ?? false)) {
+        if (
+            $hasCalculationError
+            || (bool) ($mathEvidence['is_system_tick_bug'] ?? false)
+            || in_array('CALCULATION_DISCREPANCY', $codes, true)
+            || in_array('EXECUTION_TICK_SIZE_ERROR', $codes, true)
+            || ($entrySnap['is_stale'] ?? false)
+            || ($exitSnap['is_stale'] ?? false)
+        ) {
             return 'DATA_OR_EXECUTION_ERROR';
         }
 
@@ -1691,14 +1740,20 @@ class PostTradeInvestigationService
             return 'FALSE_BREAKOUT';
         }
 
-        if (in_array('REGIME_MISMATCH', $codes, true) || in_array('CHOPPY_MARKET_ENTRY', $codes, true)) {
+        if (
+            in_array('REGIME_MISMATCH', $codes, true)
+            || in_array('CHOPPY_MARKET_ENTRY', $codes, true)
+            || in_array('SIDEWAYS_MARKET_ENTRY', $codes, true)
+        ) {
             return 'REGIME_MISMATCH';
         }
 
         $isReturnAnomaly = (bool) ($mathEvidence['entry_return_anomaly']['is_anomaly'] ?? false);
         if (
-            in_array('POOR_ENTRY_RISK_REWARD', $codes, true)
+            in_array('POOR_RISK_REWARD', $codes, true)
+            || in_array('POOR_ENTRY_RISK_REWARD', $codes, true)
             || in_array('ADVERSE_SIGNAL_EXIT', $codes, true)
+            || in_array('INCORRECT_ENTRY_TIMING', $codes, true)
             || $isReturnAnomaly
             || ($plannedRr !== null && $plannedRr < 1.2)
         ) {
@@ -1712,7 +1767,7 @@ class PostTradeInvestigationService
             return 'INCORRECT_DECISION';
         }
 
-        if (in_array($exitCategory, ['STOP_LOSS', 'STRATEGY_EXIT', 'EOD_SQUARE_OFF'], true)) {
+        if (in_array($exitCategory, ['STOP_LOSS', 'STRATEGY', 'STRATEGY_EXIT', 'SQUARE_OFF', 'EOD_SQUARE_OFF', 'INTRADAY_SQUARE_OFF'], true)) {
             return 'NORMAL_MARKET_LOSS';
         }
 

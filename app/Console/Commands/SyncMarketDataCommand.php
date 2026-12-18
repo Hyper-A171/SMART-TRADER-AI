@@ -193,10 +193,10 @@ class SyncMarketDataCommand extends Command
 
                 $latestTradingSessionDate = null;
                 if ($timeframe === '15m' && ! $this->option('force') && ! $marketOpen) {
-                    $latestTradingSessionDate = $calendarService->latestCompletedDailyDate($istNow)
-                        ?? ($calendarService->isTradingDay($istNow) && $istNow->format('H:i') >= (string) config('trading.nse_calendar.close_time', '15:30')
-                            ? $istNow->toDateString()
-                            : null);
+                    $closeHmNow = (string) config('trading.nse_calendar.close_time', '15:30');
+                    $latestTradingSessionDate = ($calendarService->isTradingDay($istNow) && $istNow->format('H:i') >= $closeHmNow)
+                        ? $istNow->toDateString()
+                        : $calendarService->latestCompletedDailyDate($istNow);
                 }
 
                 $upsertedTotal = 0;
@@ -214,7 +214,7 @@ class SyncMarketDataCommand extends Command
                         ->where('is_completed', true)
                         ->count();
 
-                    // Outside NSE hours, skip redundant 15m API calls when initial backfill is complete and post-close sync is already recorded.
+                    // Outside NSE hours, skip redundant 15m API calls only after the final closing 15m bar (15:15 IST) is stored.
                     if (
                         $timeframe === '15m'
                         && ! $this->option('force')
@@ -229,9 +229,17 @@ class SyncMarketDataCommand extends Command
                             ->where('is_completed', true)
                             ->max('candle_time');
 
+                        $sessionInfo = $calendarService->sessionDetails(
+                            Carbon::parse($latestTradingSessionDate.' 12:00:00', $calendarService->timezone())
+                        );
+                        $closeHm = (string) ($sessionInfo['close_time'] ?? config('trading.nse_calendar.close_time', '15:30'));
+                        $expectedFinalBarIst = Carbon::parse($latestTradingSessionDate.' '.$closeHm.':00', $calendarService->timezone())
+                            ->subMinutes(15)
+                            ->format('Y-m-d H:i:s');
+
                         $closedSyncKey = sprintf('md:15m_closed_synced:%d:%s', $inst->id, $latestTradingSessionDate);
-                        $hasLatestSessionBar = $latestCandleDate !== null && substr((string) $latestCandleDate, 0, 10) >= $latestTradingSessionDate;
-                        if ($hasLatestSessionBar || Cache::has($closedSyncKey)) {
+                        $hasFinalSessionBar = $latestCandleDate !== null && (string) $latestCandleDate >= $expectedFinalBarIst;
+                        if ($hasFinalSessionBar || Cache::has($closedSyncKey)) {
                             $skippedClosedSymbols++;
 
                             continue;
@@ -257,7 +265,22 @@ class SyncMarketDataCommand extends Command
                         && $latestTradingSessionDate !== null
                         && in_array($run->status, ['COMPLETED', 'OK'], true)
                     ) {
-                        Cache::put(sprintf('md:15m_closed_synced:%d:%s', $inst->id, $latestTradingSessionDate), true, now()->addDays(5));
+                        $sessionInfoAfter = $calendarService->sessionDetails(
+                            Carbon::parse($latestTradingSessionDate.' 12:00:00', $calendarService->timezone())
+                        );
+                        $closeHmAfter = (string) ($sessionInfoAfter['close_time'] ?? config('trading.nse_calendar.close_time', '15:30'));
+                        $expectedFinalBarAfter = Carbon::parse($latestTradingSessionDate.' '.$closeHmAfter.':00', $calendarService->timezone())
+                            ->subMinutes(15)
+                            ->format('Y-m-d H:i:s');
+                        $maxStoredAfter = MarketCandle::query()
+                            ->where('instrument_id', $inst->id)
+                            ->where('timeframe', '15m')
+                            ->where('is_demo', false)
+                            ->where('is_completed', true)
+                            ->max('candle_time');
+                        if ($maxStoredAfter !== null && (string) $maxStoredAfter >= $expectedFinalBarAfter) {
+                            Cache::put(sprintf('md:15m_closed_synced:%d:%s', $inst->id, $latestTradingSessionDate), true, now()->addDays(5));
+                        }
                     }
 
                     if (in_array($run->status, ['FAILED', 'PARTIAL'], true)) {
@@ -279,6 +302,10 @@ class SyncMarketDataCommand extends Command
                 }
 
                 if (! $rateLimited) {
+                    if ($upsertedTotal > 0 && config('trading.learning.predictive.enabled', true) && in_array($timeframe, ['15m', '1d'], true)) {
+                        $this->generateShadowPredictionsForWatchlist($watchlist, $timeframe);
+                    }
+
                     $totalCount = $watchlist->count();
                     $heartbeatStatus = match (true) {
                         $totalCount > 0 && $failedSymbols === $totalCount && $upsertedTotal === 0 => 'FAILED',
@@ -380,5 +407,54 @@ class SyncMarketDataCommand extends Command
         ]);
 
         $connection->update(['token_warning_sent_at' => Carbon::now()]);
+    }
+
+    /**
+     * Automatically persist deduplicated Shadow Mode multi-horizon forecasts after real candle syncs
+     * so 15m, 1h, and 1d horizons remain populated without duplicating strategy-agnostic rows.
+     *
+     * @param  iterable<int, Instrument>  $watchlist
+     */
+    private function generateShadowPredictionsForWatchlist(iterable $watchlist, string $timeframe): void
+    {
+        $livePortfolios = PaperPortfolio::query()
+            ->where('is_active', true)
+            ->where('is_paper_only', true)
+            ->where('data_mode', 'LIVE_MARKET_PAPER')
+            ->get();
+
+        if ($livePortfolios->isEmpty()) {
+            return;
+        }
+
+        $predSvc = app(\App\Services\Learning\MarketPredictionService::class);
+        $horizons = $timeframe === '15m' ? ['15m', '1h'] : ['1d'];
+        $shadowMode = (bool) config('trading.learning.predictive.shadow_mode', true);
+
+        foreach ($livePortfolios as $portfolio) {
+            foreach ($watchlist as $inst) {
+                foreach ($horizons as $horizonCode) {
+                    try {
+                        $forecast = $predSvc->predictForInstrument(
+                            instrument: $inst,
+                            timeframe: $timeframe,
+                            portfolio: $portfolio,
+                            strategy: null,
+                            horizonCode: $horizonCode,
+                        );
+                        $predSvc->recordPrediction(
+                            forecast: $forecast,
+                            instrument: $inst,
+                            portfolio: $portfolio,
+                            strategy: null,
+                            wasExecuted: false,
+                            shadowModeOverride: $shadowMode,
+                        );
+                    } catch (Throwable) {
+                        // Prediction recording failure must never interrupt market-data sync exit status.
+                    }
+                }
+            }
+        }
     }
 }

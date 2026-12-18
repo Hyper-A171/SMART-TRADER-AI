@@ -2,11 +2,17 @@
 
 namespace App\Services\Learning;
 
+use App\Enums\OrderSide;
+use App\Enums\OrderStatus;
+use App\Enums\PositionStatus;
 use App\Enums\TradingStyle;
 use App\Models\Instrument;
+use App\Models\PaperOrder;
 use App\Models\PaperPortfolio;
+use App\Models\PaperPosition;
 use App\Models\TradingStrategy;
 use App\Models\UserStrategySetting;
+use App\Services\Intelligence\MarketIntelligenceService;
 use App\Services\Strategy\StrategySignalEvaluator;
 use Carbon\Carbon;
 use Throwable;
@@ -21,6 +27,7 @@ class StrategySelectorService
         private readonly StrategySignalEvaluator $signalEvaluator,
         private readonly MarketPredictionService $predictionService,
         private readonly LearningMemoryService $memoryService,
+        private readonly AdaptiveDecisionService $adaptiveDecisionService,
     ) {}
 
     /**
@@ -36,9 +43,9 @@ class StrategySelectorService
         string $timeframe,
         array $candles,
         ?Carbon $asOf = null,
+        ?bool $enforcePredictiveFilter = null,
     ): array {
         $strategies = TradingStrategy::query()
-            ->where('is_active', true)
             ->where('status', 'ACTIVE')
             ->where('is_experimental', false)
             ->orderBy('id')
@@ -53,9 +60,25 @@ class StrategySelectorService
         $minConfidence = (float) config('trading.learning.predictive.min_confidence', 0.45);
         $maxUncertainty = (float) config('trading.learning.predictive.max_uncertainty', 0.55);
         $minEv = (float) config('trading.learning.predictive.min_ev_after_costs', 0.25);
+        $shadowMode = (bool) config('trading.learning.predictive.shadow_mode', true);
+        $applyPredictiveFilter = $enforcePredictiveFilter ?? true;
+
+        $hasConflictingExposure = PaperPosition::query()
+            ->where('portfolio_id', $portfolio->id)
+            ->where('instrument_id', $instrument->id)
+            ->where('status', PositionStatus::Open->value)
+            ->exists()
+            || PaperOrder::query()
+                ->where('portfolio_id', $portfolio->id)
+                ->where('instrument_id', $instrument->id)
+                ->where('side', OrderSide::Buy->value)
+                ->whereIn('status', [OrderStatus::Pending->value, OrderStatus::Open->value])
+                ->exists();
 
         $evaluations = [];
         $best = null;
+        $buySignalsCount = 0;
+        $sellSignalsCount = 0;
 
         foreach ($strategies as $strategy) {
             /** @var UserStrategySetting|null $setting */
@@ -108,6 +131,21 @@ class StrategySelectorService
 
             $regime = (string) ($forecast['market_regime'] ?? 'NORMAL');
             $memory = $this->memoryService->queryContextMemory($portfolio, $effectiveStrategy, $instrument, $regime);
+            $adaptive = $this->adaptiveDecisionService->evaluateDecisionContext(
+                portfolio: $portfolio,
+                strategy: $effectiveStrategy,
+                instrument: $instrument,
+                timeframe: $timeframe,
+                candles: $candles,
+                signal: $signal,
+            );
+
+            $action = (string) ($signal['action'] ?? 'HOLD');
+            if ($action === 'BUY') {
+                $buySignalsCount++;
+            } elseif ($action === 'SELL') {
+                $sellSignalsCount++;
+            }
 
             $ev = (float) ($forecast['expected_value_amount'] ?? 0.0);
             $conf = (float) ($forecast['calibrated_confidence'] ?? 0.0);
@@ -119,31 +157,43 @@ class StrategySelectorService
             $rr = ($entryPrice - $slPrice) > 0.0 ? round(($tgtPrice - $entryPrice) / ($entryPrice - $slPrice), 2) : 0.0;
 
             $rejectReasons = [];
-            if (($forecast['insufficient_data'] ?? true) === true) {
-                $rejectReasons[] = 'INSUFFICIENT_DATA';
+            $shadowRejectReasons = [];
+            if ($hasConflictingExposure) {
+                $rejectReasons[] = 'CONFLICTING_OR_OPEN_EXPOSURE';
             }
-            if (($signal['action'] ?? 'HOLD') !== 'BUY') {
+            if ($action !== 'BUY') {
                 $rejectReasons[] = 'NO_BUY_SIGNAL';
             }
             if ($rr > 0.0 && $rr < 1.5) {
                 $rejectReasons[] = 'LOW_RISK_REWARD';
             }
-            if ($ev <= $minEv) {
-                $rejectReasons[] = 'NEGATIVE_OR_LOW_EV';
-            }
-            if ($unc > $maxUncertainty) {
-                $rejectReasons[] = 'HIGH_UNCERTAINTY';
-            }
-            if ($conf < $minConfidence) {
-                $rejectReasons[] = 'LOW_CONFIDENCE';
+            if (! ($adaptive['allow_buy'] ?? true)) {
+                $rejectReasons[] = (string) ($adaptive['rejection_code'] ?? 'LOW_LEARNING_CONFIDENCE');
             }
             if (($memory['sample_size'] ?? 0) >= $minDecisionSample && (float) $memory['expectancy'] < 0.0 && (float) $memory['ci_high'] < 0.45) {
                 $rejectReasons[] = 'NEGATIVE_MEMORY_EDGE';
             }
 
+            if (($forecast['insufficient_data'] ?? true) === true) {
+                $shadowRejectReasons[] = (string) ($forecast['rejection_code'] ?? 'INSUFFICIENT_DATA');
+            }
+            if ($ev <= $minEv) {
+                $shadowRejectReasons[] = 'NEGATIVE_OR_LOW_EV';
+            }
+            if ($unc > $maxUncertainty) {
+                $shadowRejectReasons[] = 'HIGH_UNCERTAINTY';
+            }
+            if ($conf < $minConfidence) {
+                $shadowRejectReasons[] = 'LOW_CONFIDENCE';
+            }
+            if ($applyPredictiveFilter) {
+                $rejectReasons = array_values(array_unique(array_merge($rejectReasons, $shadowRejectReasons)));
+            }
+
             $score = round(
                 ($ev * 3.0)
                 + (($conf - 0.5) * 20.0)
+                + (((float) $adaptive['calibrated_confidence'] - 0.5) * 10.0)
                 + ((float) $memory['expectancy'] * 1.5)
                 + (min(3.5, $rr) * 2.0)
                 - ($unc * 10.0)
@@ -154,12 +204,16 @@ class StrategySelectorService
             $evalItem = [
                 'strategy_id' => $strategy->id,
                 'strategy_code' => $strategy->code,
-                'signal_action' => $signal['action'] ?? 'HOLD',
+                'signal_action' => $action,
                 'eligible' => $rejectReasons === [],
                 'rejection_reasons' => $rejectReasons,
+                'shadow_predictive_reasons' => $shadowRejectReasons,
+                'shadow_mode' => $shadowMode,
+                'market_regime' => $regime,
                 'score' => $score,
                 'expected_value' => $ev,
                 'calibrated_confidence' => $conf,
+                'adaptive_confidence' => (float) $adaptive['calibrated_confidence'],
                 'uncertainty_score' => $unc,
                 'risk_reward_ratio' => $rr,
                 'memory_samples' => (int) ($memory['sample_size'] ?? 0),
@@ -173,12 +227,21 @@ class StrategySelectorService
             }
         }
 
+        $hasConflictingSignals = $buySignalsCount > 0 && $sellSignalsCount > 0;
         if ($best === null) {
             return [
                 'selected_strategy_id' => null,
                 'selected_strategy_code' => null,
                 'decision' => 'HOLD',
-                'reason' => sprintf('No approved strategy met EV (>₹%.2f), confidence (>=%.0f%%), R:R (>=1.5), and memory criteria on %s (%s).', $minEv, $minConfidence * 100.0, $instrument->symbol, $timeframe),
+                'shadow_mode' => $shadowMode,
+                'has_conflicting_signals' => $hasConflictingSignals,
+                'reason' => sprintf(
+                    'No approved strategy qualified on %s (%s) [shadow=%s]: evaluated %d strategy(s).',
+                    $instrument->symbol,
+                    $timeframe,
+                    $shadowMode ? 'true' : 'false',
+                    count($evaluations)
+                ),
                 'evaluations' => $evaluations,
             ];
         }
@@ -187,6 +250,8 @@ class StrategySelectorService
             'selected_strategy_id' => $best['strategy_id'],
             'selected_strategy_code' => $best['strategy_code'],
             'decision' => 'BUY',
+            'shadow_mode' => $shadowMode,
+            'has_conflicting_signals' => $hasConflictingSignals,
             'reason' => sprintf('Selected %s on %s (%s): score %.2f, EV ₹%.2f, confidence %.1f%%, R:R %.2f.', $best['strategy_code'], $instrument->symbol, $timeframe, $best['score'], $best['expected_value'], $best['calibrated_confidence'] * 100.0, $best['risk_reward_ratio']),
             'selected' => $best,
             'evaluations' => $evaluations,

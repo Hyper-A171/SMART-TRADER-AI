@@ -120,6 +120,8 @@ class MarketDataIngestionService
                                 'tick_size' => $tick,
                                 'tick_history' => $history,
                                 'lot_size' => $item['lot_size'] ?? $existing->lot_size,
+                                'is_demo_data' => $connection->provider_code === 'demo',
+                                'data_source' => $connection->provider_code,
                                 'last_synced_at' => $now,
                             ]);
                             $upserted++;
@@ -321,8 +323,9 @@ class MarketDataIngestionService
                 $connection->last_error = null;
                 $connection->save();
 
-                if (! $isDemo && ! $instrument->is_demo_data) {
+                if (! $isDemo) {
                     $instrument->update([
+                        'is_demo_data' => false,
                         'last_price' => $latestBar['close'],
                         'data_source' => $connection->provider_code,
                         'price_updated_at' => $latestBarUtc,

@@ -18,6 +18,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
     'experiment_id',
     'memory_type',
     'market_regime',
+    'horizon_code',
     'memory_key',
     'sample_size',
     'win_count',

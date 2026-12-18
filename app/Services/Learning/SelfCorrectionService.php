@@ -160,13 +160,18 @@ class SelfCorrectionService
                 continue;
             }
 
+            $reasons = implode(', ', $metrics['drift_reasons'] ?? []);
             $msg = sprintf(
-                'Predictive calibration drift detected in %s: Mean Brier %.4f >= threshold %.2f across %d resolved predictions (direction accuracy %.1f%%). Keeping shadow-mode/conservative safeguards active.',
+                'Predictive model drift detected in %s: %s | DirAcc %.1f%% (BalAcc %.1f%%, MacroF1 %.3f, BinBrier %.4f, McBrier %.4f, ECE %.4f) across %d resolved predictions. Keeping shadow-mode/conservative safeguards active.',
                 $mode,
-                (float) $metrics['mean_brier_score'],
-                (float) $metrics['drift_brier_threshold'],
-                (int) $metrics['resolved_count'],
-                (float) ($metrics['direction_accuracy_pct'] ?? 0.0)
+                $reasons !== '' ? $reasons : 'CALIBRATION_DRIFT',
+                (float) ($metrics['direction_accuracy_pct'] ?? 0.0),
+                (float) ($metrics['balanced_accuracy_pct'] ?? 0.0),
+                (float) ($metrics['macro_f1'] ?? 0.0),
+                (float) ($metrics['mean_brier_score'] ?? 0.0),
+                (float) ($metrics['multiclass_brier'] ?? 0.0),
+                (float) ($metrics['directional_ece'] ?? 0.0),
+                (int) $metrics['resolved_count']
             );
 
             $this->memoryService->recordLifecycleEvent(

@@ -256,11 +256,18 @@ class ExperimentValidationClassificationTest extends TestCase
         ]);
         $originalParams = $this->strategy->parameters;
 
+        $baseTrades = array_fill(0, 12, ['net_pnl' => 0.5]);
+        $baseTrades[1]['net_pnl'] = 0.2;
+        $baseTrades[5]['net_pnl'] = 0.8;
+        $candTrades = array_fill(0, 12, ['net_pnl' => 4.2]);
+        $candTrades[2]['net_pnl'] = 3.8;
+        $candTrades[8]['net_pnl'] = 4.6;
+
         $this->mockBacktestSequence([
-            'oos_base' => ['total_trades' => 6, 'final_capital' => 1010.0, 'profit_factor' => 1.20, 'expectancy' => 1.67],
-            'oos_cand' => ['total_trades' => 6, 'final_capital' => 1030.0, 'profit_factor' => 1.65, 'expectancy' => 5.00],
-            'wf_base' => ['total_trades' => 4, 'final_capital' => 1004.0, 'profit_factor' => 1.10, 'expectancy' => 1.00],
-            'wf_cand' => ['total_trades' => 4, 'final_capital' => 1018.0, 'profit_factor' => 1.55, 'expectancy' => 4.50],
+            'oos_base' => ['total_trades' => 12, 'final_capital' => 1006.0, 'profit_factor' => 1.20, 'expectancy' => 0.50, 'trades' => $baseTrades],
+            'oos_cand' => ['total_trades' => 12, 'final_capital' => 1050.4, 'profit_factor' => 1.85, 'expectancy' => 4.20, 'trades' => $candTrades],
+            'wf_base' => ['total_trades' => 6, 'final_capital' => 1004.0, 'profit_factor' => 1.10, 'expectancy' => 0.67, 'trades' => array_slice($baseTrades, 0, 6)],
+            'wf_cand' => ['total_trades' => 6, 'final_capital' => 1025.2, 'profit_factor' => 1.75, 'expectancy' => 4.20, 'trades' => array_slice($candTrades, 0, 6)],
         ]);
 
         $validated = app(ExperimentValidationService::class)->validateExperimentWithWalkForward($experiment, $this->instrument, '15m');
@@ -441,6 +448,7 @@ class ExperimentValidationClassificationTest extends TestCase
                 'metrics_json' => [
                     'gross_profit' => max(0.0, (float) $s['final_capital'] - 1000.0 + 5.0),
                     'gross_loss' => 5.0,
+                    'trades' => $s['trades'] ?? [],
                     'diagnostics' => [
                         'total_candles' => 160,
                         'warmup_candles' => 48,

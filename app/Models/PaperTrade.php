@@ -33,6 +33,13 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
     'data_source',
     'entered_at',
     'exited_at',
+    'hypothetical_corrected_entry_price',
+    'hypothetical_corrected_exit_price',
+    'hypothetical_corrected_gross_pnl',
+    'hypothetical_corrected_charges',
+    'hypothetical_corrected_net_pnl',
+    'historical_tick_status',
+    'hypothetical_audit_notes',
 ])]
 class PaperTrade extends Model
 {
@@ -58,6 +65,12 @@ class PaperTrade extends Model
             'holding_seconds' => 'integer',
             'entered_at' => 'datetime',
             'exited_at' => 'datetime',
+            'hypothetical_corrected_entry_price' => 'decimal:4',
+            'hypothetical_corrected_exit_price' => 'decimal:4',
+            'hypothetical_corrected_gross_pnl' => 'decimal:4',
+            'hypothetical_corrected_charges' => 'decimal:4',
+            'hypothetical_corrected_net_pnl' => 'decimal:4',
+            'hypothetical_audit_notes' => 'array',
         ];
     }
 

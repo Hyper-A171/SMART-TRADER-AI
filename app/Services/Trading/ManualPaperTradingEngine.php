@@ -263,7 +263,7 @@ class ManualPaperTradingEngine
                         'idempotency_key' => $idempotencyKey,
                         'execution_mode' => 'PAPER',
                         'data_mode' => $lockedPortfolio->data_mode ?: 'DEMO',
-                        'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
+                        'data_source' => $this->resolveEffectiveDataSource($lockedPortfolio, $instrument),
                         'side' => $side->value,
                         'order_type' => $orderType->value,
                         'trading_style' => $style->value,
@@ -678,7 +678,7 @@ class ManualPaperTradingEngine
             'idempotency_key' => $idempotencyKey,
             'execution_mode' => 'PAPER',
             'data_mode' => $portfolio->data_mode ?: 'DEMO',
-            'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
+            'data_source' => $this->resolveEffectiveDataSource($portfolio, $instrument),
             'side' => $side->value,
             'order_type' => OrderType::Limit->value,
             'trading_style' => $style->value,
@@ -755,7 +755,7 @@ class ManualPaperTradingEngine
             'idempotency_key' => $idempotencyKey,
             'execution_mode' => 'PAPER',
             'data_mode' => $portfolio->data_mode ?: 'DEMO',
-            'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
+            'data_source' => $this->resolveEffectiveDataSource($portfolio, $instrument),
             'side' => OrderSide::Buy->value,
             'order_type' => $orderType->value,
             'trading_style' => $style->value,
@@ -884,7 +884,7 @@ class ManualPaperTradingEngine
                 'total_charges' => $totalCharges,
                 'status' => PositionStatus::Open->value,
                 'data_mode' => $portfolio->data_mode ?: 'DEMO',
-                'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
+                'data_source' => $this->resolveEffectiveDataSource($portfolio, $instrument),
                 'opened_at' => $now,
             ]);
         }
@@ -973,7 +973,7 @@ class ManualPaperTradingEngine
             'idempotency_key' => $idempotencyKey,
             'execution_mode' => 'PAPER',
             'data_mode' => $portfolio->data_mode ?: 'DEMO',
-            'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
+            'data_source' => $this->resolveEffectiveDataSource($portfolio, $instrument),
             'side' => OrderSide::Sell->value,
             'order_type' => $orderType->value,
             'trading_style' => $style->value,
@@ -1123,7 +1123,7 @@ class ManualPaperTradingEngine
             'holding_seconds' => $holdingSeconds,
             'exit_reason' => $exitReason,
             'data_mode' => $portfolio->data_mode ?: 'DEMO',
-            'data_source' => $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'market_quote'),
+            'data_source' => $this->resolveEffectiveDataSource($portfolio, $instrument),
             'entered_at' => $openPosition->opened_at,
             'exited_at' => $now,
         ]);
@@ -1356,5 +1356,22 @@ class ManualPaperTradingEngine
             4
         );
         $portfolio->save();
+    }
+
+    private function resolveEffectiveDataSource(PaperPortfolio $portfolio, Instrument $instrument): string
+    {
+        $mode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        if ($mode === 'DEMO') {
+            return 'demo_simulated';
+        }
+        if ($mode === 'LIVE_MARKET_PAPER') {
+            $src = strtolower(trim((string) ($instrument->data_source ?: '')));
+
+            return (! $instrument->is_demo_data && $src !== '' && $src !== 'demo' && $src !== 'demo_simulated')
+                ? (string) $instrument->data_source
+                : (string) config('trading.market_data.primary_provider', 'upstox');
+        }
+
+        return $instrument->is_demo_data ? 'demo_simulated' : ($instrument->data_source ?: 'historical_replay');
     }
 }

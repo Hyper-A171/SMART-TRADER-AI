@@ -225,9 +225,22 @@ class Phase2AuditVerificationTest extends TestCase
             dataMode: 'LIVE_MARKET_PAPER',
         );
 
-        // Because tick_history starts at 2026-12-18 19:00:00, all 2026-12-01..02 bars are skipped.
-        $this->assertSame(0, $res->total_trades);
-        $this->assertGreaterThan(0, $res->metrics_json['diagnostics']['skipped_unverified_tick_bars'] ?? 0);
+        // Phase 3 unblocks historical backtesting over pre-observation candles while explicitly flagging unverified historical ticks.
+        $this->assertTrue((bool) ($res->metrics_json['diagnostics']['uses_unverified_historical_tick'] ?? false));
+        $this->assertGreaterThan(0, (int) ($res->metrics_json['diagnostics']['unverified_tick_bars'] ?? 0));
+
+        // Explicit strict mode still skips all pre-verification historical bars cleanly.
+        $strictRes = app(BacktestService::class)->run(
+            strategy: $this->emaStrategy,
+            instrument: $stock,
+            timeframe: '15m',
+            initialCapital: 1000.0,
+            onlyDemo: false,
+            dataMode: 'LIVE_MARKET_PAPER',
+            strictTickHistory: true,
+        );
+        $this->assertSame(0, $strictRes->total_trades);
+        $this->assertGreaterThan(0, $strictRes->metrics_json['diagnostics']['skipped_unverified_tick_bars'] ?? 0);
     }
 
     public function test_sideways_vs_trending_predictive_model_after_phase2_and_evaluate_after_at_bug_check(): void
@@ -278,11 +291,10 @@ class Phase2AuditVerificationTest extends TestCase
         $this->assertGreaterThan(0.50, $forecast['prob_sideways']);
         $this->assertSame('HOLD', $forecast['predicted_action']);
 
-        // Record prediction and check evaluate_after_at vs predicted_at
+        // Record prediction and verify Phase 3 fix: evaluate_after_at is strictly AFTER predicted_at (complete target candle close).
         $recorded = $svc->recordPrediction($forecast, $stock, $this->livePortfolio, $this->emaStrategy, predictedAt: $asOf->copy()->utc());
         $this->assertNotNull($recorded);
-        // Document current behavior: evaluate_after_at = candle_time + 15m (which is <= predicted_at when scan runs +18m after candle start).
-        $this->assertTrue($recorded->evaluate_after_at->lessThanOrEqualTo($recorded->predicted_at));
+        $this->assertTrue($recorded->evaluate_after_at->greaterThan($recorded->predicted_at));
 
         // Verify drift detector returns is_drifted=false even when 20/20 directions are WRONG if prob_target_before_sl is small.
         for ($k = 0; $k < 20; $k++) {
@@ -320,7 +332,8 @@ class Phase2AuditVerificationTest extends TestCase
         }
         $drift = $svc->getCalibrationAndDriftMetrics($this->admin, 'LIVE_MARKET_PAPER');
         $this->assertSame(0.0, $drift['direction_accuracy_pct']);
-        $this->assertFalse($drift['is_drifted']);
+        $this->assertTrue($drift['is_drifted']);
+        $this->assertNotEmpty($drift['drift_reasons']);
     }
 
     public function test_paper_trading_sl_target_gap_down_capital_duplicate_and_kill_switch(): void
