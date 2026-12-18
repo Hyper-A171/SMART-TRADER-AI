@@ -33,6 +33,8 @@
             Risk/Trade Limit: <strong>{{ number_format((float) $portfolio->risk_per_trade_pct, 2) }}% (₹{{ number_format($summary['max_risk_per_trade'], 2) }})</strong> &bull;
             Max Daily Loss: <strong>{{ number_format((float) $portfolio->max_daily_loss_pct, 2) }}% (₹{{ number_format($summary['max_daily_loss'], 2) }})</strong> &bull;
             Stop-Loss: <strong>Mandatory</strong> &bull;
+            Paper Trading: <strong>{{ config('trading.paper_only', true) ? 'ENABLED' : 'OFF' }}</strong> &bull;
+            Real Money: <strong>{{ config('trading.real_trading_enabled', false) ? 'ENABLED' : 'DISABLED' }}</strong> &bull;
             Predictive Shadow: <strong>{{ $isPredictiveShadow ? 'TRUE' : 'FALSE' }}</strong>
         </div>
     </div>
@@ -200,10 +202,14 @@
                             </div>
                         </div>
                     </div>
+                    @php $activeMvDash = $predMetrics['active_model_version'] ?? null; @endphp
                     <div class="d-flex flex-wrap gap-2 text-muted mono" style="font-size:0.74rem;">
                         <span>Breakout: {{ number_format((float) $f15['prob_breakout'] * 100.0, 0) }}%</span>
                         <span>&bull; False: {{ number_format((float) $f15['prob_false_breakout'] * 100.0, 0) }}%</span>
                         <span>&bull; Logged: {{ (int) ($predMetrics['total_predictions'] ?? 0) }} ({{ (int) ($predMetrics['resolved_count'] ?? 0) }} res)</span>
+                        @if (is_array($activeMvDash))
+                            <span>&bull; Model: {{ $activeMvDash['version'] }}</span>
+                        @endif
                     </div>
                     @php $latestSelLog = ($adv['recent_strategy_selections'] ?? collect())->first(); @endphp
                     @if ($latestSelLog !== null)

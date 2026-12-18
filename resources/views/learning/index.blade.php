@@ -144,6 +144,12 @@
             <div class="small text-muted">Actual DB-backed directional probabilities, target-before-SL estimates, EV after NSE costs, Brier calibration &amp; drift</div>
         </div>
         <div class="d-flex flex-wrap gap-2 small">
+            <span class="badge bg-success-subtle text-success-emphasis border">
+                Paper Trading: {{ config('trading.paper_only', true) ? 'ENABLED' : 'OFF' }}
+            </span>
+            <span class="badge bg-secondary-subtle text-secondary-emphasis border">
+                Real Trading: {{ config('trading.real_trading_enabled', false) ? 'ENABLED' : 'DISABLED' }}
+            </span>
             <span class="badge {{ ($adv['predictive_enabled'] ?? true) ? 'bg-primary' : 'bg-secondary' }}">
                 Predictive Engine: {{ ($adv['predictive_enabled'] ?? true) ? 'ACTIVE' : 'OFF' }}
             </span>
@@ -186,6 +192,51 @@
                         /
                         {{ isset($predStats['mean_log_loss']) && $predStats['mean_log_loss'] !== null ? number_format((float) $predStats['mean_log_loss'], 4) : '—' }}
                     </div>
+                </div>
+            </div>
+        </div>
+
+        @php
+            $activeMv = $predStats['active_model_version'] ?? null;
+            $featDrift = $predStats['feature_drift'] ?? [];
+        @endphp
+        <div class="row g-2 small mb-3">
+            <div class="col-md-4">
+                <div class="p-2 rounded border bg-light h-100">
+                    <div class="fw-semibold text-muted mb-1">Active Predictive Model Version</div>
+                    @if (is_array($activeMv))
+                        <div class="mono fw-bold">{{ $activeMv['version'] }} ({{ $activeMv['model_type'] }})</div>
+                        <div class="text-muted">
+                            Eligibility: <span class="badge {{ ($activeMv['is_validated'] ?? false) ? 'bg-success-subtle text-success-emphasis' : 'bg-warning text-dark' }}">{{ ($activeMv['is_promoted'] ?? false) ? 'PROMOTED' : (($activeMv['is_validated'] ?? false) ? 'VALIDATED' : 'SHADOW_ONLY') }}</span>
+                            &bull; Prev Acc: {{ isset($predStats['previous_accuracy_pct']) && $predStats['previous_accuracy_pct'] !== null ? number_format((float) $predStats['previous_accuracy_pct'], 1).'%' : '—' }}
+                        </div>
+                        <div class="text-muted">Validated: {{ !empty($activeMv['validated_at']) ? \Carbon\Carbon::parse($activeMv['validated_at'])->timezone('Asia/Kolkata')->format('d M H:i').' IST' : 'Pending' }}</div>
+                    @else
+                        <div class="mono text-muted">Statistical Ensemble (No ML ModelVersion promoted yet)</div>
+                        <div class="text-muted">Promotion Eligibility: SHADOW_EVALUATION</div>
+                    @endif
+                </div>
+            </div>
+            <div class="col-md-4">
+                <div class="p-2 rounded border bg-light h-100">
+                    <div class="fw-semibold text-muted mb-1">Net Expected Value &amp; Baseline Edge</div>
+                    <div class="mono">
+                        Mean EV: <strong class="{{ ((float) ($predStats['avg_expected_value'] ?? 0.0)) >= 0 ? 'text-success' : 'text-danger' }}">
+                            {{ isset($predStats['avg_expected_value']) && $predStats['avg_expected_value'] !== null ? '₹'.number_format((float) $predStats['avg_expected_value'], 2) : '—' }}
+                        </strong>
+                        &bull; Excess vs Naive: <strong>{{ isset($predStats['excess_over_baseline_pct']) && $predStats['excess_over_baseline_pct'] !== null ? ($predStats['excess_over_baseline_pct'] >= 0 ? '+' : '').number_format((float) $predStats['excess_over_baseline_pct'], 2).'%' : '—' }}</strong>
+                    </div>
+                    <div class="text-muted">Overdue pending: {{ (int) ($predStats['overdue_pending_count'] ?? 0) }} &bull; Expired: {{ (int) ($predStats['expired_count'] ?? 0) }}</div>
+                </div>
+            </div>
+            <div class="col-md-4">
+                <div class="p-2 rounded border bg-light h-100">
+                    <div class="fw-semibold text-muted mb-1">Feature &amp; Regime Drift Monitor (PSI)</div>
+                    <div class="mono">
+                        Status: <strong class="{{ ($predStats['is_drifted'] ?? false) ? 'text-danger' : 'text-success' }}">{{ ($predStats['is_drifted'] ?? false) ? 'DRIFT DETECTED' : 'STABLE' }}</strong>
+                        &bull; Max PSI: <strong>{{ number_format((float) ($featDrift['max_psi'] ?? 0.0), 3) }}</strong>
+                    </div>
+                    <div class="text-muted">Max Z-Shift: {{ number_format((float) ($featDrift['max_z_shift'] ?? 0.0), 2) }} ({{ (int) ($featDrift['sample_count'] ?? 0) }} vecs)</div>
                 </div>
             </div>
         </div>
@@ -236,6 +287,32 @@
                             @endforeach
                         </div>
                     </div>
+                </div>
+            </div>
+        @endif
+
+        @php $byStockRows = $predStats['by_stock'] ?? []; @endphp
+        @if (!empty($byStockRows))
+            <div class="mb-3">
+                <div class="small fw-semibold text-muted mb-1">Stock-Wise Prediction Performance ({{ count($byStockRows) }} instruments)</div>
+                <div class="table-responsive">
+                    <table class="table table-sm table-bordered mb-0 small">
+                        <thead class="table-light">
+                            <tr><th>Symbol</th><th class="text-end">Resolved</th><th class="text-end">Correct</th><th class="text-end">Accuracy</th><th class="text-end">Avg Conf</th><th class="text-end">Mean EV</th></tr>
+                        </thead>
+                        <tbody>
+                            @foreach ($byStockRows as $sRow)
+                                <tr>
+                                    <td class="fw-semibold">{{ $sRow['symbol'] }}</td>
+                                    <td class="text-end mono">{{ $sRow['resolved'] }}</td>
+                                    <td class="text-end mono">{{ $sRow['correct'] }}</td>
+                                    <td class="text-end mono">{{ number_format((float) $sRow['accuracy_pct'], 1) }}%</td>
+                                    <td class="text-end mono">{{ number_format((float) ($sRow['avg_confidence'] ?? 0.0) * 100.0, 1) }}%</td>
+                                    <td class="text-end mono {{ ((float) ($sRow['avg_expected_value'] ?? 0.0)) >= 0 ? 'text-success' : 'text-danger' }}">₹{{ number_format((float) ($sRow['avg_expected_value'] ?? 0.0), 2) }}</td>
+                                </tr>
+                            @endforeach
+                        </tbody>
+                    </table>
                 </div>
             </div>
         @endif

@@ -139,6 +139,38 @@ class LearningMemoryService
         }
         $mdd = $this->performanceMath->maximumDrawdown($equityCurve);
 
+        $horizonCode = strtolower(trim((string) (
+            $investigation->entry_indicators_json['timeframe']
+            ?? ($trade->trading_style === \App\Enums\TradingStyle::Swing ? '1d' : '15m')
+        )));
+
+        // Maintain timeframe-isolated breakdown inside the canonical LearningMemory row so row counts stay 1:1.
+        $tfGroups = [];
+        foreach ($trades as $t) {
+            $invTf = $t->investigation?->entry_indicators_json['timeframe'] ?? null;
+            $tTf = strtolower(trim((string) ($invTf ?? ($t->trading_style === \App\Enums\TradingStyle::Swing ? '1d' : '15m'))));
+            $tfGroups[$tTf][] = (float) $t->net_pnl;
+        }
+        $tfBreakdown = [];
+        foreach ($tfGroups as $tTf => $tfPnls) {
+            $tfWins = count(array_filter($tfPnls, fn (float $p): bool => $p > 0.0));
+            $tfLosses = count($tfPnls) - $tfWins;
+            $tfBayes = $this->stats->bayesianBetaPosterior(2.0, 2.0, $tfWins, $tfLosses);
+            $tfWilson = $this->stats->wilsonConfidenceInterval($tfWins, count($tfPnls));
+            $tfExp = $this->performanceMath->expectancy($tfPnls);
+            $tfPf = $this->performanceMath->profitFactor($tfPnls);
+            $tfBreakdown[$tTf] = [
+                'sample_size' => count($tfPnls),
+                'win_count' => $tfWins,
+                'loss_count' => $tfLosses,
+                'posterior_win_prob' => $tfBayes['posterior_mean'],
+                'ci_low' => $tfWilson['lower'],
+                'ci_high' => $tfWilson['upper'],
+                'expectancy' => $tfExp['expectancy_amount'],
+                'profit_factor' => (float) ($tfPf['profit_factor'] ?? ($tfWins > 0 ? 9.99 : 0.0)),
+            ];
+        }
+
         return $this->upsertSafe($ownerScopeId, $dataMode, $memoryKey, [
             'user_id' => $userId,
             'portfolio_id' => $trade->portfolio_id,
@@ -146,6 +178,7 @@ class LearningMemoryService
             'instrument_id' => $instrumentId,
             'memory_type' => $memoryType,
             'market_regime' => $regime,
+            'horizon_code' => $horizonCode,
             'sample_size' => $n,
             'win_count' => $wins,
             'loss_count' => $losses,
@@ -167,10 +200,12 @@ class LearningMemoryService
                 'wilson_ci' => $wilson,
                 'bayesian_posterior' => $bayes,
                 'expectancy_ci' => $this->stats->meanConfidenceInterval($pnls),
+                'timeframe_breakdown' => $tfBreakdown,
             ],
             'notes' => sprintf(
-                '%s (%s): %dW/%dL | Posterior win %.1f%% [95%% CI %.1f%%–%.1f%%] | Exp ₹%.2f.',
+                '%s (%s/%s): %dW/%dL | Posterior win %.1f%% [95%% CI %.1f%%–%.1f%%] | Exp ₹%.2f.',
                 $memoryType,
+                $horizonCode,
                 $regime,
                 $wins,
                 $losses,
@@ -259,9 +294,11 @@ class LearningMemoryService
         TradingStrategy $strategy,
         Instrument $instrument,
         string $regime,
+        ?string $timeframe = null,
     ): array {
         $ownerScopeId = (int) ($portfolio->user_id ?? 0);
         $dataMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        $normTf = $timeframe !== null ? strtolower(trim($timeframe)) : null;
 
         $exactKey = sprintf('trade:%d:%d:%d:%s', $portfolio->id, $strategy->id, $instrument->id, $regime);
         $exact = LearningMemory::query()
@@ -286,9 +323,25 @@ class LearningMemoryService
             $exact = $strategyRegimeRows->firstWhere('memory_key', $exactKey);
         }
 
-        $sampleSize = $exact !== null ? (int) $exact->sample_size : (int) $strategyRegimeRows->sum('sample_size');
-        $wins = $exact !== null ? (int) $exact->win_count : (int) $strategyRegimeRows->sum('win_count');
-        $losses = $exact !== null ? (int) $exact->loss_count : (int) $strategyRegimeRows->sum('loss_count');
+        $minSampleForTf = max(3, (int) config('trading.learning.min_decision_sample', 5));
+        $tfBucket = ($exact !== null && $normTf !== null)
+            ? ($exact->evidence_json['timeframe_breakdown'][$normTf] ?? null)
+            : null;
+        $useTfBucket = is_array($tfBucket) && (int) ($tfBucket['sample_size'] ?? 0) >= $minSampleForTf;
+
+        $matchedScope = $useTfBucket
+            ? 'STOCK_STRATEGY_TIMEFRAME_REGIME'
+            : ($exact !== null ? 'STOCK_STRATEGY_REGIME' : 'STRATEGY_REGIME_AGGREGATE');
+
+        $sampleSize = $useTfBucket
+            ? (int) $tfBucket['sample_size']
+            : ($exact !== null ? (int) $exact->sample_size : (int) $strategyRegimeRows->sum('sample_size'));
+        $wins = $useTfBucket
+            ? (int) $tfBucket['win_count']
+            : ($exact !== null ? (int) $exact->win_count : (int) $strategyRegimeRows->sum('win_count'));
+        $losses = $useTfBucket
+            ? (int) $tfBucket['loss_count']
+            : ($exact !== null ? (int) $exact->loss_count : (int) $strategyRegimeRows->sum('loss_count'));
 
         if ($sampleSize === 0) {
             return [
@@ -304,6 +357,7 @@ class LearningMemoryService
                 'recent_mistake_count' => 0,
                 'winning_pattern_count' => 0,
                 'memory_type' => null,
+                'matched_scope' => 'NONE',
             ];
         }
 
@@ -315,14 +369,29 @@ class LearningMemoryService
             'sample_size' => $sampleSize,
             'win_count' => $wins,
             'loss_count' => $losses,
-            'posterior_win_prob' => $exact !== null ? (float) $exact->posterior_win_prob : $bayes['posterior_mean'],
-            'ci_low' => $exact !== null ? (float) $exact->confidence_low : $wilson['lower'],
-            'ci_high' => $exact !== null ? (float) $exact->confidence_high : $wilson['upper'],
-            'expectancy' => $exact !== null ? (float) $exact->expectancy : round((float) $strategyRegimeRows->avg('expectancy'), 4),
-            'profit_factor' => $exact !== null ? (float) $exact->profit_factor : round((float) $strategyRegimeRows->avg('profit_factor'), 4),
-            'recent_mistake_count' => $strategyRegimeRows->where('memory_type', 'MISTAKE_PATTERN')->sum('loss_count'),
-            'winning_pattern_count' => $strategyRegimeRows->where('memory_type', 'SUCCESS_PATTERN')->sum('win_count'),
+            'posterior_win_prob' => $useTfBucket
+                ? (float) $tfBucket['posterior_win_prob']
+                : ($exact !== null ? (float) $exact->posterior_win_prob : $bayes['posterior_mean']),
+            'ci_low' => $useTfBucket
+                ? (float) $tfBucket['ci_low']
+                : ($exact !== null ? (float) $exact->confidence_low : $wilson['lower']),
+            'ci_high' => $useTfBucket
+                ? (float) $tfBucket['ci_high']
+                : ($exact !== null ? (float) $exact->confidence_high : $wilson['upper']),
+            'expectancy' => $useTfBucket
+                ? (float) $tfBucket['expectancy']
+                : ($exact !== null ? (float) $exact->expectancy : round((float) $strategyRegimeRows->avg('expectancy'), 4)),
+            'profit_factor' => $useTfBucket
+                ? (float) $tfBucket['profit_factor']
+                : ($exact !== null ? (float) $exact->profit_factor : round((float) $strategyRegimeRows->avg('profit_factor'), 4)),
+            'recent_mistake_count' => $exact?->memory_type === 'MISTAKE_PATTERN'
+                ? $losses
+                : $strategyRegimeRows->where('memory_type', 'MISTAKE_PATTERN')->sum('loss_count'),
+            'winning_pattern_count' => $exact?->memory_type === 'SUCCESS_PATTERN'
+                ? $wins
+                : $strategyRegimeRows->where('memory_type', 'SUCCESS_PATTERN')->sum('win_count'),
             'memory_type' => $exact?->memory_type ?? 'AGGREGATE',
+            'matched_scope' => $matchedScope,
         ];
     }
 

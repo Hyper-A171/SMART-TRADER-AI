@@ -42,7 +42,7 @@ class AdaptiveDecisionService
         $technicalScore = $this->computeTechnicalAlignmentScore($signal, $indicators, $regime);
 
         $dataMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
-        $contextMem = $this->memoryService->queryContextMemory($portfolio, $strategy, $instrument, $regime);
+        $contextMem = $this->memoryService->queryContextMemory($portfolio, $strategy, $instrument, $regime, $timeframe);
 
         $sampleSize = (int) $contextMem['sample_size'];
         $wins = (int) $contextMem['win_count'];
@@ -73,18 +73,21 @@ class AdaptiveDecisionService
 
         if ($action === 'BUY' && $sampleSize >= $minDecisionSample) {
             $negativeEdge = $avgExpectancy < 0.0 && $contextMem['ci_high'] < 0.45;
-            if ($calibratedConfidence < $minAdaptiveConfidence || $negativeEdge) {
+            $repeatedMistakeVeto = ($contextMem['recent_mistake_count'] ?? 0) >= $minDecisionSample && $posteriorMean < 0.35 && $avgExpectancy < 0.0;
+            $lowConfidenceOrNegativeEdge = $calibratedConfidence < $minAdaptiveConfidence || $negativeEdge;
+            if ($lowConfidenceOrNegativeEdge || $repeatedMistakeVeto) {
                 $allowBuy = false;
                 $recommendedAction = 'HOLD';
-                $rejectionCode = 'LOW_LEARNING_CONFIDENCE';
+                $rejectionCode = $lowConfidenceOrNegativeEdge ? 'LOW_LEARNING_CONFIDENCE' : 'REPEATED_MISTAKE_VETO';
                 $reason = sprintf(
-                    'Adaptive engine selected HOLD for %s (%s): calibrated confidence %.2f%% (floor %.2f%%) and negative regime expectancy ₹%.2f across %d mode-isolated trade(s) in %s.',
+                    'Adaptive engine selected HOLD for %s (%s): calibrated confidence %.2f%% (floor %.2f%%) and negative regime expectancy ₹%.2f across %d mode-isolated trade(s) [%s] in %s.',
                     $instrument->symbol,
                     $timeframe,
                     $calibratedConfidence * 100.0,
                     $minAdaptiveConfidence * 100.0,
                     $avgExpectancy,
                     $sampleSize,
+                    (string) ($contextMem['matched_scope'] ?? 'AGGREGATE'),
                     $regime
                 );
             }
@@ -99,6 +102,7 @@ class AdaptiveDecisionService
             'data_mode' => $dataMode,
             'strategy_version' => $resolvedVersion,
             'regime' => $regime,
+            'matched_scope' => $contextMem['matched_scope'] ?? 'NONE',
             'technical_alignment_score' => $technicalScore,
             'calibrated_confidence' => $calibratedConfidence,
             'memory_sample_size' => $sampleSize,

@@ -34,7 +34,13 @@ class MarketPredictionService
         private readonly TransactionChargesService $chargesService,
         private readonly LearningMemoryService $memoryService,
         private readonly ExchangeCalendarService $calendarService,
+        private ?PredictiveModelTrainerService $mlTrainer = null,
     ) {}
+
+    private function resolveMlTrainer(): PredictiveModelTrainerService
+    {
+        return $this->mlTrainer ??= app(PredictiveModelTrainerService::class);
+    }
 
     /**
      * Predict direction, barrier hit probabilities, volatility, uncertainty, and expected trade value
@@ -87,9 +93,17 @@ class MarketPredictionService
         $candleCount = count($candles);
 
         $tick = null;
+        $tickVerifiedAtDate = true;
         if ($candleCount >= $minCandles) {
             try {
-                $tick = $instrument->executionTickSize($asOf !== null ? (string) ($candles[$candleCount - 1]['candle_time'] ?? '') : null);
+                $candleDate = (string) ($candles[$candleCount - 1]['candle_time'] ?? '');
+                if ($asOf !== null) {
+                    $tickInfo = $instrument->resolveHistoricalBacktestTick($candleDate);
+                    $tick = (float) $tickInfo['tick_size'];
+                    $tickVerifiedAtDate = (bool) ($tickInfo['verified_at_date'] ?? false);
+                } else {
+                    $tick = $instrument->executionTickSize($candleDate);
+                }
             } catch (\InvalidArgumentException) {
                 $tick = null;
             }
@@ -224,6 +238,8 @@ class MarketPredictionService
         $riskPerShare = max(0.05, $lastClose - $effSl);
         $rewardPerShare = max(0.05, $effTarget - $lastClose);
 
+        $tradeHoldBars = $timeframe === '1d' ? max($horizonBars, 4) : max($horizonBars, 6);
+
         // Empirical conditional probabilities strictly from historical bars prior to lastIdx.
         $empirical = $this->estimateEmpiricalHistoricalStats(
             candles: $candles,
@@ -238,12 +254,13 @@ class MarketPredictionService
             riskAtrMult: $riskPerShare / $curAtr,
             rewardAtrMult: $rewardPerShare / $curAtr,
             atrSeries: $atr14,
-            lastIdx: $lastIdx
+            lastIdx: $lastIdx,
+            barrierHorizonBars: $tradeHoldBars
         );
 
-        // Query mode-isolated persistent LearningMemory to blend learned experience.
+        // Query mode-isolated persistent LearningMemory (strategy + instrument + timeframe + regime).
         $memoryContext = ($asOf === null && $portfolio !== null && $strategy !== null)
-            ? $this->memoryService->queryContextMemory($portfolio, $strategy, $instrument, $regime)
+            ? $this->memoryService->queryContextMemory($portfolio, $strategy, $instrument, $regime, $timeframe)
             : ['has_memory' => false, 'sample_size' => 0, 'win_count' => 0, 'loss_count' => 0, 'posterior_win_prob' => 0.5, 'ci_low' => 0.0, 'ci_high' => 1.0, 'expectancy' => 0.0];
 
         $memoryRecord = ($memoryContext['has_memory'] && $portfolio !== null && $strategy !== null)
@@ -289,6 +306,37 @@ class MarketPredictionService
         $rawBear = ((1.0 - $empWeight) * $modelBear) + ($empWeight * $empirical['cond_bearish']);
         $rawSide = ((1.0 - $empWeight) * $modelSide) + ($empWeight * $empirical['cond_sideways']);
 
+        // Phase 4 ML Ensemble Integration: blend point-in-time validated GBDT/LogReg calibrated probabilities
+        $activeMlModel = null;
+        $mlDirectionHint = null;
+        if ($candleCount >= 56) {
+            try {
+                $trainer = $this->resolveMlTrainer();
+                $mlVector = $trainer->extractCausalFeatures($candles, $lastIdx, $timeframe, $horizonBars);
+                $features['ml_vector'] = $mlVector;
+                $features['tick_verified_at_date'] = $tickVerifiedAtDate;
+
+                $candidateMl = $trainer->getActiveValidatedModel($horizonCode, $dataMode);
+                if ($candidateMl !== null && is_array($candidateMl->hyperparameters['artifact'] ?? null)) {
+                    $trainedEnd = (string) ($candidateMl->validation_metrics['data_end_ist'] ?? '');
+                    if ($asOf === null || ($trainedEnd !== '' && $trainedEnd <= $lastCandleTime)) {
+                        $activeMlModel = $candidateMl;
+                        $mlPred = $trainer->predictFromArtifact($candidateMl->hyperparameters['artifact'], $mlVector);
+                        $rawBull = (0.72 * $mlPred['prob_bullish']) + (0.28 * $rawBull);
+                        $rawBear = (0.72 * $mlPred['prob_bearish']) + (0.28 * $rawBear);
+                        $rawSide = (0.72 * $mlPred['prob_sideways']) + (0.28 * $rawSide);
+                        $mlDirectionHint = $mlPred['direction_label'];
+                        $features['ml_model_version'] = $candidateMl->version;
+                        $features['ml_model_family'] = $mlPred['model_family'];
+                    }
+                }
+            } catch (\Throwable) {
+                // Keep statistical baseline if ML extraction encounters edge fixtures.
+            }
+        } else {
+            $features['tick_verified_at_date'] = $tickVerifiedAtDate;
+        }
+
         $probSum = max(1e-6, $rawBull + $rawBear + $rawSide);
         $probBullish = round($rawBull / $probSum, 4);
         $probBearish = round($rawBear / $probSum, 4);
@@ -297,6 +345,7 @@ class MarketPredictionService
         $directionLabel = match (true) {
             $probBullish >= $probBearish && $probBullish >= $probSideways => 'BULLISH',
             $probBearish >= $probBullish && $probBearish >= $probSideways => 'BEARISH',
+            $mlDirectionHint !== null && $mlDirectionHint !== 'SIDEWAYS' && abs($probBullish - $probBearish) >= 0.04 => $mlDirectionHint,
             default => 'SIDEWAYS',
         };
 
@@ -350,13 +399,15 @@ class MarketPredictionService
         $expectedWinAmt = round($rewardPerShare * $estQty, 4);
         $expectedLossAmt = round($riskPerShare * $estQty, 4);
 
+        $timeoutExpectedPnL = round(0.5 * $probTimeoutNeutral * ($estQty * $lastClose * ($condDriftPct / 100.0)), 4);
         $evSummary = $this->statisticsMath->expectedTradeValue(
             $probTargetBeforeSl,
-            $expectedWinAmt,
+            $expectedWinAmt + max(0.0, $timeoutExpectedPnL),
             $probSlBeforeTarget,
-            $expectedLossAmt,
+            $expectedLossAmt + abs(min(0.0, $timeoutExpectedPnL)),
             $roundTripCosts
         );
+        $roundTripCostPct = ($estQty * $lastClose) > 0.0 ? round(($roundTripCosts / ($estQty * $lastClose)) * 100.0, 4) : 0.0;
 
         // Calibrated confidence & uncertainty estimation.
         $ciWidth = $empWinBayes['ci_high'] - $empWinBayes['ci_low'];
@@ -373,7 +424,9 @@ class MarketPredictionService
         $isTradeable = false;
 
         if ($evSummary['expected_value'] <= $minEv) {
-            $rejectionCode = 'NEGATIVE_EXPECTED_VALUE';
+            $rejectionCode = ($roundTripCostPct > 0.18 && $expectedMovePct > 0.0 && $expectedMovePct < ($roundTripCostPct * 1.2))
+                ? 'LOW_NOTIONAL_COST_DRAG'
+                : 'NEGATIVE_EXPECTED_VALUE';
         } elseif ($uncertaintyScore > $maxUncertainty) {
             $rejectionCode = 'HIGH_PREDICTION_UNCERTAINTY';
         } elseif ($calibratedConfidence < $minConf) {
@@ -433,7 +486,7 @@ class MarketPredictionService
             'uncertainty_score' => $uncertaintyScore,
             'has_custom_barriers' => ($stopLossPrice !== null || $targetPrice !== null),
             'learning_memory_id' => $memoryRecord?->id,
-            'model_version_id' => $strategy?->current_model_version_id,
+            'model_version_id' => $activeMlModel?->id ?? $strategy?->current_model_version_id,
             'features' => $features,
             'reasoning' => $reasoning,
             'explanation' => implode(' | ', $reasoning),
@@ -833,7 +886,48 @@ class MarketPredictionService
             if (($multiclass['directional_ece'] ?? 0.0) >= $maxEce) {
                 $driftReasons[] = sprintf('CALIBRATION_ECE_DRIFT (%.4f >= %.2f)', $multiclass['directional_ece'], $maxEce);
             }
+            $avgEvVal = $resolvedRows->avg('expected_value_amount');
+            $actualRetAvg = $resolvedRows->avg('actual_return_pct');
+            if ($avgEvVal !== null && $actualRetAvg !== null && (float) $avgEvVal > 0.25 && (float) $actualRetAvg <= -0.15) {
+                $driftReasons[] = sprintf('NEGATIVE_REALIZED_EV_DRIFT (AvgEV ₹%.2f vs Ret %.2f%%)', (float) $avgEvVal, (float) $actualRetAvg);
+            }
         }
+
+        // Feature Distribution Drift (PSI & Z-Mean Shift) & Active ModelVersion tracking
+        $activeModel = \App\Models\ModelVersion::query()
+            ->whereNull('strategy_id')
+            ->when($dataMode !== null, fn ($q) => $q->where('data_mode', strtoupper($dataMode)))
+            ->where('model_type', 'like', 'PREDICTIVE_%')
+            ->where('is_validated', true)
+            ->whereNull('rolled_back_at')
+            ->orderByDesc('is_promoted')
+            ->orderByDesc('id')
+            ->first();
+
+        $featureDrift = [
+            'sufficient_samples' => false,
+            'sample_count' => 0,
+            'mean_psi' => 0.0,
+            'max_psi' => 0.0,
+            'max_z_shift' => 0.0,
+            'drifted_features' => [],
+            'feature_drift_detected' => false,
+        ];
+        if ($activeModel !== null && is_array($activeModel->hyperparameters['feature_reference'] ?? null)) {
+            $recentVecs = (clone $baseQuery)
+                ->latest('id')
+                ->limit(60)
+                ->get()
+                ->map(static fn (MarketPrediction $p): ?array => is_array($p->features_json['ml_vector'] ?? null) ? $p->features_json['ml_vector'] : null)
+                ->filter()
+                ->values()
+                ->all();
+            $featureDrift = $this->resolveMlTrainer()->computeFeatureDrift($activeModel->hyperparameters['feature_reference'], $recentVecs);
+            if ($featureDrift['feature_drift_detected']) {
+                $driftReasons[] = sprintf('FEATURE_DISTRIBUTION_DRIFT (PSI %.3f, Z %.2f)', $featureDrift['max_psi'], $featureDrift['max_z_shift']);
+            }
+        }
+
         $isDrifted = $driftReasons !== [];
 
         return [
@@ -845,6 +939,7 @@ class MarketPredictionService
             'correct_count' => $correctCount,
             'incorrect_count' => $incorrectCount,
             'direction_accuracy_pct' => $multiclass['accuracy_pct'],
+            'previous_accuracy_pct' => $activeModel?->validation_metrics['previous_accuracy_pct'] ?? null,
             'balanced_accuracy_pct' => $multiclass['balanced_accuracy_pct'],
             'macro_f1' => $multiclass['macro_f1'],
             'majority_baseline_class' => $multiclass['majority_baseline_class'],
@@ -863,6 +958,19 @@ class MarketPredictionService
             'avg_expected_value' => $resolvedCount > 0 ? round((float) $resolvedRows->avg('expected_value_amount'), 4) : null,
             'by_horizon' => $byHorizon,
             'by_stock' => array_values($byStock),
+            'feature_drift' => $featureDrift,
+            'active_model_version' => $activeModel !== null ? [
+                'id' => $activeModel->id,
+                'version' => $activeModel->version,
+                'model_type' => $activeModel->model_type,
+                'status' => $activeModel->status,
+                'is_validated' => $activeModel->is_validated,
+                'is_promoted' => $activeModel->is_promoted,
+                'validated_at' => $activeModel->validated_at?->toIso8601String(),
+                'oos_accuracy_pct' => $activeModel->validation_metrics['oos_accuracy_pct'] ?? null,
+                'oos_majority_baseline_pct' => $activeModel->validation_metrics['oos_majority_baseline_pct'] ?? null,
+                'oos_balanced_accuracy_pct' => $activeModel->validation_metrics['oos_balanced_accuracy_pct'] ?? null,
+            ] : null,
             'is_drifted' => $isDrifted,
             'drift_reasons' => $driftReasons,
             'drift_min_resolved' => $minDriftSamples,
@@ -1164,9 +1272,11 @@ class MarketPredictionService
         float $rewardAtrMult,
         array $atrSeries,
         int $lastIdx,
+        ?int $barrierHorizonBars = null,
     ): array {
         $start = 20;
         $end = $lastIdx - $horizonBars;
+        $maxBarrierSpan = max($horizonBars, $barrierHorizonBars ?? $horizonBars);
         $bullCount = 0;
         $bearCount = 0;
         $sideCount = 0;
@@ -1238,8 +1348,9 @@ class MarketPredictionService
             $sl = $entry - ($atr * max(0.5, $riskAtrMult));
             $tgt = $entry + ($atr * max(0.5, $rewardAtrMult));
             $hit = null;
-            for ($k = 1; $k <= $horizonBars; $k++) {
-                $fBar = $candles[$i + $k];
+            $barrierLimit = min($lastIdx, $i + $maxBarrierSpan);
+            for ($k = $i + 1; $k <= $barrierLimit; $k++) {
+                $fBar = $candles[$k];
                 if ((float) $fBar['low'] <= $sl) {
                     $hit = 'SL';
                     break;

@@ -130,7 +130,7 @@ class StrategySelectorService
             );
 
             $regime = (string) ($forecast['market_regime'] ?? 'NORMAL');
-            $memory = $this->memoryService->queryContextMemory($portfolio, $effectiveStrategy, $instrument, $regime);
+            $memory = $this->memoryService->queryContextMemory($portfolio, $effectiveStrategy, $instrument, $regime, $timeframe);
             $adaptive = $this->adaptiveDecisionService->evaluateDecisionContext(
                 portfolio: $portfolio,
                 strategy: $effectiveStrategy,
@@ -164,6 +164,35 @@ class StrategySelectorService
             if ($action !== 'BUY') {
                 $rejectReasons[] = 'NO_BUY_SIGNAL';
             }
+            $codeUpper = strtoupper((string) $strategy->code);
+            $regimeFitBonus = 0.0;
+            $regimeSuitability = 'NEUTRAL';
+            if ($regime === 'CHOPPY_LOW_ADX') {
+                if (str_contains($codeUpper, 'RSI') || str_contains($codeUpper, 'MEAN') || str_contains($codeUpper, 'REVERSION')) {
+                    $regimeFitBonus = 1.5;
+                    $regimeSuitability = 'SUITABLE';
+                } elseif (str_contains($codeUpper, 'BREAKOUT') || str_contains($codeUpper, 'EMA')) {
+                    $regimeFitBonus = -2.5;
+                    $regimeSuitability = 'MISMATCH';
+                }
+            } elseif ($regime === 'STRONG_TREND') {
+                if (str_contains($codeUpper, 'EMA') || str_contains($codeUpper, 'BREAKOUT') || str_contains($codeUpper, 'MOMENTUM')) {
+                    $regimeFitBonus = 2.0;
+                    $regimeSuitability = 'SUITABLE';
+                }
+            } elseif ($regime === 'PULLBACK_DOWNTREND') {
+                if (str_contains($codeUpper, 'BREAKOUT')) {
+                    $regimeFitBonus = -3.0;
+                    $regimeSuitability = 'MISMATCH';
+                } elseif (str_contains($codeUpper, 'RSI') || str_contains($codeUpper, 'PULLBACK')) {
+                    $regimeFitBonus = 1.0;
+                    $regimeSuitability = 'SUITABLE';
+                }
+            }
+
+            if ($regimeSuitability === 'MISMATCH' && ($memory['sample_size'] ?? 0) >= $minDecisionSample && (float) ($memory['expectancy'] ?? 0.0) <= 0.0) {
+                $rejectReasons[] = 'REGIME_STRATEGY_MISMATCH';
+            }
             if ($rr > 0.0 && $rr < 1.5) {
                 $rejectReasons[] = 'LOW_RISK_REWARD';
             }
@@ -196,6 +225,7 @@ class StrategySelectorService
                 + (((float) $adaptive['calibrated_confidence'] - 0.5) * 10.0)
                 + ((float) $memory['expectancy'] * 1.5)
                 + (min(3.5, $rr) * 2.0)
+                + $regimeFitBonus
                 - ($unc * 10.0)
                 - ($vol * 0.5),
                 4
@@ -210,6 +240,8 @@ class StrategySelectorService
                 'shadow_predictive_reasons' => $shadowRejectReasons,
                 'shadow_mode' => $shadowMode,
                 'market_regime' => $regime,
+                'regime_suitability' => $regimeSuitability,
+                'learning_scope' => $memory['matched_scope'] ?? 'NONE',
                 'score' => $score,
                 'expected_value' => $ev,
                 'calibrated_confidence' => $conf,

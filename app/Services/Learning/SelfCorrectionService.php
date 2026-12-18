@@ -24,7 +24,13 @@ class SelfCorrectionService
         private readonly LearningPatternService $patternService,
         private readonly LearningMemoryService $memoryService,
         private readonly MarketPredictionService $predictionService,
+        private ?PredictiveModelTrainerService $mlTrainer = null,
     ) {}
+
+    private function resolveMlTrainer(): PredictiveModelTrainerService
+    {
+        return $this->mlTrainer ??= app(PredictiveModelTrainerService::class);
+    }
 
     /**
      * Inspect active adapted/promoted versions for live deterioration, drawdown breaches,
@@ -197,11 +203,25 @@ class SelfCorrectionService
                 'context_json' => $metrics,
             ], sprintf('pred-drift:%d:%s:%d', (int) $row->user_id, $mode, (int) $metrics['resolved_count']));
 
+            $retrainResults = [];
+            foreach (['15m', '1h', '1d'] as $hz) {
+                $retrain = $this->resolveMlTrainer()->trainAndPersistHorizonModel($hz, $mode, null);
+                $retrainResults[$hz] = [
+                    'ok' => $retrain['ok'] ?? false,
+                    'status' => $retrain['status'] ?? 'SKIPPED',
+                    'validated' => $retrain['validated'] ?? false,
+                    'model_version_id' => $retrain['model_version_id'] ?? null,
+                    'retained_prior_id' => $retrain['retained_prior_id'] ?? null,
+                ];
+            }
+
             $driftEvents[] = [
                 'user_id' => (int) $row->user_id,
                 'data_mode' => $mode,
                 'mean_brier' => $metrics['mean_brier_score'],
+                'feature_psi' => $metrics['feature_drift']['max_psi'] ?? 0.0,
                 'resolved_count' => $metrics['resolved_count'],
+                'retrain_evaluation' => $retrainResults,
             ];
         }
 
