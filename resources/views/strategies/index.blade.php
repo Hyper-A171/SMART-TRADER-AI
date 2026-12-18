@@ -252,11 +252,12 @@
 
 {{-- Backtest History Table --}}
 <div class="card border-0 shadow-sm rounded-3 mt-4">
-    <div class="card-header bg-white border-bottom py-3">
+    <div class="card-header bg-white border-bottom py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
         <h5 class="mb-0 fw-bold">Backtest Results History ({{ $backtests->count() }})</h5>
+        <input type="search" class="form-control form-control-sm" style="max-width: 210px;" placeholder="Filter backtests..." aria-label="Filter backtests" data-table-filter="#backtestHistoryTable">
     </div>
     <div class="table-responsive">
-        <table class="table table-sm table-hover align-middle mb-0 small">
+        <table class="table table-sm table-hover align-middle mb-0 small" id="backtestHistoryTable">
             <thead class="table-light">
             <tr>
                 <th>#</th>

@@ -39,7 +39,8 @@
                 <span class="badge {{ $webhookEnabled ? 'bg-success' : 'bg-secondary' }}">{{ $webhookEnabled ? 'ENABLED' : 'DISABLED' }}</span>
                 <span class="badge {{ $shadowMode ? 'bg-info text-dark' : 'bg-warning text-dark' }}">{{ $shadowMode ? 'SHADOW MODE (SAFE)' : 'LIVE PAPER CROSS-EXEC' }}</span>
             </div>
-            <div class="text-muted mono mt-2">{{ $webhookUrl }}</div>
+            <div class="text-muted mono mt-2 text-break" id="tvWebhookUrlText">{{ $webhookUrl }}</div>
+            <button type="button" class="btn btn-outline-secondary btn-sm mt-2" data-copy-target="#tvWebhookUrlText">Copy Webhook URL</button>
         </div>
     </div>
     <div class="col-md-3">

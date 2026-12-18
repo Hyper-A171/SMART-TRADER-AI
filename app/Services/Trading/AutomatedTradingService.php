@@ -150,6 +150,58 @@ class AutomatedTradingService
             ];
         }
 
+        $queueNextSessionOnPostClose = false;
+
+        if ($enforceScheduleGates) {
+            if (! $portfolio->automation_enabled) {
+                $reason = 'Portfolio autonomous runner is currently disabled.';
+                $this->logDecision(
+                    runUuid: $runUuid,
+                    portfolio: $portfolio,
+                    strategy: $strategy,
+                    instrument: $instrument,
+                    orderId: null,
+                    strategyVersion: $strategyVersion,
+                    executionMode: $dataMode,
+                    dataSource: null,
+                    timeframe: $timeframe,
+                    candleTime: null,
+                    durationMs: $this->elapsedMs($startedAt),
+                    decision: 'SKIPPED',
+                    rejectionCode: 'PAUSED',
+                    reason: $reason,
+                );
+
+                return [
+                    'status' => 'SKIPPED',
+                    'action' => 'HOLD',
+                    'order_id' => null,
+                    'message' => $reason,
+                    'rejection_code' => 'PAUSED',
+                ];
+            }
+
+            $session = $this->calendarService->sessionDetails($clock);
+            if (! ($session['is_open'] ?? false)) {
+                $allowDailyPostCloseQueue = ($session['is_session_available'] ?? true)
+                    && $timeframe === '1d'
+                    && $this->calendarService->isDailySessionCompleted($clock);
+                if (! $allowDailyPostCloseQueue) {
+                    $this->recordConsolidatedSessionSkip($portfolio, $timeframe, $session, $runUuid, $clock);
+
+                    return [
+                        'status' => 'SKIPPED',
+                        'action' => 'HOLD',
+                        'order_id' => null,
+                        'message' => $session['reason'],
+                        'rejection_code' => $session['status'],
+                    ];
+                }
+
+                $queueNextSessionOnPostClose = true;
+            }
+        }
+
         $userSetting = UserStrategySetting::query()
             ->where('user_id', $portfolio->user_id)
             ->where('strategy_id', $strategy->id)
@@ -251,8 +303,6 @@ class AutomatedTradingService
 
         $style = $this->resolveEffectiveTradingStyle($strategy, $userSetting);
 
-        $queueNextSessionOnPostClose = false;
-
         if ($dataMode === 'LIVE_MARKET_PAPER') {
             $portfolio->loadMissing('user');
             if (! $this->accessService->isAuthorizedOwner($portfolio->user)) {
@@ -312,69 +362,6 @@ class AutomatedTradingService
                     'message' => $reason,
                     'rejection_code' => 'PROVIDER_DISCONNECTED',
                 ];
-            }
-        }
-
-        if ($enforceScheduleGates) {
-            if (! $portfolio->automation_enabled) {
-                $reason = 'Portfolio autonomous runner is currently disabled.';
-                $this->logDecision(
-                    runUuid: $runUuid,
-                    portfolio: $portfolio,
-                    strategy: $strategy,
-                    instrument: $instrument,
-                    orderId: null,
-                    strategyVersion: $strategyVersion,
-                    executionMode: $dataMode,
-                    dataSource: null,
-                    timeframe: $timeframe,
-                    candleTime: null,
-                    durationMs: $this->elapsedMs($startedAt),
-                    decision: 'SKIPPED',
-                    rejectionCode: 'PAUSED',
-                    reason: $reason,
-                );
-
-                return [
-                    'status' => 'SKIPPED',
-                    'action' => 'HOLD',
-                    'order_id' => null,
-                    'message' => $reason,
-                    'rejection_code' => 'PAUSED',
-                ];
-            }
-
-            $session = $this->calendarService->sessionDetails($clock);
-            if (! $session['is_open']) {
-                $allowDailyPostCloseQueue = $timeframe === '1d' && $this->calendarService->isDailySessionCompleted($clock);
-                if (! $allowDailyPostCloseQueue) {
-                    $this->logDecision(
-                        runUuid: $runUuid,
-                        portfolio: $portfolio,
-                        strategy: $strategy,
-                        instrument: $instrument,
-                        orderId: null,
-                        strategyVersion: $strategyVersion,
-                        executionMode: $dataMode,
-                        dataSource: null,
-                        timeframe: $timeframe,
-                        candleTime: null,
-                        durationMs: $this->elapsedMs($startedAt),
-                        decision: 'NO_TRADE',
-                        rejectionCode: 'MARKET_CLOSED',
-                        reason: $session['reason'],
-                    );
-
-                    return [
-                        'status' => 'SKIPPED',
-                        'action' => 'HOLD',
-                        'order_id' => null,
-                        'message' => $session['reason'],
-                        'rejection_code' => 'MARKET_CLOSED',
-                    ];
-                }
-
-                $queueNextSessionOnPostClose = true;
             }
         }
 
@@ -1527,6 +1514,113 @@ class AutomatedTradingService
         $queuedStats = $this->processQueuedNextSessionSignals($portfolio->fresh(), $clock, $runUuid);
         $squareOffStats = $this->squareOffIntradayPositions($portfolio->fresh(), $clock, $runUuid);
 
+        $portfolio = $portfolio->fresh();
+        $dataMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+
+        if ($this->controlService->isGlobalEmergencyStopped() || $portfolio->emergency_stop_active) {
+            $reason = $portfolio->emergency_stop_reason ?: 'Emergency stop is active; new automated scans/entries are blocked.';
+
+            return [
+                'blocked' => true,
+                'rejection_code' => 'EMERGENCY_STOP',
+                'message' => $reason,
+                'evaluated' => 0,
+                'executed' => 0,
+                'rejected' => 0,
+                'hold' => 0,
+                'monitor' => $monitorStats,
+                'queued' => $queuedStats,
+                'square_off' => $squareOffStats,
+            ];
+        }
+
+        if ($enforceScheduleGates) {
+            if (! $portfolio->automation_enabled) {
+                $reason = 'Portfolio autonomous runner is currently disabled.';
+                $this->recordConsolidatedPortfolioSkip($portfolio, $timeframe, 'SKIPPED', 'PAUSED', $reason, $runUuid);
+
+                return [
+                    'skipped' => true,
+                    'rejection_code' => 'PAUSED',
+                    'message' => $reason,
+                    'evaluated' => 0,
+                    'executed' => 0,
+                    'rejected' => 0,
+                    'hold' => 0,
+                    'monitor' => $monitorStats,
+                    'queued' => $queuedStats,
+                    'square_off' => $squareOffStats,
+                ];
+            }
+
+            $session = $this->calendarService->sessionDetails($clock);
+            $allowDailyPostCloseQueue = ($session['is_session_available'] ?? true)
+                && $timeframe === '1d'
+                && $this->calendarService->isDailySessionCompleted($clock);
+
+            if (! ($session['is_open'] ?? false) && ! $allowDailyPostCloseQueue) {
+                $this->recordConsolidatedSessionSkip($portfolio, $timeframe, $session, $runUuid, $clock);
+
+                return [
+                    'skipped' => true,
+                    'skipped_reason' => 'MARKET_CLOSED',
+                    'session_status' => $session['status'],
+                    'next_open_at' => $session['next_open_at'],
+                    'rejection_code' => $session['status'],
+                    'message' => $session['reason'],
+                    'evaluated' => 0,
+                    'executed' => 0,
+                    'rejected' => 0,
+                    'hold' => 0,
+                    'monitor' => $monitorStats,
+                    'queued' => $queuedStats,
+                    'square_off' => $squareOffStats,
+                ];
+            }
+        }
+
+        if ($dataMode === 'LIVE_MARKET_PAPER') {
+            $portfolio->loadMissing('user');
+            if (! $this->accessService->isAuthorizedOwner($portfolio->user)) {
+                $reason = $this->accessService->denialReason();
+                $this->controlService->autoPausePortfolio($portfolio, $reason, 'DATA_ENTITLEMENT_REQUIRED');
+                $this->recordConsolidatedPortfolioSkip($portfolio, $timeframe, 'NO_TRADE', 'DATA_ENTITLEMENT_REQUIRED', $reason, $runUuid);
+
+                return [
+                    'blocked' => true,
+                    'rejection_code' => 'DATA_ENTITLEMENT_REQUIRED',
+                    'message' => $reason,
+                    'evaluated' => 0,
+                    'executed' => 0,
+                    'rejected' => 0,
+                    'hold' => 0,
+                    'monitor' => $monitorStats,
+                    'queued' => $queuedStats,
+                    'square_off' => $squareOffStats,
+                ];
+            }
+
+            $health = $this->healthService->getHealthSnapshot();
+            if (! ($health['is_usable'] ?? false)) {
+                $reason = sprintf('Market data provider unavailable (%s); new LIVE_MARKET_PAPER entries auto-paused.', (string) ($health['connection_status'] ?? 'NOT_CONNECTED'));
+                $this->controlService->autoPausePortfolio($portfolio, $reason, 'PROVIDER_DISCONNECTED');
+                $this->recordConsolidatedPortfolioSkip($portfolio, $timeframe, 'NO_TRADE', 'PROVIDER_DISCONNECTED', $reason, $runUuid, $health['provider_code'] ?? null);
+
+                return [
+                    'blocked' => true,
+                    'rejection_code' => 'PROVIDER_DISCONNECTED',
+                    'message' => $reason,
+                    'evaluated' => 0,
+                    'executed' => 0,
+                    'rejected' => 0,
+                    'hold' => 0,
+                    'monitor' => $monitorStats,
+                    'queued' => $queuedStats,
+                    'square_off' => $squareOffStats,
+                ];
+            }
+        }
+
         $strategies = TradingStrategy::query()
             ->where('status', 'ACTIVE')
             ->where('is_experimental', false)
@@ -1538,19 +1632,31 @@ class AutomatedTradingService
             ->get()
             ->keyBy('strategy_id');
 
+        $enabledStrategies = $strategies->filter(function (TradingStrategy $strategy) use ($userSettings): bool {
+            $setting = $userSettings->get($strategy->id);
+
+            return $setting !== null ? (bool) $setting->is_auto_enabled : (bool) $strategy->is_auto_enabled;
+        });
+
+        if ($enabledStrategies->isEmpty()) {
+            return [
+                'evaluated' => 0,
+                'executed' => 0,
+                'rejected' => 0,
+                'hold' => 0,
+                'monitor' => $monitorStats,
+                'queued' => $queuedStats,
+                'square_off' => $squareOffStats,
+            ];
+        }
+
         $instruments = Instrument::query()->active()->watchlist()->orderBy('id')->get();
         $evaluated = 0;
         $executed = 0;
         $rejected = 0;
         $hold = 0;
 
-        foreach ($strategies as $strategy) {
-            $setting = $userSettings->get($strategy->id);
-            $enabled = $setting !== null ? (bool) $setting->is_auto_enabled : (bool) $strategy->is_auto_enabled;
-            if (! $enabled) {
-                continue;
-            }
-
+        foreach ($enabledStrategies as $strategy) {
             foreach ($instruments as $instrument) {
                 $res = $this->evaluateAndExecute(
                     portfolio: $portfolio->fresh(),
@@ -2018,6 +2124,134 @@ class AutomatedTradingService
             'indicators_json' => $indicators,
             'risk_json' => $risk,
         ]);
+    }
+
+    /**
+     * Record a single consolidated, deduplicated market-session skip log per portfolio, data mode,
+     * timeframe, and exchange session window instead of spamming symbol-wise MARKET_CLOSED entries.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    public function recordConsolidatedSessionSkip(
+        PaperPortfolio $portfolio,
+        string $timeframe,
+        array $session,
+        ?string $runUuid = null,
+        ?Carbon $clock = null,
+    ): bool {
+        $dataMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        $rejectionCode = (string) ($session['status'] ?? 'MARKET_CLOSED');
+        $nextOpenAt = (string) ($session['next_open_at'] ?? 'Unavailable');
+        $dedupKey = sprintf('%d:%s:%s:%s:%s', $portfolio->id, $dataMode, $timeframe, $rejectionCode, $nextOpenAt);
+
+        $lock = Cache::lock('automation:session_log:'.sha1($dedupKey), 5);
+        $acquired = $lock->get();
+
+        try {
+            $latest = AutomationLog::query()
+                ->where('portfolio_id', $portfolio->id)
+                ->whereNull('strategy_id')
+                ->whereNull('instrument_id')
+                ->where('execution_mode', $dataMode)
+                ->where('timeframe', $timeframe)
+                ->where('decision', 'NO_TRADE')
+                ->where('rejection_code', $rejectionCode)
+                ->latest('id')
+                ->first();
+
+            if (($latest?->indicators_json['session_context']['dedup_key'] ?? null) === $dedupKey) {
+                return false;
+            }
+
+            $baseReason = trim((string) ($session['reason'] ?? 'NSE market closed.'));
+            $reason = str_contains($baseReason, 'Entry scanning skipped')
+                ? $baseReason
+                : sprintf('%s Entry scanning skipped across watchlist/strategies.', $baseReason);
+
+            $this->logDecision(
+                runUuid: $runUuid ?? (string) Str::uuid(),
+                portfolio: $portfolio,
+                strategy: null,
+                instrument: null,
+                orderId: null,
+                strategyVersion: null,
+                executionMode: $dataMode,
+                dataSource: null,
+                timeframe: $timeframe,
+                candleTime: $clock,
+                durationMs: 0,
+                decision: 'NO_TRADE',
+                rejectionCode: $rejectionCode,
+                reason: $reason,
+                indicators: [
+                    'session_context' => [
+                        'dedup_key' => $dedupKey,
+                        'session_status' => $rejectionCode,
+                        'session_phase' => $session['session_phase'] ?? $rejectionCode,
+                        'ist_time' => $session['ist_time'] ?? null,
+                        'next_open_at' => $nextOpenAt,
+                        'next_open_display' => $session['next_open_display'] ?? $nextOpenAt,
+                        'next_session_label' => $session['next_session_label'] ?? 'Regular NSE Session',
+                        'is_holiday' => (bool) ($session['is_holiday'] ?? false),
+                        'is_weekend' => (bool) ($session['is_weekend'] ?? false),
+                        'is_exceptional_session' => (bool) ($session['is_exceptional_session'] ?? false),
+                        'is_session_available' => (bool) ($session['is_session_available'] ?? true),
+                        'consolidated' => true,
+                    ],
+                ],
+            );
+
+            return true;
+        } finally {
+            if ($acquired) {
+                $lock->release();
+            }
+        }
+    }
+
+    private function recordConsolidatedPortfolioSkip(
+        PaperPortfolio $portfolio,
+        string $timeframe,
+        string $decision,
+        string $rejectionCode,
+        string $reason,
+        ?string $runUuid = null,
+        ?string $dataSource = null,
+    ): bool {
+        $dataMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
+        $latest = AutomationLog::query()
+            ->where('portfolio_id', $portfolio->id)
+            ->whereNull('strategy_id')
+            ->whereNull('instrument_id')
+            ->where('execution_mode', $dataMode)
+            ->where('timeframe', $timeframe)
+            ->where('decision', $decision)
+            ->where('rejection_code', $rejectionCode)
+            ->latest('id')
+            ->first();
+
+        if ($latest !== null && $latest->reason === $reason && $latest->created_at !== null && $latest->created_at->gt(Carbon::now()->subHours(12))) {
+            return false;
+        }
+
+        $this->logDecision(
+            runUuid: $runUuid ?? (string) Str::uuid(),
+            portfolio: $portfolio,
+            strategy: null,
+            instrument: null,
+            orderId: null,
+            strategyVersion: null,
+            executionMode: $dataMode,
+            dataSource: $dataSource,
+            timeframe: $timeframe,
+            candleTime: null,
+            durationMs: 0,
+            decision: $decision,
+            rejectionCode: $rejectionCode,
+            reason: $reason,
+        );
+
+        return true;
     }
 
     private function elapsedMs(float $startedAt): int

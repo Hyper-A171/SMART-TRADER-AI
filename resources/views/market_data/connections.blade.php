@@ -47,7 +47,7 @@
                 @csrf
                 <button type="submit" class="btn btn-outline-info btn-sm">Refresh Quotes</button>
             </form>
-            <form method="POST" action="{{ route('market-data.connections.disconnect') }}">
+            <form method="POST" action="{{ route('market-data.connections.disconnect') }}" onsubmit="return confirm('Disconnect Upstox market data feed?');">
                 @csrf
                 <button type="submit" class="btn btn-outline-danger btn-sm">Disconnect</button>
             </form>

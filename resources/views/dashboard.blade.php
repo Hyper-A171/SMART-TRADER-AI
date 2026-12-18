@@ -1,26 +1,42 @@
 @extends('layouts.app')
 
-@section('title', 'Paper Trading Dashboard')
+@section('title', 'Paper Trading Command Center')
 
 @section('content')
-<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
-    <div>
-        <h3 class="fw-bold mb-0">#{{ $portfolio->id }} · {{ $portfolio->data_mode ?: 'DEMO' }} · {{ $portfolio->name }}</h3>
+@php
+    $learningSummary = $learningSummary ?? ['total_investigated' => 0, 'completed_count' => 0, 'insufficient_data_count' => 0, 'win_rate_pct' => 0, 'avg_confidence_pct' => 0, 'experiment_counts' => ['proposed' => 0, 'validated' => 0, 'promoted' => 0, 'rejected' => 0, 'rolled_back' => 0], 'advanced_engine' => []];
+    $adv = $learningSummary['advanced_engine'] ?? [];
+    $predMetrics = $adv['prediction_metrics'] ?? [];
+    $predictiveForecasts = $predictiveForecasts ?? [];
+    $portfolioEquitySeries = $portfolioEquitySeries ?? [];
+    $aiTimeline = $aiTimeline ?? collect();
+    $systemHealthMatrix = $systemHealthMatrix ?? [];
+    $latestAutoLog = $recentAutomationLogs->first();
+    $latestAutoLearning = is_array($latestAutoLog?->indicators_json['learning_evidence'] ?? null) ? $latestAutoLog->indicators_json['learning_evidence'] : [];
+    $isPredictiveShadow = (bool) config('trading.learning.predictive.shadow_mode', true);
+@endphp
+
+<div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
+    <div class="min-w-0">
+        <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+            <h3 class="fw-bold mb-0 text-truncate">#{{ $portfolio->id }} · {{ $portfolio->data_mode ?: 'DEMO' }} · {{ $portfolio->name }}</h3>
+            <span class="badge {{ $portfolio->data_mode === 'LIVE_MARKET_PAPER' ? 'bg-success-subtle text-success-emphasis border border-success-subtle' : 'bg-warning-subtle text-warning-emphasis border border-warning' }}">
+                {{ match ($portfolio->data_mode) {
+                    'LIVE_MARKET_PAPER' => 'Upstox market data · Virtual orders only',
+                    'HISTORICAL_REPLAY' => 'Historical replay · Virtual orders only',
+                    default => 'DEMO REFERENCE PRICES (Simulated - Not Live NSE Feed)',
+                } }}
+            </span>
+        </div>
         <div class="text-muted small">
             Market: <strong>NSE Equities</strong> &bull;
             Risk/Trade Limit: <strong>{{ number_format((float) $portfolio->risk_per_trade_pct, 2) }}% (₹{{ number_format($summary['max_risk_per_trade'], 2) }})</strong> &bull;
             Max Daily Loss: <strong>{{ number_format((float) $portfolio->max_daily_loss_pct, 2) }}% (₹{{ number_format($summary['max_daily_loss'], 2) }})</strong> &bull;
-            Stop-Loss: <strong>Mandatory</strong>
+            Stop-Loss: <strong>Mandatory</strong> &bull;
+            Predictive Shadow: <strong>{{ $isPredictiveShadow ? 'TRUE' : 'FALSE' }}</strong>
         </div>
     </div>
-    <div class="d-flex align-items-center gap-2">
-        <span class="badge bg-warning-subtle text-warning-emphasis border border-warning">
-            {{ match ($portfolio->data_mode) {
-                'LIVE_MARKET_PAPER' => 'Upstox market data · Virtual orders only',
-                'HISTORICAL_REPLAY' => 'Historical replay · Virtual orders only',
-                default => 'DEMO REFERENCE PRICES (Simulated - Not Live NSE Feed)',
-            } }}
-        </span>
+    <div class="d-flex flex-wrap align-items-center gap-2">
         <form method="POST" action="{{ route('portfolio.reset-demo') }}"
               onsubmit="return confirm('Reset virtual portfolio back to ₹1,000.00 and clear all demo orders/positions/trades?');">
             @csrf
@@ -92,13 +108,173 @@
     </div>
 </div>
 
+{{-- AI Trading Command Center: AI Intelligence, Predictive Forecast & Self-Learning Summary --}}
+<div class="row g-3 mb-4" id="aiCommandCenterGrid">
+    {{-- C. AI Intelligence Center --}}
+    <div class="col-12 col-xl-4">
+        <section class="card h-100" aria-label="AI Intelligence Center">
+            <div class="card-header py-2 d-flex justify-content-between align-items-center">
+                <h6 class="mb-0 fw-bold">AI Intelligence Center</h6>
+                <span class="badge bg-primary-subtle text-primary-emphasis">{{ $chartInstrument?->symbol ?? 'NSE' }} · {{ strtoupper($chartTimeframe) }}</span>
+            </div>
+            <div class="card-body small">
+                @if ($latestAutoLog !== null)
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <span class="text-muted">Latest Evaluation</span>
+                        <span class="mono">{{ $latestAutoLog->created_at?->timezone('Asia/Kolkata')->format('d M H:i:s') }} IST</span>
+                    </div>
+                    <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+                        <span class="badge {{ $latestAutoLog->decision === 'BUY' ? 'bg-success' : ($latestAutoLog->decision === 'SELL' ? 'bg-primary' : ($latestAutoLog->decision === 'REJECTED' ? 'bg-danger' : 'bg-secondary')) }}">
+                            {{ $latestAutoLog->decision }}
+                        </span>
+                        <strong>{{ $latestAutoLog->strategy?->code ?? 'Strategy' }}</strong>
+                        <span class="text-muted">Regime: <strong>{{ $latestAutoLearning['regime'] ?? ($intelligence['behaviour']['regime'] ?? '—') }}</strong></span>
+                    </div>
+                    <div class="row g-2 mono mb-2">
+                        <div class="col-6">
+                            <div class="p-2 rounded bg-light border">
+                                <div class="text-muted" style="font-size:0.7rem;">Decision Confidence</div>
+                                <strong>{{ isset($latestAutoLog->indicators_json['calibrated_confidence']) ? number_format((float) $latestAutoLog->indicators_json['calibrated_confidence'] * 100.0, 1).'%' : 'N/A' }}</strong>
+                            </div>
+                        </div>
+                        <div class="col-6">
+                            <div class="p-2 rounded bg-light border">
+                                <div class="text-muted" style="font-size:0.7rem;">Memory Samples</div>
+                                <strong>{{ (int) ($latestAutoLearning['memory_sample_size'] ?? 0) }} ({{ (int) ($latestAutoLearning['memory_wins'] ?? 0) }}W/{{ (int) ($latestAutoLearning['memory_losses'] ?? 0) }}L)</strong>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="text-muted">{{ \Illuminate\Support\Str::limit((string) ($latestAutoLog->reason ?? 'Risk & regime verified.'), 140) }}</div>
+                @else
+                    <div class="text-muted py-3">No AI strategy evaluations recorded for this portfolio yet. Run a scan or enable automation during NSE hours (09:15–15:30 IST).</div>
+                @endif
+            </div>
+        </section>
+    </div>
+
+    {{-- D. Predictive Intelligence Dashboard --}}
+    <div class="col-12 col-xl-4">
+        <section class="card h-100" aria-label="Predictive Intelligence Dashboard">
+            <div class="card-header py-2 d-flex justify-content-between align-items-center">
+                <h6 class="mb-0 fw-bold">Predictive Intelligence (15m/1h/1d)</h6>
+                <span class="badge {{ $isPredictiveShadow ? 'bg-warning text-dark' : 'bg-success' }}">
+                    {{ $isPredictiveShadow ? 'SHADOW MODE' : 'LIVE FILTER' }}
+                </span>
+            </div>
+            <div class="card-body small">
+                @php
+                    $f15 = $predictiveForecasts['15m'] ?? null;
+                @endphp
+                @if (is_array($f15) && ($f15['status'] ?? '') === 'READY')
+                    <div class="d-flex justify-content-between mb-1">
+                        <span class="fw-semibold">{{ $chartInstrument?->symbol }} · {{ $f15['market_regime'] ?? 'NORMAL' }}</span>
+                        <span class="mono">Conf: <strong>{{ number_format((float) $f15['calibrated_confidence'] * 100.0, 1) }}%</strong></span>
+                    </div>
+                    <div class="st-prob-bar mb-1" title="Bullish / Sideways / Bearish Probability">
+                        <div class="st-prob-bull" style="width: {{ (float) $f15['prob_bullish'] * 100.0 }}%"></div>
+                        <div class="st-prob-side" style="width: {{ (float) $f15['prob_sideways'] * 100.0 }}%"></div>
+                        <div class="st-prob-bear" style="width: {{ (float) $f15['prob_bearish'] * 100.0 }}%"></div>
+                    </div>
+                    <div class="d-flex justify-content-between mono text-muted mb-2" style="font-size:0.74rem;">
+                        <span class="text-success">Bull {{ number_format((float) $f15['prob_bullish'] * 100.0, 1) }}%</span>
+                        <span>Side {{ number_format((float) $f15['prob_sideways'] * 100.0, 1) }}%</span>
+                        <span class="text-danger">Bear {{ number_format((float) $f15['prob_bearish'] * 100.0, 1) }}%</span>
+                    </div>
+                    <div class="row g-2 mono mb-2">
+                        <div class="col-4">
+                            <div class="p-1 px-2 rounded bg-light border">
+                                <div class="text-muted" style="font-size:0.68rem;">P(Target)</div>
+                                <strong>{{ number_format((float) $f15['prob_target_before_sl'] * 100.0, 1) }}%</strong>
+                            </div>
+                        </div>
+                        <div class="col-4">
+                            <div class="p-1 px-2 rounded bg-light border">
+                                <div class="text-muted" style="font-size:0.68rem;">EV (Net)</div>
+                                <strong class="{{ (float) $f15['expected_value_amount'] >= 0 ? 'text-success' : 'text-danger' }}">₹{{ number_format((float) $f15['expected_value_amount'], 2) }}</strong>
+                            </div>
+                        </div>
+                        <div class="col-4">
+                            <div class="p-1 px-2 rounded bg-light border">
+                                <div class="text-muted" style="font-size:0.68rem;">Vol / Move</div>
+                                <strong>{{ number_format((float) $f15['realized_volatility_pct'], 2) }}%</strong>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="d-flex flex-wrap gap-2 text-muted mono" style="font-size:0.74rem;">
+                        <span>Breakout: {{ number_format((float) $f15['prob_breakout'] * 100.0, 0) }}%</span>
+                        <span>&bull; False: {{ number_format((float) $f15['prob_false_breakout'] * 100.0, 0) }}%</span>
+                        <span>&bull; Logged: {{ (int) ($predMetrics['total_predictions'] ?? 0) }} ({{ (int) ($predMetrics['resolved_count'] ?? 0) }} res)</span>
+                    </div>
+                @else
+                    <div class="text-muted py-2">
+                        {{ $f15['explanation'] ?? 'Insufficient historical candles (minimum 35) for quantitative probability prediction.' }}
+                    </div>
+                @endif
+                <div class="mt-2 pt-2 border-top d-flex justify-content-between align-items-center" style="font-size:0.75rem;">
+                    <span class="text-muted">Predictions &ne; Executed Orders</span>
+                    <a href="{{ route('learning.index') }}#predictiveIntelligenceCard" class="fw-semibold text-decoration-none">Open Calibration &rarr;</a>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    {{-- E. Advanced Self-Learning Center --}}
+    <div class="col-12 col-xl-4">
+        <section class="card h-100" aria-label="Advanced Self-Learning Center">
+            <div class="card-header py-2 d-flex justify-content-between align-items-center">
+                <h6 class="mb-0 fw-bold">Self-Learning Center</h6>
+                <span class="badge {{ ($adv['paper_adaptation_enabled'] ?? false) ? 'bg-success' : 'bg-secondary' }}">
+                    {{ ($adv['paper_adaptation_enabled'] ?? false) ? 'ACTIVE' : 'PAUSED' }}
+                </span>
+            </div>
+            <div class="card-body small">
+                <div class="row g-2 mono mb-2">
+                    <div class="col-4">
+                        <div class="p-2 rounded bg-light border">
+                            <div class="text-muted" style="font-size:0.7rem;">Memories</div>
+                            <strong>{{ (int) ($adv['total_memories'] ?? 0) }}</strong>
+                        </div>
+                    </div>
+                    <div class="col-4">
+                        <div class="p-2 rounded bg-light border">
+                            <div class="text-muted" style="font-size:0.7rem;">Investigated</div>
+                            <strong>{{ (int) ($learningSummary['completed_count'] ?? 0) }}</strong>
+                        </div>
+                    </div>
+                    <div class="col-4">
+                        <div class="p-2 rounded bg-light border">
+                            <div class="text-muted" style="font-size:0.7rem;">Unknown</div>
+                            <strong>{{ (int) ($adv['unknown_count'] ?? 0) }}</strong>
+                        </div>
+                    </div>
+                </div>
+                <div class="text-muted mb-2 mono" style="font-size:0.75rem;">
+                    Experiments: Prop {{ (int) ($learningSummary['experiment_counts']['proposed'] ?? 0) }} &bull;
+                    Val {{ (int) ($learningSummary['experiment_counts']['validated'] ?? 0) }} &bull;
+                    Prom {{ (int) ($learningSummary['experiment_counts']['promoted'] ?? 0) }} &bull;
+                    RB {{ (int) ($learningSummary['experiment_counts']['rolled_back'] ?? 0) }}
+                </div>
+                <div class="text-muted" style="font-size:0.76rem;">
+                    Next 16:15 IST Review: <strong>{{ $adv['next_review_ist'] ?? '16:15 IST' }}</strong>
+                </div>
+                <div class="mt-2 pt-2 border-top d-flex justify-content-between align-items-center" style="font-size:0.75rem;">
+                    <span class="text-muted">Brier: {{ isset($predMetrics['mean_brier_score']) && $predMetrics['mean_brier_score'] !== null ? number_format((float) $predMetrics['mean_brier_score'], 4) : 'Insufficient sample' }}</span>
+                    <a href="{{ route('learning.index') }}" class="fw-semibold text-decoration-none">Open Learning Hub &rarr;</a>
+                </div>
+            </div>
+        </section>
+    </div>
+</div>
+
 {{-- Autonomous Agent Control Center --}}
 @php
     $statusBadgeMap = [
         'RUNNING' => 'bg-success',
         'SIMULATION_MODE' => 'bg-info text-dark',
+        'PRE_OPEN' => 'bg-info text-dark',
         'PAUSED' => 'bg-warning text-dark',
         'MARKET_CLOSED' => 'bg-secondary',
+        'SESSION_UNAVAILABLE' => 'bg-danger',
         'DATA_UNAVAILABLE' => 'bg-warning text-dark',
         'RISK_LIMIT_REACHED' => 'bg-danger',
         'WORKER_OFFLINE' => 'bg-danger',
@@ -235,8 +411,14 @@
             <div id="feedNotice" class="alert alert-warning py-2 small mb-3" hidden></div>
         @endif
         @if (! ($agentSnapshot['session']['is_open'] ?? true))
-            <div class="alert alert-secondary py-2 small mb-3">
-                <strong>NSE MARKET CLOSED:</strong> {{ $agentSnapshot['session']['reason'] }}
+            <div class="alert {{ ($agentSnapshot['session']['status'] ?? '') === 'SESSION_UNAVAILABLE' ? 'alert-danger' : (($agentSnapshot['session']['status'] ?? '') === 'PRE_OPEN' ? 'alert-info' : 'alert-secondary') }} py-2 small mb-3 d-flex flex-wrap justify-content-between align-items-center gap-2" id="agentSessionBanner">
+                <div>
+                    <strong>NSE {{ str_replace('_', ' ', $agentSnapshot['session']['status'] ?? 'MARKET_CLOSED') }}:</strong>
+                    <span id="agentSessionReason">{{ $agentSnapshot['session']['reason'] }}</span>
+                </div>
+                <span class="badge bg-white text-dark border mono" id="agentNextSession">
+                    Next Session: {{ $agentSnapshot['next_session_display'] ?? $agentSnapshot['session']['next_open_at'] ?? '—' }}
+                </span>
             </div>
         @endif
 
@@ -508,17 +690,20 @@
             $uiMode = strtoupper((string) ($portfolio->data_mode ?: 'DEMO'));
         @endphp
         <div class="card border-0 shadow-sm rounded-3">
-            <div class="card-header bg-white border-bottom py-3 d-flex justify-content-between align-items-center">
-                <h5 class="mb-0 fw-bold">
-                    NSE Watchlist
-                    ({{ $uiMode === 'LIVE_MARKET_PAPER' ? 'Live Market Paper Quotes' : ($uiMode === 'HISTORICAL_REPLAY' ? 'Historical Replay Quotes' : 'Simulated Demo Quotes') }})
-                </h5>
-                <span class="badge {{ $uiMode === 'LIVE_MARKET_PAPER' ? 'bg-success-subtle text-success-emphasis' : ($uiMode === 'HISTORICAL_REPLAY' ? 'bg-info-subtle text-info-emphasis' : 'bg-warning-subtle text-warning-emphasis') }}">
-                    {{ $uiMode === 'LIVE_MARKET_PAPER' ? 'LIVE QUOTE' : ($uiMode === 'HISTORICAL_REPLAY' ? 'REPLAY DATA' : 'DEMO DATA') }}
-                </span>
+            <div class="card-header bg-white border-bottom py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div class="d-flex align-items-center gap-2">
+                    <h5 class="mb-0 fw-bold">
+                        NSE Watchlist
+                        ({{ $uiMode === 'LIVE_MARKET_PAPER' ? 'Live Market Paper Quotes' : ($uiMode === 'HISTORICAL_REPLAY' ? 'Historical Replay Quotes' : 'Simulated Demo Quotes') }})
+                    </h5>
+                    <span class="badge {{ $uiMode === 'LIVE_MARKET_PAPER' ? 'bg-success-subtle text-success-emphasis' : ($uiMode === 'HISTORICAL_REPLAY' ? 'bg-info-subtle text-info-emphasis' : 'bg-warning-subtle text-warning-emphasis') }}">
+                        {{ $uiMode === 'LIVE_MARKET_PAPER' ? 'LIVE QUOTE' : ($uiMode === 'HISTORICAL_REPLAY' ? 'REPLAY DATA' : 'DEMO DATA') }}
+                    </span>
+                </div>
+                <input type="search" class="form-control form-control-sm" style="max-width: 190px;" placeholder="Filter stocks..." aria-label="Filter NSE watchlist stocks" data-table-filter="#watchlistTable">
             </div>
             <div class="table-responsive">
-                <table class="table table-hover align-middle mb-0 small">
+                <table class="table table-hover align-middle mb-0 small" id="watchlistTable">
                     <thead class="table-light">
                     <tr>
                         <th>Symbol</th>
@@ -684,11 +869,11 @@
                     </div>
                     <div class="text-muted">Engine: <strong id="chartEngineStatus">TradingView Lightweight Charts™</strong> <span class="text-secondary">(Apache-2.0 — No Paid API, No Broker Execution)</span></div>
                 </div>
-                <div id="tvLightweightContainer" style="height: 360px; width: 100%; position: relative;"></div>
-                <div id="chartJsFallbackWrap" style="height: 340px; position: relative; display: none;">
+                <div id="tvLightweightContainer" class="st-chart-canvas"></div>
+                <div id="chartJsFallbackWrap" class="st-chart-canvas" style="display: none;">
                     <canvas id="candlestickChart"></canvas>
                 </div>
-                <div style="height: 140px; position: relative;" class="mt-3">
+                <div class="st-osc-canvas mt-3">
                     <canvas id="oscillatorChart"></canvas>
                 </div>
             </div>
@@ -735,6 +920,84 @@
                 <div class="col-6 col-md-3 col-xl-2">Watchlist Breadth: <strong class="text-dark" id="p3Breadth">{{ ($p3Breadth['advancing'] ?? 0).'/'.($p3Breadth['watchlist_evaluated'] ?? 0).' Adv' }}</strong></div>
                 <div class="col-6 col-md-3 col-xl-2">Panic / FOMO Flags: <strong class="text-dark" id="p3Flags">{{ $p3Ok ? ((($p3Beh['panic_selling_detected'] ?? false) ? 'PANIC ' : '').(($p3Beh['fomo_buying_detected'] ?? false) ? 'FOMO' : ((! ($p3Beh['panic_selling_detected'] ?? false)) ? 'None' : ''))) : '—' }}</strong></div>
                 <div class="col-6 col-md-3 col-xl-2">Sortino (Portfolio): <strong class="text-dark" id="p3Sortino">{{ isset($p3Perf['period_sortino']) && $p3Perf['period_sortino'] !== null ? number_format((float) $p3Perf['period_sortino'], 2) : 'N/A (<2 trades)' }}</strong></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{{-- Portfolio Performance Curve, AI Decision Timeline & System Health Center --}}
+<div class="row g-3 mt-4">
+    <div class="col-12 col-lg-4">
+        <div class="card h-100">
+            <div class="card-header py-2 d-flex justify-content-between align-items-center">
+                <h6 class="mb-0 fw-bold">Portfolio Equity Curve</h6>
+                <span class="small text-muted mono">{{ count($portfolioEquitySeries) }} closed trades</span>
+            </div>
+            <div class="card-body">
+                @if (!empty($portfolioEquitySeries))
+                    <div style="height: 210px; position: relative;">
+                        <canvas id="portfolioEquityChart"></canvas>
+                    </div>
+                @else
+                    <div class="text-muted small py-5 text-center border rounded bg-light">
+                        No completed paper trades yet. Realized equity curve builds automatically as positions close.
+                    </div>
+                @endif
+            </div>
+        </div>
+    </div>
+
+    <div class="col-12 col-lg-4">
+        <div class="card h-100">
+            <div class="card-header py-2 d-flex justify-content-between align-items-center">
+                <h6 class="mb-0 fw-bold">AI Decision Timeline</h6>
+                <span class="small text-muted">Chronological</span>
+            </div>
+            <div class="list-group list-group-flush small" style="max-height: 265px; overflow-y: auto;">
+                @forelse ($aiTimeline as $evt)
+                    <div class="list-group-item py-2">
+                        <div class="d-flex justify-content-between align-items-center gap-1">
+                            <div>
+                                <span class="badge {{ in_array($evt['type'], ['BUY','TARGET_HIT'], true) ? 'bg-success' : (in_array($evt['type'], ['REJECTED','ALERT'], true) ? 'bg-danger' : ($evt['type'] === 'PREDICTION' ? 'bg-primary' : 'bg-secondary')) }}">{{ $evt['type'] }}</span>
+                                <strong class="ms-1">{{ $evt['symbol'] }}</strong>
+                                @if ($evt['confidence'])
+                                    <span class="text-muted mono ms-1">({{ $evt['confidence'] }})</span>
+                                @endif
+                            </div>
+                            <span class="text-muted mono" style="font-size:0.72rem;">{{ $evt['ist_time'] }}</span>
+                        </div>
+                        <div class="text-muted mt-1" style="font-size:0.75rem;">{{ \Illuminate\Support\Str::limit($evt['reason'], 110) }}</div>
+                    </div>
+                @empty
+                    <div class="p-4 text-center text-muted">No AI decisions or alerts recorded yet.</div>
+                @endforelse
+            </div>
+        </div>
+    </div>
+
+    <div class="col-12 col-lg-4">
+        <div class="card h-100">
+            <div class="card-header py-2 d-flex justify-content-between align-items-center">
+                <h6 class="mb-0 fw-bold">System Health Center</h6>
+                <span class="small text-muted">Evidence-Only</span>
+            </div>
+            <div class="list-group list-group-flush small" style="max-height: 265px; overflow-y: auto;">
+                @foreach ($systemHealthMatrix as $subsys)
+                    @php
+                        $sBadge = match (true) {
+                            in_array($subsys['status'], ['HEALTHY','ACTIVE','RUNNING','LINKED'], true) => 'bg-success',
+                            in_array($subsys['status'], ['SHADOW_MODE','STANDBY','PAUSED','UNLINKED'], true) => 'bg-warning text-dark',
+                            default => 'bg-danger',
+                        };
+                    @endphp
+                    <div class="list-group-item py-2 d-flex justify-content-between align-items-start gap-2">
+                        <div class="min-w-0">
+                            <div class="fw-semibold text-truncate">{{ $subsys['name'] }}</div>
+                            <div class="text-muted" style="font-size:0.74rem;">{{ $subsys['detail'] }}</div>
+                        </div>
+                        <span class="badge {{ $sBadge }}">{{ $subsys['status'] }}</span>
+                    </div>
+                @endforeach
             </div>
         </div>
     </div>
@@ -1192,13 +1455,14 @@
                     lwcChart.remove();
                     lwcChart = null;
                 }
+                const isDarkMode = document.documentElement.getAttribute('data-bs-theme') === 'dark';
                 lwcChart = window.LightweightCharts.createChart(lwcContainer, {
-                    layout: { background: { color: '#ffffff' }, textColor: '#334155' },
-                    grid: { vertLines: { color: '#f1f5f9' }, horzLines: { color: '#f1f5f9' } },
-                    rightPriceScale: { borderColor: '#cbd5e1' },
-                    timeScale: { borderColor: '#cbd5e1', timeVisible: true, secondsVisible: false },
+                    layout: { background: { color: isDarkMode ? '#111827' : '#ffffff' }, textColor: isDarkMode ? '#cbd5e1' : '#334155' },
+                    grid: { vertLines: { color: isDarkMode ? '#1f2937' : '#f1f5f9' }, horzLines: { color: isDarkMode ? '#1f2937' : '#f1f5f9' } },
+                    rightPriceScale: { borderColor: isDarkMode ? '#334155' : '#cbd5e1' },
+                    timeScale: { borderColor: isDarkMode ? '#334155' : '#cbd5e1', timeVisible: true, secondsVisible: false },
                     width: lwcContainer.clientWidth || 700,
-                    height: 360,
+                    height: lwcContainer.clientHeight || 340,
                 });
 
                 const candleSeries = lwcChart.addCandlestickSeries({
@@ -1624,6 +1888,14 @@
                 document.getElementById('agentLastScan').textContent = ist(d.last_scan_at);
                 document.getElementById('agentNextScan').textContent = ist(d.next_scan_at);
                 document.getElementById('agentSessionBadge').textContent = d.session.status + ' (' + d.session.ist_time + ')';
+                const nextSessionEl = document.getElementById('agentNextSession');
+                if (nextSessionEl) {
+                    nextSessionEl.textContent = 'Next Session: ' + (d.next_session_display || d.session?.next_open_at || '—');
+                }
+                const sessionReasonEl = document.getElementById('agentSessionReason');
+                if (sessionReasonEl && d.session?.reason) {
+                    sessionReasonEl.textContent = d.session.reason;
+                }
                 document.getElementById('agentQueueSummary').textContent = 'Orders Exec: ' + d.metrics.executed_orders + ' · Queued Jobs: ' + d.queue_pending_jobs + ' · Recent failures: ' + d.recent_failed_jobs + ' · All failures: ' + d.queue_failed_jobs;
                 const statusEl = document.getElementById('agentStatusBadge');
                 const schedEl = document.getElementById('agentSchedulerStatus');
@@ -1661,6 +1933,44 @@
         }
         document.addEventListener('visibilitychange', refreshAgentTelemetry);
         setInterval(refreshAgentTelemetry, pollSeconds * 1000);
+
+        window.addEventListener('resize', () => {
+            if (lwcChart && lwcContainer && lwcContainer.clientWidth > 0) {
+                lwcChart.applyOptions({ width: lwcContainer.clientWidth, height: lwcContainer.clientHeight || 340 });
+            }
+        });
+        window.addEventListener('st:theme-changed', () => {
+            if (currentPayload) {
+                renderCharts(currentPayload);
+            }
+        });
+
+        const eqSeries = @json($portfolioEquitySeries);
+        const eqCanvas = document.getElementById('portfolioEquityChart');
+        if (eqCanvas && window.Chart && Array.isArray(eqSeries) && eqSeries.length) {
+            new Chart(eqCanvas.getContext('2d'), {
+                type: 'line',
+                data: {
+                    labels: eqSeries.map(p => p.date),
+                    datasets: [{
+                        label: 'Virtual Equity (₹)',
+                        data: eqSeries.map(p => p.equity),
+                        borderColor: '#2563eb',
+                        backgroundColor: 'rgba(37, 99, 235, 0.12)',
+                        borderWidth: 2,
+                        tension: 0.2,
+                        fill: true,
+                        pointRadius: 3
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: { legend: { display: false } },
+                    scales: { x: { display: true, ticks: { maxTicksLimit: 6 } }, y: { ticks: { callback: v => '₹' + Number(v).toFixed(0) } } }
+                }
+            });
+        }
     })();
 </script>
 @endpush

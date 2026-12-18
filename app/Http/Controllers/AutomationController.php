@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\AutomationLog;
+use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\MarketData\MarketDataAccessService;
 use App\Services\MarketData\MarketDataService;
 use App\Services\Trading\AutomatedTradingService;
@@ -34,9 +35,12 @@ class AutomationController extends Controller
     public function logs(
         Request $request,
         VirtualPortfolioService $portfolioService,
+        ExchangeCalendarService $calendarService,
     ): View {
         $user = Auth::user();
-        $portfolio = $portfolioService->getOrCreateDefaultPortfolio($user);
+        $requestedId = $request->query('portfolio_id') !== null ? (int) $request->query('portfolio_id') : null;
+        $portfolio = $portfolioService->resolveForUser($user, $requestedId);
+        $portfolios = $portfolioService->getUserPortfolios($user);
 
         $query = AutomationLog::query()->with(['instrument', 'strategy', 'order', 'user']);
 
@@ -57,12 +61,22 @@ class AutomationController extends Controller
             $query->where('timeframe', (string) $request->query('timeframe'));
         }
 
+        if ($request->filled('execution_mode')) {
+            $query->where('execution_mode', strtoupper((string) $request->query('execution_mode')));
+        }
+
         $logs = $query->latest('id')->paginate(30)->withQueryString();
+        $clock = ($portfolio->data_mode === 'HISTORICAL_REPLAY' && $portfolio->replay_cursor_at !== null)
+            ? Carbon::createFromFormat('Y-m-d H:i:s', $portfolio->replay_cursor_at->format('Y-m-d H:i:s'), $calendarService->timezone())
+            : null;
+        $session = $calendarService->sessionDetails($clock);
 
         return view('automation.logs', [
             'portfolio' => $portfolio,
+            'portfolios' => $portfolios,
             'logs' => $logs,
             'showAll' => $showAll,
+            'session' => $session,
         ]);
     }
 
@@ -186,6 +200,16 @@ class AutomationController extends Controller
             timeframe: $timeframe,
             enforceScheduleGates: true,
         );
+
+        if (($stats['skipped_reason'] ?? null) === 'MARKET_CLOSED') {
+            return back()->with('status', sprintf(
+                'Scanner (%s) skipped entry loop (%s): %s Next scheduled session: %s.',
+                $timeframe,
+                $stats['session_status'] ?? 'MARKET_CLOSED',
+                $stats['message'] ?? 'Market closed.',
+                $stats['next_open_at'] ?? 'Unavailable'
+            ));
+        }
 
         return back()->with('status', sprintf(
             'Agent scan (%s): %d evaluated, %d executed, %d rejected/skipped, %d HOLD, %d SL exit(s), %d Target exit(s), %d Intraday square-off(s).',

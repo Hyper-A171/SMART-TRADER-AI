@@ -81,6 +81,8 @@ return [
     */
     'nse_calendar' => [
         'enforce_market_hours' => (bool) env('TRADING_ENFORCE_MARKET_HOURS', true),
+        'calendar_unavailable' => (bool) env('TRADING_CALENDAR_UNAVAILABLE', false),
+        'pre_open_time' => env('TRADING_NSE_PRE_OPEN_TIME', '09:00'),
         'open_time' => env('TRADING_NSE_OPEN_TIME', '09:15'),
         'close_time' => env('TRADING_NSE_CLOSE_TIME', '15:30'),
         'post_close_delay_minutes' => (int) env('TRADING_POST_CLOSE_DELAY_MINUTES', 10),

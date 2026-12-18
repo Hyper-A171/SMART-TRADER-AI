@@ -6,6 +6,7 @@ use App\Models\AutomationLog;
 use App\Models\Instrument;
 use App\Models\PaperPortfolio;
 use App\Models\TradingStrategy;
+use App\Services\MarketData\ExchangeCalendarService;
 use App\Services\Trading\AutomatedTradingService;
 use App\Services\Trading\AutomationControlService;
 use Carbon\Carbon;
@@ -54,8 +55,11 @@ class RunAutomatedStrategyJob implements ShouldBeUnique, ShouldQueue
         ];
     }
 
-    public function handle(AutomatedTradingService $automatedTrading, AutomationControlService $controlService): void
-    {
+    public function handle(
+        AutomatedTradingService $automatedTrading,
+        AutomationControlService $controlService,
+        ExchangeCalendarService $calendarService,
+    ): void {
         if (! $controlService->isEnvironmentRunnerEnabled()) {
             return;
         }
@@ -66,18 +70,39 @@ class RunAutomatedStrategyJob implements ShouldBeUnique, ShouldQueue
         }
 
         $portfolio = PaperPortfolio::query()->find($this->portfolioId);
-        $strategy = TradingStrategy::query()->find($this->strategyId);
-        $instrument = Instrument::query()->find($this->instrumentId);
-
-        if ($portfolio === null || $strategy === null || $instrument === null) {
-            return;
-        }
-
-        if ($portfolio->emergency_stop_active || ! $portfolio->is_active || ! $portfolio->is_paper_only) {
+        if ($portfolio === null || $portfolio->emergency_stop_active || ! $portfolio->is_active || ! $portfolio->is_paper_only) {
             return;
         }
 
         $asOf = $this->asOfIso !== null ? Carbon::parse($this->asOfIso) : null;
+        $clock = $asOf?->copy()->timezone($calendarService->timezone());
+        if ($clock === null && $portfolio->data_mode === 'HISTORICAL_REPLAY' && $portfolio->replay_cursor_at !== null) {
+            $clock = Carbon::createFromFormat('Y-m-d H:i:s', $portfolio->replay_cursor_at->format('Y-m-d H:i:s'), $calendarService->timezone());
+        }
+
+        if ($this->enforceScheduleGates) {
+            if (! $portfolio->automation_enabled) {
+                return;
+            }
+
+            $session = $calendarService->sessionDetails($clock);
+            $allowDailyPostCloseQueue = ($session['is_session_available'] ?? true)
+                && $this->timeframe === '1d'
+                && $calendarService->isDailySessionCompleted($clock);
+
+            if (! ($session['is_open'] ?? false) && ! $allowDailyPostCloseQueue) {
+                $automatedTrading->recordConsolidatedSessionSkip($portfolio, $this->timeframe, $session, $this->runUuid, $clock);
+
+                return;
+            }
+        }
+
+        $strategy = TradingStrategy::query()->find($this->strategyId);
+        $instrument = Instrument::query()->find($this->instrumentId);
+
+        if ($strategy === null || $instrument === null) {
+            return;
+        }
 
         $automatedTrading->evaluateAndExecute(
             portfolio: $portfolio,

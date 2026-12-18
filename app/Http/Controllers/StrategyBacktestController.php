@@ -257,6 +257,16 @@ class StrategyBacktestController extends Controller
         // Enforce emergency stop / pause / market session / data freshness consistently with autonomous scanner.
         $stats = $automatedTrading->scanPortfolio($portfolio, $timeframe, enforceScheduleGates: true);
 
+        if (($stats['skipped_reason'] ?? null) === 'MARKET_CLOSED') {
+            return redirect()->route('strategies.index')->with('status', sprintf(
+                'Automation scan (%s) skipped entry loop (%s): %s Next scheduled session: %s.',
+                $timeframe,
+                $stats['session_status'] ?? 'MARKET_CLOSED',
+                $stats['message'] ?? 'Market closed.',
+                $stats['next_open_at'] ?? 'Unavailable'
+            ));
+        }
+
         return redirect()->route('strategies.index')->with('status', sprintf(
             'Automation scan (%s) complete: %d evaluated, %d auto-order(s) executed, %d rejected/skipped, %d SL exit(s), %d Target exit(s), %d Limit fill(s), %d Square-off(s).',
             $timeframe,

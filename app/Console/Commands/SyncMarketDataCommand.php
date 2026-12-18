@@ -94,6 +94,19 @@ class SyncMarketDataCommand extends Command
         $startedCarbon = Carbon::now();
 
         try {
+            $istNow = $calendarService->nowIst();
+            $marketOpen = $calendarService->isMarketOpen($istNow);
+
+            if ($mode === 'quotes' && ! $this->option('force') && ! $marketOpen) {
+                $this->info('NSE session closed; quote polling skipped cleanly (no fabricated quotes or redundant writes).');
+                $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, 'COMPLETED', [
+                    'skipped_closed' => true,
+                    'session_time_ist' => $istNow->format('d M Y, H:i:s \I\S\T'),
+                ]);
+
+                return self::SUCCESS;
+            }
+
             if ($mode === 'quotes') {
                 $livePortfolios = PaperPortfolio::query()->select('id')
                     ->where('is_active', true)
@@ -159,15 +172,7 @@ class SyncMarketDataCommand extends Command
                 return self::SUCCESS;
             }
 
-            $istNow = $calendarService->nowIst();
             if ($mode === 'quotes') {
-                if (! $this->option('force') && ! $calendarService->isMarketOpen($istNow)) {
-                    $this->info('NSE session closed; quote polling skipped cleanly (no fabricated quotes).');
-                    $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, 'COMPLETED', ['skipped_closed' => true, 'session_time_ist' => $istNow->format('d M Y, H:i:s \I\S\T')]);
-
-                    return self::SUCCESS;
-                }
-
                 $run = $ingestionService->syncMarketQuotes($connection, $watchlist);
                 $this->handleRateLimitCooldown($connection, $run->status);
                 $this->recordSyncHeartbeat($mode, $timeframe, $started, $startedCarbon, $run->status, [
@@ -186,10 +191,19 @@ class SyncMarketDataCommand extends Command
                     $to = $istNow->copy()->subDay()->endOfDay();
                 }
 
+                $latestTradingSessionDate = null;
+                if ($timeframe === '15m' && ! $this->option('force') && ! $marketOpen) {
+                    $latestTradingSessionDate = $calendarService->latestCompletedDailyDate($istNow)
+                        ?? ($calendarService->isTradingDay($istNow) && $istNow->format('H:i') >= (string) config('trading.nse_calendar.close_time', '15:30')
+                            ? $istNow->toDateString()
+                            : null);
+                }
+
                 $upsertedTotal = 0;
                 $rejectedTotal = 0;
                 $backfilledSymbols = 0;
                 $failedSymbols = 0;
+                $skippedClosedSymbols = 0;
                 $rateLimited = false;
 
                 foreach ($watchlist as $inst) {
@@ -199,6 +213,30 @@ class SyncMarketDataCommand extends Command
                         ->where('is_demo', false)
                         ->where('is_completed', true)
                         ->count();
+
+                    // Outside NSE hours, skip redundant 15m API calls when initial backfill is complete and post-close sync is already recorded.
+                    if (
+                        $timeframe === '15m'
+                        && ! $this->option('force')
+                        && ! $marketOpen
+                        && $completedCount >= 35
+                        && $latestTradingSessionDate !== null
+                    ) {
+                        $latestCandleDate = MarketCandle::query()
+                            ->where('instrument_id', $inst->id)
+                            ->where('timeframe', '15m')
+                            ->where('is_demo', false)
+                            ->where('is_completed', true)
+                            ->max('candle_time');
+
+                        $closedSyncKey = sprintf('md:15m_closed_synced:%d:%s', $inst->id, $latestTradingSessionDate);
+                        $hasLatestSessionBar = $latestCandleDate !== null && substr((string) $latestCandleDate, 0, 10) >= $latestTradingSessionDate;
+                        if ($hasLatestSessionBar || Cache::has($closedSyncKey)) {
+                            $skippedClosedSymbols++;
+
+                            continue;
+                        }
+                    }
 
                     // Automatic initial historical backfill for newly mapped/missing watchlist instruments.
                     $lookbackDays = $completedCount < 35
@@ -213,6 +251,15 @@ class SyncMarketDataCommand extends Command
                     $upsertedTotal += $run->records_upserted;
                     $rejectedTotal += $run->records_rejected;
 
+                    if (
+                        $timeframe === '15m'
+                        && ! $marketOpen
+                        && $latestTradingSessionDate !== null
+                        && in_array($run->status, ['COMPLETED', 'OK'], true)
+                    ) {
+                        Cache::put(sprintf('md:15m_closed_synced:%d:%s', $inst->id, $latestTradingSessionDate), true, now()->addDays(5));
+                    }
+
                     if (in_array($run->status, ['FAILED', 'PARTIAL'], true)) {
                         $failedSymbols++;
                     }
@@ -224,6 +271,7 @@ class SyncMarketDataCommand extends Command
                             'upserted' => $upsertedTotal,
                             'rejected' => $rejectedTotal,
                             'failed_symbols' => $failedSymbols,
+                            'skipped_closed_symbols' => $skippedClosedSymbols,
                         ]);
                         $this->warn('Rate limit reached during incremental candle sync; backing off cleanly.');
                         break;
@@ -243,14 +291,16 @@ class SyncMarketDataCommand extends Command
                         'rejected' => $rejectedTotal,
                         'failed_symbols' => $failedSymbols,
                         'initial_backfills' => $backfilledSymbols,
+                        'skipped_closed_symbols' => $skippedClosedSymbols,
                         'instruments' => $totalCount,
                     ]);
                     $this->info(sprintf(
-                        'Incremental %s candle sync %s: %d candle(s) upserted across %d stock(s) (%d symbol failures/partial).',
+                        'Incremental %s candle sync %s: %d candle(s) upserted across %d stock(s) (%d skipped closed, %d symbol failures/partial).',
                         $timeframe,
                         strtolower($heartbeatStatus),
                         $upsertedTotal,
                         $totalCount,
+                        $skippedClosedSymbols,
                         $failedSymbols
                     ));
                 }

@@ -3,6 +3,7 @@
 namespace App\Services\MarketData;
 
 use Carbon\Carbon;
+use Throwable;
 
 class ExchangeCalendarService
 {
@@ -40,142 +41,220 @@ class ExchangeCalendarService
     public function nowIst(?Carbon $at = null): Carbon
     {
         $tz = $this->timezone();
+        if (! $this->isValidTimezone($tz)) {
+            $tz = 'Asia/Kolkata';
+        }
 
         return $at !== null ? $at->copy()->timezone($tz) : Carbon::now($tz);
     }
 
     /**
-     * Inspect current NSE session status, handling weekends, holidays, exceptional sessions,
-     * intraday entry cutoffs (15:00 IST), and square-off windows (15:15-15:30 IST).
+     * Inspect current NSE session status, handling pre-open, open trading, square-off windows,
+     * post-close, overnight closed, weekends, holidays, exceptional sessions, and fail-safe unavailability.
      *
      * @return array{
      *     status: string,
+     *     session_phase: string,
      *     is_open: bool,
+     *     is_pre_open: bool,
      *     is_holiday: bool,
      *     is_weekend: bool,
      *     is_exceptional_session: bool,
+     *     is_session_available: bool,
      *     allow_new_intraday: bool,
      *     is_square_off_window: bool,
      *     reason: string,
      *     ist_time: string,
      *     open_time: string,
      *     close_time: string,
-     *     next_open_at: string
+     *     pre_open_time: string,
+     *     next_open_at: string,
+     *     next_open_iso: ?string,
+     *     next_open_display: string,
+     *     next_session_label: string
      * }
      */
     public function sessionDetails(?Carbon $at = null): array
     {
-        $ist = $this->nowIst($at);
-        $dateKey = $ist->format('Y-m-d');
-        $hhmm = $ist->format('H:i');
-
-        $enforce = (bool) config('trading.nse_calendar.enforce_market_hours', true);
-        $holidays = (array) config('trading.nse_calendar.holidays', []);
-        $exceptional = (array) config('trading.nse_calendar.exceptional_sessions', []);
-
+        $tz = $this->timezone();
+        $defaultPreOpen = (string) config('trading.nse_calendar.pre_open_time', '09:00');
         $defaultOpen = (string) config('trading.nse_calendar.open_time', '09:15');
         $defaultClose = (string) config('trading.nse_calendar.close_time', '15:30');
         $defaultNoNewEntry = (string) config('trading.nse_calendar.intraday_no_new_entry_after', '15:00');
         $defaultSquareOff = (string) config('trading.nse_calendar.intraday_square_off_at', '15:15');
 
-        $isExceptional = array_key_exists($dateKey, $exceptional) && is_array($exceptional[$dateKey]);
-        $sessionCfg = $isExceptional ? $exceptional[$dateKey] : [];
-
-        $openTime = (string) ($sessionCfg['open'] ?? $defaultOpen);
-        $closeTime = (string) ($sessionCfg['close'] ?? $defaultClose);
-        $noNewEntryTime = (string) ($sessionCfg['no_new_entry'] ?? $defaultNoNewEntry);
-        $squareOffTime = (string) ($sessionCfg['square_off'] ?? $defaultSquareOff);
-
-        $isHoliday = ! $isExceptional && array_key_exists($dateKey, $holidays);
-        $isWeekend = ! $isExceptional && $ist->isWeekend();
-
-        $nextOpen = $this->findNextOpenAt($ist);
-
-        if ($isHoliday) {
-            $holidayName = (string) $holidays[$dateKey];
-
-            return [
-                'status' => 'MARKET_CLOSED',
-                'is_open' => false,
-                'is_holiday' => true,
-                'is_weekend' => false,
-                'is_exceptional_session' => false,
-                'allow_new_intraday' => false,
-                'is_square_off_window' => false,
-                'reason' => sprintf('NSE closed for exchange holiday: %s (%s).', $holidayName, $dateKey),
-                'ist_time' => $ist->format('Y-m-d H:i:s T'),
-                'open_time' => $openTime,
-                'close_time' => $closeTime,
-                'next_open_at' => $nextOpen->format('Y-m-d H:i:s T'),
-            ];
+        if ((bool) config('trading.nse_calendar.calendar_unavailable', false) || ! $this->isValidTimezone($tz)) {
+            return $this->unavailableSessionPayload($at, $defaultOpen, $defaultClose, $defaultPreOpen);
         }
 
-        if ($isWeekend) {
+        try {
+            $ist = $this->nowIst($at);
+            $dateKey = $ist->format('Y-m-d');
+            $hhmm = $ist->format('H:i');
+
+            $enforce = (bool) config('trading.nse_calendar.enforce_market_hours', true);
+            $holidays = (array) config('trading.nse_calendar.holidays', []);
+            $exceptional = (array) config('trading.nse_calendar.exceptional_sessions', []);
+
+            $isExceptional = array_key_exists($dateKey, $exceptional) && is_array($exceptional[$dateKey]);
+            $sessionCfg = $isExceptional ? $exceptional[$dateKey] : [];
+
+            $openTime = (string) ($sessionCfg['open'] ?? $defaultOpen);
+            $closeTime = (string) ($sessionCfg['close'] ?? $defaultClose);
+            $noNewEntryTime = (string) ($sessionCfg['no_new_entry'] ?? $defaultNoNewEntry);
+            $squareOffTime = (string) ($sessionCfg['square_off'] ?? $defaultSquareOff);
+            $preOpenTime = $isExceptional
+                ? (string) ($sessionCfg['pre_open'] ?? $this->derivePreOpenTime($openTime))
+                : $defaultPreOpen;
+
+            if (
+                $this->parseTime($openTime) === null
+                || $this->parseTime($closeTime) === null
+                || $this->parseTime($preOpenTime) === null
+                || $this->parseTime($noNewEntryTime) === null
+                || $this->parseTime($squareOffTime) === null
+                || $openTime >= $closeTime
+            ) {
+                return $this->unavailableSessionPayload($at, $openTime, $closeTime, $preOpenTime);
+            }
+
+            $isHoliday = ! $isExceptional && array_key_exists($dateKey, $holidays);
+            $isWeekend = ! $isExceptional && $ist->isWeekend();
+
+            $nextSession = $this->findNextOpenSession($ist);
+            $nextOpen = $nextSession['open_at'];
+            $nextOpenAt = $nextOpen->format('Y-m-d H:i:s T');
+            $nextOpenIso = $nextOpen->toIso8601String();
+            $nextOpenDisplay = $nextOpen->format('d M Y, H:i T');
+            $nextSessionLabel = $nextSession['label'];
+
+            if ($isHoliday) {
+                $holidayName = (string) $holidays[$dateKey];
+
+                return [
+                    'status' => 'MARKET_CLOSED',
+                    'session_phase' => 'HOLIDAY',
+                    'is_open' => false,
+                    'is_pre_open' => false,
+                    'is_holiday' => true,
+                    'is_weekend' => false,
+                    'is_exceptional_session' => false,
+                    'is_session_available' => true,
+                    'allow_new_intraday' => false,
+                    'is_square_off_window' => false,
+                    'reason' => sprintf('NSE closed for exchange holiday: %s (%s). Next session: %s.', $holidayName, $dateKey, $nextOpenDisplay),
+                    'ist_time' => $ist->format('Y-m-d H:i:s T'),
+                    'open_time' => $openTime,
+                    'close_time' => $closeTime,
+                    'pre_open_time' => $preOpenTime,
+                    'next_open_at' => $nextOpenAt,
+                    'next_open_iso' => $nextOpenIso,
+                    'next_open_display' => $nextOpenDisplay,
+                    'next_session_label' => $nextSessionLabel,
+                ];
+            }
+
+            if ($isWeekend) {
+                return [
+                    'status' => 'MARKET_CLOSED',
+                    'session_phase' => 'WEEKEND',
+                    'is_open' => false,
+                    'is_pre_open' => false,
+                    'is_holiday' => false,
+                    'is_weekend' => true,
+                    'is_exceptional_session' => false,
+                    'is_session_available' => true,
+                    'allow_new_intraday' => false,
+                    'is_square_off_window' => false,
+                    'reason' => sprintf('NSE closed on weekend (%s). Next session: %s.', $ist->format('l'), $nextOpenDisplay),
+                    'ist_time' => $ist->format('Y-m-d H:i:s T'),
+                    'open_time' => $openTime,
+                    'close_time' => $closeTime,
+                    'pre_open_time' => $preOpenTime,
+                    'next_open_at' => $nextOpenAt,
+                    'next_open_iso' => $nextOpenIso,
+                    'next_open_display' => $nextOpenDisplay,
+                    'next_session_label' => $nextSessionLabel,
+                ];
+            }
+
+            $withinHours = $hhmm >= $openTime && $hhmm < $closeTime;
+            $isOpen = ! $enforce || $withinHours;
+
+            if (! $isOpen) {
+                $isPreOpen = $hhmm >= $preOpenTime && $hhmm < $openTime;
+                $phase = match (true) {
+                    $isPreOpen => 'PRE_OPEN',
+                    $hhmm < $preOpenTime => 'OVERNIGHT_CLOSED',
+                    default => 'POST_CLOSE',
+                };
+                $status = $isPreOpen ? 'PRE_OPEN' : 'MARKET_CLOSED';
+                $reason = $isPreOpen
+                    ? sprintf('NSE pre-open session (%s-%s IST); regular trading opens at %s IST.', $preOpenTime, $openTime, $openTime)
+                    : sprintf('NSE %s outside session hours (%s-%s IST). Next session: %s.', $phase, $openTime, $closeTime, $nextOpenDisplay);
+
+                return [
+                    'status' => $status,
+                    'session_phase' => $phase,
+                    'is_open' => false,
+                    'is_pre_open' => $isPreOpen,
+                    'is_holiday' => false,
+                    'is_weekend' => false,
+                    'is_exceptional_session' => $isExceptional,
+                    'is_session_available' => true,
+                    'allow_new_intraday' => false,
+                    'is_square_off_window' => false,
+                    'reason' => $reason,
+                    'ist_time' => $ist->format('Y-m-d H:i:s T'),
+                    'open_time' => $openTime,
+                    'close_time' => $closeTime,
+                    'pre_open_time' => $preOpenTime,
+                    'next_open_at' => $nextOpenAt,
+                    'next_open_iso' => $nextOpenIso,
+                    'next_open_display' => $nextOpenDisplay,
+                    'next_session_label' => $nextSessionLabel,
+                ];
+            }
+
+            $allowNewIntraday = ! $enforce || ($hhmm < $noNewEntryTime);
+            $isSquareOffWindow = $withinHours && $hhmm >= $squareOffTime && $hhmm < $closeTime;
+
+            $label = $isExceptional
+                ? sprintf('Exceptional NSE session open (%s: %s-%s IST).', (string) ($sessionCfg['label'] ?? 'Special Session'), $openTime, $closeTime)
+                : sprintf('NSE market open (%s-%s IST).', $openTime, $closeTime);
+
+            if ($isSquareOffWindow) {
+                $label .= sprintf(' Intraday automatic square-off window active (>= %s IST).', $squareOffTime);
+            } elseif (! $allowNewIntraday) {
+                $label .= sprintf(' New intraday entries paused (>= %s IST).', $noNewEntryTime);
+            }
+
             return [
-                'status' => 'MARKET_CLOSED',
-                'is_open' => false,
-                'is_holiday' => false,
-                'is_weekend' => true,
-                'is_exceptional_session' => false,
-                'allow_new_intraday' => false,
-                'is_square_off_window' => false,
-                'reason' => sprintf('NSE closed on weekend (%s).', $ist->format('l')),
-                'ist_time' => $ist->format('Y-m-d H:i:s T'),
-                'open_time' => $openTime,
-                'close_time' => $closeTime,
-                'next_open_at' => $nextOpen->format('Y-m-d H:i:s T'),
-            ];
-        }
-
-        $withinHours = $hhmm >= $openTime && $hhmm < $closeTime;
-        $isOpen = ! $enforce || $withinHours;
-
-        if (! $isOpen) {
-            $phase = $hhmm < $openTime ? 'PRE_OPEN' : 'POST_CLOSE';
-
-            return [
-                'status' => 'MARKET_CLOSED',
-                'is_open' => false,
+                'status' => $isSquareOffWindow ? 'SQUARE_OFF_WINDOW' : 'OPEN',
+                'session_phase' => $isSquareOffWindow
+                    ? 'SQUARE_OFF_WINDOW'
+                    : ($allowNewIntraday ? 'CONTINUOUS_TRADING' : 'NO_NEW_INTRADAY_ENTRY'),
+                'is_open' => true,
+                'is_pre_open' => false,
                 'is_holiday' => false,
                 'is_weekend' => false,
                 'is_exceptional_session' => $isExceptional,
-                'allow_new_intraday' => false,
-                'is_square_off_window' => false,
-                'reason' => sprintf('NSE %s outside session hours (%s-%s IST).', $phase, $openTime, $closeTime),
+                'is_session_available' => true,
+                'allow_new_intraday' => $allowNewIntraday,
+                'is_square_off_window' => $isSquareOffWindow,
+                'reason' => $label,
                 'ist_time' => $ist->format('Y-m-d H:i:s T'),
                 'open_time' => $openTime,
                 'close_time' => $closeTime,
-                'next_open_at' => $nextOpen->format('Y-m-d H:i:s T'),
+                'pre_open_time' => $preOpenTime,
+                'next_open_at' => $nextOpenAt,
+                'next_open_iso' => $nextOpenIso,
+                'next_open_display' => $nextOpenDisplay,
+                'next_session_label' => $nextSessionLabel,
             ];
+        } catch (Throwable) {
+            return $this->unavailableSessionPayload($at, $defaultOpen, $defaultClose, $defaultPreOpen);
         }
-
-        $allowNewIntraday = ! $enforce || ($hhmm < $noNewEntryTime);
-        $isSquareOffWindow = $withinHours && $hhmm >= $squareOffTime && $hhmm < $closeTime;
-
-        $label = $isExceptional
-            ? sprintf('Exceptional NSE session open (%s: %s-%s IST).', (string) ($sessionCfg['label'] ?? 'Special Session'), $openTime, $closeTime)
-            : sprintf('NSE market open (%s-%s IST).', $openTime, $closeTime);
-
-        if ($isSquareOffWindow) {
-            $label .= sprintf(' Intraday automatic square-off window active (>= %s IST).', $squareOffTime);
-        } elseif (! $allowNewIntraday) {
-            $label .= sprintf(' New intraday entries paused (>= %s IST).', $noNewEntryTime);
-        }
-
-        return [
-            'status' => $isSquareOffWindow ? 'SQUARE_OFF_WINDOW' : 'OPEN',
-            'is_open' => true,
-            'is_holiday' => false,
-            'is_weekend' => false,
-            'is_exceptional_session' => $isExceptional,
-            'allow_new_intraday' => $allowNewIntraday,
-            'is_square_off_window' => $isSquareOffWindow,
-            'reason' => $label,
-            'ist_time' => $ist->format('Y-m-d H:i:s T'),
-            'open_time' => $openTime,
-            'close_time' => $closeTime,
-            'next_open_at' => $nextOpen->format('Y-m-d H:i:s T'),
-        ];
     }
 
     public function latestCompletedDailyDate(Carbon $asOf): ?string
@@ -196,6 +275,11 @@ class ExchangeCalendarService
         return $this->sessionDetails($at)['is_open'];
     }
 
+    public function isPreOpen(?Carbon $at = null): bool
+    {
+        return $this->sessionDetails($at)['is_pre_open'];
+    }
+
     public function isNewIntradayEntryAllowed(?Carbon $at = null): bool
     {
         $details = $this->sessionDetails($at);
@@ -213,7 +297,7 @@ class ExchangeCalendarService
         $ist = $this->nowIst($at);
         $dateKey = $ist->format('Y-m-d');
         $exceptional = (array) config('trading.nse_calendar.exceptional_sessions', []);
-        if (array_key_exists($dateKey, $exceptional)) {
+        if (array_key_exists($dateKey, $exceptional) && is_array($exceptional[$dateKey])) {
             return true;
         }
 
@@ -239,7 +323,11 @@ class ExchangeCalendarService
         $exceptional = (array) config('trading.nse_calendar.exceptional_sessions', []);
         $defaultClose = (string) config('trading.nse_calendar.close_time', '15:30');
         $closeTime = (string) ($exceptional[$dateKey]['close'] ?? $defaultClose);
-        [$closeHour, $closeMinute] = array_map('intval', explode(':', $closeTime));
+        $parsedClose = $this->parseTime($closeTime);
+        if ($parsedClose === null) {
+            return false;
+        }
+        [$closeHour, $closeMinute] = $parsedClose;
 
         $delayMinutes = max(0, (int) config('trading.nse_calendar.post_close_delay_minutes', 10));
         $readyAt = $ist->copy()->setTime($closeHour, $closeMinute, 0)->addMinutes($delayMinutes);
@@ -300,26 +388,62 @@ class ExchangeCalendarService
     public function nextTradingSessionClose(?Carbon $from = null): Carbon
     {
         $ist = $this->nowIst($from);
-        $nextOpen = $this->findNextOpenAt($ist);
-        $dateKey = $nextOpen->format('Y-m-d');
-        $exceptional = (array) config('trading.nse_calendar.exceptional_sessions', []);
-        $defaultClose = (string) config('trading.nse_calendar.close_time', '15:30');
-        $closeTime = (string) ($exceptional[$dateKey]['close'] ?? $defaultClose);
-        [$hour, $minute] = array_map('intval', explode(':', $closeTime));
+        $next = $this->findNextOpenSession($ist);
 
-        return $nextOpen->copy()->setTime($hour, $minute, 0);
+        return $next['close_at'];
     }
 
-    private function findNextOpenAt(Carbon $ist): Carbon
+    /**
+     * Compute the next eligible scanner execution timestamp aligned with NSE trading sessions.
+     */
+    public function nextEligibleScannerRunAt(?Carbon $at = null, string $timeframe = '15m'): ?Carbon
+    {
+        $details = $this->sessionDetails($at);
+        if (! ($details['is_session_available'] ?? false)) {
+            return null;
+        }
+
+        $ist = $this->nowIst($at);
+        if ($timeframe === '1d') {
+            $dailyScanTime = (string) config('trading.automation.daily_scan_time_ist', '15:40');
+            $parsedDaily = $this->parseTime($dailyScanTime) ?? [15, 42];
+            $candidate = $ist->copy()->setTime($parsedDaily[0], $parsedDaily[1], 0);
+            if ($this->isTradingDay($ist) && $ist->lt($candidate)) {
+                return $candidate;
+            }
+
+            $nextOpen = $this->findNextOpenSession($ist)['open_at'];
+
+            return $nextOpen->copy()->setTime($parsedDaily[0], $parsedDaily[1], 0);
+        }
+
+        if ($details['is_open']) {
+            return $this->nextQuarterHourCronTick($ist->copy()->addMinute());
+        }
+
+        if ($details['next_open_iso'] === null) {
+            return null;
+        }
+
+        $nextOpen = Carbon::parse($details['next_open_iso'])->timezone($ist->getTimezone());
+
+        return $this->nextQuarterHourCronTick($nextOpen);
+    }
+
+    /**
+     * @return array{open_at: Carbon, close_at: Carbon, label: string, is_exceptional: bool}
+     */
+    private function findNextOpenSession(Carbon $ist): array
     {
         $defaultOpen = (string) config('trading.nse_calendar.open_time', '09:15');
+        $defaultClose = (string) config('trading.nse_calendar.close_time', '15:30');
+        $exceptional = (array) config('trading.nse_calendar.exceptional_sessions', []);
+        $holidays = (array) config('trading.nse_calendar.holidays', []);
         $candidate = $ist->copy();
 
-        for ($offset = 0; $offset < 14; $offset++) {
+        for ($offset = 0; $offset < 31; $offset++) {
             $day = $candidate->copy()->addDays($offset);
             $dateKey = $day->format('Y-m-d');
-            $exceptional = (array) config('trading.nse_calendar.exceptional_sessions', []);
-            $holidays = (array) config('trading.nse_calendar.holidays', []);
 
             $isEx = array_key_exists($dateKey, $exceptional) && is_array($exceptional[$dateKey]);
             if (! $isEx && ($day->isWeekend() || array_key_exists($dateKey, $holidays))) {
@@ -327,14 +451,130 @@ class ExchangeCalendarService
             }
 
             $openTime = (string) ($exceptional[$dateKey]['open'] ?? $defaultOpen);
-            [$hour, $minute] = array_map('intval', explode(':', $openTime));
-            $openDt = $day->copy()->setTime($hour, $minute, 0);
+            $closeTime = (string) ($exceptional[$dateKey]['close'] ?? $defaultClose);
+            $parsedOpen = $this->parseTime($openTime);
+            $parsedClose = $this->parseTime($closeTime);
+            if ($parsedOpen === null || $parsedClose === null) {
+                continue;
+            }
+
+            $openDt = $day->copy()->setTime($parsedOpen[0], $parsedOpen[1], 0);
+            $closeDt = $day->copy()->setTime($parsedClose[0], $parsedClose[1], 0);
 
             if ($openDt->gt($ist)) {
-                return $openDt;
+                return [
+                    'open_at' => $openDt,
+                    'close_at' => $closeDt,
+                    'label' => $isEx
+                        ? (string) ($exceptional[$dateKey]['label'] ?? 'Special NSE Session')
+                        : 'Regular NSE Session',
+                    'is_exceptional' => $isEx,
+                ];
             }
         }
 
-        return $ist->copy()->addDay()->setTime(9, 15, 0);
+        $fallbackOpen = $ist->copy()->addDay()->setTime(9, 15, 0);
+
+        return [
+            'open_at' => $fallbackOpen,
+            'close_at' => $fallbackOpen->copy()->setTime(15, 30, 0),
+            'label' => 'Regular NSE Session',
+            'is_exceptional' => false,
+        ];
+    }
+
+    private function nextQuarterHourCronTick(Carbon $from): Carbon
+    {
+        $cursor = $from->copy()->second(0);
+        for ($m = 0; $m < 60; $m++) {
+            $minute = (int) $cursor->minute;
+            if (in_array($minute, [2, 17, 32, 47], true) && $cursor->gte($from)) {
+                return $cursor;
+            }
+            $cursor->addMinute();
+        }
+
+        return $from->copy()->addMinutes(15);
+    }
+
+    private function derivePreOpenTime(string $openTime): string
+    {
+        $parsed = $this->parseTime($openTime);
+        if ($parsed === null) {
+            return '09:00';
+        }
+
+        return Carbon::createFromTime($parsed[0], $parsed[1], 0, 'Asia/Kolkata')
+            ->subMinutes(15)
+            ->format('H:i');
+    }
+
+    /**
+     * @return array{0: int, 1: int}|null
+     */
+    private function parseTime(string $hhmm): ?array
+    {
+        if (preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d$/', $hhmm) !== 1) {
+            return null;
+        }
+
+        [$hour, $minute] = array_map('intval', explode(':', $hhmm));
+
+        return [$hour, $minute];
+    }
+
+    private function isValidTimezone(string $tz): bool
+    {
+        return $tz !== '' && in_array($tz, timezone_identifiers_list(), true);
+    }
+
+    /**
+     * @return array{
+     *     status: string,
+     *     session_phase: string,
+     *     is_open: bool,
+     *     is_pre_open: bool,
+     *     is_holiday: bool,
+     *     is_weekend: bool,
+     *     is_exceptional_session: bool,
+     *     is_session_available: bool,
+     *     allow_new_intraday: bool,
+     *     is_square_off_window: bool,
+     *     reason: string,
+     *     ist_time: string,
+     *     open_time: string,
+     *     close_time: string,
+     *     pre_open_time: string,
+     *     next_open_at: string,
+     *     next_open_iso: ?string,
+     *     next_open_display: string,
+     *     next_session_label: string
+     * }
+     */
+    private function unavailableSessionPayload(?Carbon $at, string $openTime, string $closeTime, string $preOpenTime): array
+    {
+        $safeIst = ($at !== null ? $at->copy() : Carbon::now('Asia/Kolkata'))->timezone('Asia/Kolkata');
+
+        return [
+            'status' => 'SESSION_UNAVAILABLE',
+            'session_phase' => 'UNAVAILABLE',
+            'is_open' => false,
+            'is_pre_open' => false,
+            'is_holiday' => false,
+            'is_weekend' => false,
+            'is_exceptional_session' => false,
+            'is_session_available' => false,
+            'allow_new_intraday' => false,
+            'is_square_off_window' => false,
+            'reason' => 'Market session information unavailable; new entry scanning paused fail-safely.',
+            'ist_time' => $safeIst->format('Y-m-d H:i:s T'),
+            'open_time' => $openTime,
+            'close_time' => $closeTime,
+            'pre_open_time' => $preOpenTime,
+            'next_open_at' => 'Unavailable',
+            'next_open_iso' => null,
+            'next_open_display' => 'Unavailable',
+            'next_session_label' => 'Session Unavailable',
+        ];
     }
 }

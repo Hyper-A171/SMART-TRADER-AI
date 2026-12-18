@@ -535,6 +535,8 @@ class AutomationControlService
             $portfolio->automation_paused => 'PAUSED',
             ! $portfolio->automation_enabled => 'AUTOMATION_OFF',
             $strategyCount === 0 => 'NO_ENABLED_STRATEGY',
+            ! ($session['is_session_available'] ?? true) => 'SESSION_UNAVAILABLE',
+            ($session['status'] ?? '') === 'PRE_OPEN' => 'PRE_OPEN',
             ! $session['is_open'] => 'MARKET_CLOSED',
             in_array($schedulerStatus, ['UNVERIFIED', 'STALE', 'ERROR', 'FAILED'], true) => 'SCHEDULER_'.$schedulerStatus,
             $workerStatus !== 'READY' => 'WORKER_'.$workerStatus,
@@ -557,6 +559,11 @@ class AutomationControlService
         $monitor = app(PositionMonitoringStateService::class);
         $quotes = $monitor->quoteSnapshot($portfolio);
 
+        $nextEligibleScan = $this->calendarService->nextEligibleScannerRunAt($clock);
+        $nextScanAtIso = ($session['is_open'] ?? false)
+            ? ($scannerBeat?->next_due_at?->toIso8601String() ?? $schedulerBeat?->next_due_at?->toIso8601String())
+            : ($nextEligibleScan?->toIso8601String() ?? $scannerBeat?->next_due_at?->toIso8601String());
+
         return [
             'snapshot_at' => now()->utc()->toIso8601String(),
             'quotes' => $quotes,
@@ -575,13 +582,17 @@ class AutomationControlService
             'data_source' => $dataSource,
             'replay_cursor_at' => $portfolio->replay_cursor_at?->format('Y-m-d H:i:s'),
             'session' => $session,
+            'next_session_at' => $session['next_open_at'] ?? null,
+            'next_session_display' => $session['next_open_display'] ?? null,
+            'next_session_label' => $session['next_session_label'] ?? null,
+            'next_eligible_scan_at' => $nextEligibleScan?->toIso8601String(),
             'position_monitoring' => $monitor->snapshot($portfolio, $quotes),
             'monitoring_history_available' => $portfolio->data_mode !== 'LIVE_MARKET_PAPER'
                 || app(PositionMonitoringStateService::class)->historyAvailable(),
             'scheduler_status' => $schedulerStatus,
             'last_heartbeat_at' => $schedulerBeat?->last_finished_at?->toIso8601String(),
             'last_scan_at' => $scannerBeat?->last_finished_at?->toIso8601String(),
-            'next_scan_at' => $scannerBeat?->next_due_at?->toIso8601String() ?? $schedulerBeat?->next_due_at?->toIso8601String(),
+            'next_scan_at' => $nextScanAtIso,
             'queue_pending_jobs' => $pendingJobs,
             'queue_failed_jobs' => $failedJobs,
             'recent_failed_jobs' => $recentFailures,

@@ -3,14 +3,35 @@
 @section('title', 'Autonomous Agent Logs & Decision Intelligence')
 
 @section('content')
+@php
+    $sessionStatus = $session['status'] ?? 'MARKET_CLOSED';
+    $sessionBadge = match ($sessionStatus) {
+        'OPEN' => 'bg-success',
+        'SQUARE_OFF_WINDOW', 'PRE_OPEN' => 'bg-info text-dark',
+        'SESSION_UNAVAILABLE' => 'bg-danger',
+        default => 'bg-secondary',
+    };
+@endphp
+
 <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
     <div>
         <h3 class="fw-bold mb-0">Autonomous Scanner &amp; Execution Logs</h3>
         <div class="text-muted small">
-            Portfolio-scoped mathematical decision logs, risk/charge checks, and execution audits.
+            Portfolio-scoped mathematical decision logs, consolidated market-session gates, risk/charge checks, and execution audits.
         </div>
     </div>
-    <div class="d-flex gap-2">
+    <div class="d-flex flex-wrap gap-2 align-items-center">
+        @if (isset($portfolios) && $portfolios->count() > 1 && ! $showAll)
+            <form method="GET" action="{{ route('automation.logs') }}" class="d-inline-flex align-items-center gap-1">
+                <select name="portfolio_id" class="form-select form-select-sm" style="width: auto;" aria-label="Select Portfolio" onchange="this.form.submit()">
+                    @foreach ($portfolios as $pOption)
+                        <option value="{{ $pOption->id }}" @selected($portfolio->id === $pOption->id)>
+                            #{{ $pOption->id }} {{ $pOption->name }} ({{ $pOption->data_mode ?: 'DEMO' }})
+                        </option>
+                    @endforeach
+                </select>
+            </form>
+        @endif
         <a href="{{ route('dashboard') }}" class="btn btn-outline-secondary btn-sm">Back to Dashboard</a>
         @if (Auth::user()?->isAdmin())
             <a href="{{ route('automation.logs', $showAll ? [] : ['scope' => 'all']) }}" class="btn btn-outline-dark btn-sm">
@@ -20,32 +41,75 @@
     </div>
 </div>
 
+{{-- Market Session & Log Optimization Status Card --}}
+<div class="row g-3 mb-4 small">
+    <div class="col-md-4">
+        <div class="kpi-card p-3 h-100">
+            <div class="kpi-label">Exchange Session Status</div>
+            <div class="d-flex align-items-center gap-2 mt-1">
+                <span class="badge {{ $sessionBadge }}">{{ $sessionStatus }}</span>
+                <span class="text-muted mono">{{ $session['ist_time'] ?? '—' }}</span>
+            </div>
+            <div class="text-muted mt-2">{{ $session['reason'] ?? 'Market session telemetry active.' }}</div>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="kpi-card p-3 h-100">
+            <div class="kpi-label">Next Scheduled Trading Session</div>
+            <div class="fw-bold mono fs-6 mt-1">{{ $session['next_open_display'] ?? $session['next_open_at'] ?? '—' }}</div>
+            <div class="text-muted mt-1">{{ $session['next_session_label'] ?? 'Regular NSE Session' }} ({{ $session['open_time'] ?? '09:15' }}–{{ $session['close_time'] ?? '15:30' }} IST)</div>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="kpi-card p-3 h-100">
+            <div class="kpi-label">Active Scope &amp; Deduplication</div>
+            <div class="fw-bold mt-1">
+                {{ $showAll ? 'All Portfolios (Admin Audit)' : '#'.$portfolio->id.' '.$portfolio->name.' ('.($portfolio->data_mode ?: 'DEMO').')' }}
+            </div>
+            <div class="text-muted mt-1">
+                Closed-session scans skip symbol/strategy loops and emit 1 consolidated session gate log per closed window while preserving historical audits.
+            </div>
+        </div>
+    </div>
+</div>
+
 <div class="card border-0 shadow-sm rounded-3 mb-4">
     <div class="card-body py-2">
         <form method="GET" action="{{ route('automation.logs') }}" class="row g-2 align-items-end small">
             @if ($showAll)
                 <input type="hidden" name="scope" value="all">
+            @elseif (request()->filled('portfolio_id'))
+                <input type="hidden" name="portfolio_id" value="{{ request('portfolio_id') }}">
             @endif
-            <div class="col-md-3">
-                <label class="form-label mb-1">Decision</label>
+            <div class="col-md-2">
+                <label class="form-label mb-1 fw-semibold">Decision</label>
                 <select name="decision" class="form-select form-select-sm">
                     <option value="">All Decisions</option>
-                    @foreach (['BUY', 'SELL', 'HOLD', 'REJECTED', 'NO_TRADE', 'EXIT', 'ERROR'] as $dec)
+                    @foreach (['BUY', 'SELL', 'HOLD', 'QUEUED_NEXT_SESSION', 'REJECTED', 'NO_TRADE', 'SKIPPED', 'EXIT', 'ERROR'] as $dec)
                         <option value="{{ $dec }}" @selected(request('decision') === $dec)>{{ $dec }}</option>
                     @endforeach
                 </select>
             </div>
             <div class="col-md-3">
-                <label class="form-label mb-1">Rejection / Exclusion Code</label>
+                <label class="form-label mb-1 fw-semibold">Rejection / Gate Code</label>
                 <select name="rejection_code" class="form-select form-select-sm">
                     <option value="">Any</option>
-                    @foreach (['INSUFFICIENT_CAPITAL', 'QUANTITY_ZERO', 'RISK_LIMIT_EXCEEDED', 'INSUFFICIENT_CANDLES', 'STALE_MARKET_DATA', 'STRATEGY_NOT_ELIGIBLE', 'MARKET_CLOSED', 'EMERGENCY_STOP', 'PAUSED'] as $code)
+                    @foreach (['MARKET_CLOSED', 'PRE_OPEN', 'SESSION_UNAVAILABLE', 'INSUFFICIENT_CAPITAL', 'QUANTITY_ZERO', 'RISK_LIMIT_EXCEEDED', 'INSUFFICIENT_CANDLES', 'STALE_MARKET_DATA', 'STRATEGY_NOT_ELIGIBLE', 'PROVIDER_DISCONNECTED', 'DATA_ENTITLEMENT_REQUIRED', 'EMERGENCY_STOP', 'PAUSED'] as $code)
                         <option value="{{ $code }}" @selected(request('rejection_code') === $code)>{{ $code }}</option>
                     @endforeach
                 </select>
             </div>
             <div class="col-md-2">
-                <label class="form-label mb-1">Timeframe</label>
+                <label class="form-label mb-1 fw-semibold">Mode</label>
+                <select name="execution_mode" class="form-select form-select-sm">
+                    <option value="">All Modes</option>
+                    @foreach (['LIVE_MARKET_PAPER', 'HISTORICAL_REPLAY', 'DEMO', 'MONITOR', 'SQUARE_OFF'] as $mode)
+                        <option value="{{ $mode }}" @selected(request('execution_mode') === $mode)>{{ $mode }}</option>
+                    @endforeach
+                </select>
+            </div>
+            <div class="col-md-2">
+                <label class="form-label mb-1 fw-semibold">Timeframe</label>
                 <select name="timeframe" class="form-select form-select-sm">
                     <option value="">All</option>
                     @foreach (['5m', '15m', '1h', '1d'] as $tf)
@@ -53,7 +117,7 @@
                     @endforeach
                 </select>
             </div>
-            <div class="col-md-4 d-flex gap-2">
+            <div class="col-md-3 d-flex gap-2">
                 <button type="submit" class="btn btn-primary btn-sm">Filter</button>
                 <a href="{{ route('automation.logs') }}" class="btn btn-outline-secondary btn-sm">Reset</a>
             </div>
@@ -71,7 +135,7 @@
                 <th>Symbol / TF</th>
                 <th>Strategy / Ver</th>
                 <th>Decision</th>
-                <th>Indicators Evaluated</th>
+                <th>Indicators / Session Context</th>
                 <th>Risk &amp; Charges</th>
                 <th>Explanation / Rejection</th>
             </tr>
@@ -81,13 +145,14 @@
                 @php
                     $badge = match ($log->decision) {
                         'BUY', 'EXIT' => 'bg-success',
-                        'SELL' => 'bg-primary',
-                        'HOLD' => 'bg-secondary',
+                        'SELL', 'QUEUED_NEXT_SESSION' => 'bg-primary',
+                        'HOLD', 'SKIPPED' => 'bg-secondary',
                         'REJECTED', 'NO_TRADE' => 'bg-warning text-dark',
                         'ERROR' => 'bg-danger',
                         default => 'bg-light text-dark border',
                     };
                     $ind = $log->indicators_json['indicators'] ?? [];
+                    $sessionCtx = $log->indicators_json['session_context'] ?? null;
                     $risk = $log->risk_json ?? [];
                 @endphp
                 <tr>
@@ -100,11 +165,11 @@
                         <div class="text-muted">{{ $log->data_source ?? '—' }}</div>
                     </td>
                     <td class="mono">
-                        <strong>{{ $log->instrument?->symbol ?? 'PORTFOLIO' }}</strong> / {{ $log->timeframe ?? '—' }}
+                        <strong>{{ $log->instrument?->symbol ?? ($sessionCtx ? 'SESSION_GATE' : 'PORTFOLIO') }}</strong> / {{ $log->timeframe ?? '—' }}
                     </td>
                     <td>
-                        <div>{{ $log->strategy?->code ?? '—' }}</div>
-                        <div class="text-muted mono">{{ $log->strategy_version ?? 'default' }}</div>
+                        <div>{{ $log->strategy?->code ?? ($sessionCtx ? 'Calendar Gate' : '—') }}</div>
+                        <div class="text-muted mono">{{ $log->strategy_version ?? ($sessionCtx ? 'consolidated' : 'default') }}</div>
                     </td>
                     <td>
                         <span class="badge {{ $badge }}">{{ $log->decision }}</span>
@@ -123,6 +188,9 @@
                             EMA: {{ isset($ind['ema_fast']) && $ind['ema_fast'] !== null ? number_format((float) $ind['ema_fast'], 1) : '—' }}/{{ isset($ind['ema_slow']) && $ind['ema_slow'] !== null ? number_format((float) $ind['ema_slow'], 1) : '—' }} |
                             VWAP: {{ isset($ind['vwap']) && $ind['vwap'] !== null ? number_format((float) $ind['vwap'], 1) : '—' }} |
                             ATR: {{ isset($ind['atr_14']) && $ind['atr_14'] !== null ? number_format((float) $ind['atr_14'], 2) : '—' }}
+                        @elseif (is_array($sessionCtx))
+                            <span class="badge bg-light text-dark border">{{ $sessionCtx['session_phase'] ?? 'CLOSED' }}</span><br>
+                            Next Open: <strong>{{ $sessionCtx['next_open_display'] ?? $sessionCtx['next_open_at'] ?? '—' }}</strong>
                         @else
                             —
                         @endif

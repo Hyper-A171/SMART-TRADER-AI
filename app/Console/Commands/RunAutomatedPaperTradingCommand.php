@@ -7,7 +7,10 @@ use App\Jobs\RunAutomatedStrategyJob;
 use App\Models\Instrument;
 use App\Models\PaperPortfolio;
 use App\Services\MarketData\ExchangeCalendarService;
+use App\Services\MarketData\MarketDataAccessService;
+use App\Services\MarketData\MarketDataHealthService;
 use App\Services\MarketData\MarketDataService;
+use App\Services\Trading\AutomatedTradingService;
 use App\Services\Trading\AutomationControlService;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
@@ -27,6 +30,9 @@ class RunAutomatedPaperTradingCommand extends Command
     public function handle(
         AutomationControlService $controlService,
         ExchangeCalendarService $calendarService,
+        AutomatedTradingService $automatedTrading,
+        MarketDataAccessService $accessService,
+        MarketDataHealthService $healthService,
     ): int {
         if (! $controlService->isPaperOnlyRuntimeValid()) {
             $this->error('Real trading is permanently disabled.');
@@ -88,9 +94,12 @@ class RunAutomatedPaperTradingCommand extends Command
             $strategiesByUser = [];
             $withoutStrategy = 0;
 
-            $instruments = Instrument::query()->active()->watchlist()->orderBy('id')->get();
+            $instruments = null;
             $useQueue = (bool) $this->option('queued');
             $dispatched = 0;
+            $skippedClosedPortfolios = 0;
+            $lastClosedSession = null;
+            $liveHealthSnapshot = null;
 
             foreach ($portfolios as $portfolio) {
                 $clock = ($portfolio->data_mode === 'HISTORICAL_REPLAY' && $portfolio->replay_cursor_at !== null)
@@ -109,10 +118,47 @@ class RunAutomatedPaperTradingCommand extends Command
                     continue;
                 }
 
+                $session = $calendarService->sessionDetails($clock);
+                $allowDailyPostCloseQueue = ($session['is_session_available'] ?? true)
+                    && $timeframe === '1d'
+                    && $calendarService->isDailySessionCompleted($clock);
+
+                if (! ($session['is_open'] ?? false) && ! $allowDailyPostCloseQueue) {
+                    $automatedTrading->recordConsolidatedSessionSkip($portfolio, $timeframe, $session, $runUuid, $clock);
+                    $skippedClosedPortfolios++;
+                    $lastClosedSession = $session;
+
+                    continue;
+                }
+
+                if (strtoupper((string) ($portfolio->data_mode ?: 'DEMO')) === 'LIVE_MARKET_PAPER') {
+                    $portfolio->loadMissing('user');
+                    if (! $accessService->isAuthorizedOwner($portfolio->user)) {
+                        $controlService->autoPausePortfolio($portfolio, $accessService->denialReason(), 'DATA_ENTITLEMENT_REQUIRED');
+
+                        continue;
+                    }
+
+                    $liveHealthSnapshot ??= $healthService->getHealthSnapshot();
+                    if (! ($liveHealthSnapshot['is_usable'] ?? false)) {
+                        $reason = sprintf(
+                            'Market data provider unavailable (%s); new LIVE_MARKET_PAPER entries auto-paused.',
+                            (string) ($liveHealthSnapshot['connection_status'] ?? 'NOT_CONNECTED')
+                        );
+                        $controlService->autoPausePortfolio($portfolio, $reason, 'PROVIDER_DISCONNECTED');
+
+                        continue;
+                    }
+                }
+
                 $strategies = $strategiesByUser[$portfolio->user_id] ??= $controlService->enabledScannerStrategies($portfolio->user_id);
                 if ($strategies === []) {
                     $withoutStrategy++;
+
+                    continue;
                 }
+
+                $instruments ??= Instrument::query()->active()->watchlist()->orderBy('id')->get();
 
                 foreach ($strategies as $strategy) {
                     foreach ($instruments as $instrument) {
@@ -142,13 +188,24 @@ class RunAutomatedPaperTradingCommand extends Command
                 }
             }
 
+            if ($dispatched === 0 && $skippedClosedPortfolios > 0) {
+                $nextEligible = $calendarService->nextEligibleScannerRunAt(null, $timeframe);
+                if ($nextEligible !== null) {
+                    $nextDueAt = $nextEligible->copy()->utc();
+                }
+            }
+
+            $instrumentCount = $instruments !== null ? $instruments->count() : 0;
             $summary = [
                 'run_uuid' => $runUuid,
                 'timeframe' => $timeframe,
                 'portfolios' => $portfolios->count(),
+                'skipped_closed_portfolios' => $skippedClosedPortfolios,
+                'session_status' => $lastClosedSession['status'] ?? null,
+                'next_session_at' => $lastClosedSession['next_open_at'] ?? null,
                 'evaluations_dispatched' => $dispatched,
                 'portfolios_without_enabled_strategy' => $withoutStrategy,
-                'instruments' => $instruments->count(),
+                'instruments' => $instrumentCount,
                 'queued' => $useQueue,
             ];
 
@@ -157,11 +214,12 @@ class RunAutomatedPaperTradingCommand extends Command
             $controlService->recordHeartbeatFinish('scheduler', 'OK', $duration, $summary, null, Carbon::now()->addMinute());
 
             $this->info(sprintf(
-                'Automation scan (%s) completed: %d portfolio(s), %d evaluation(s), %d watchlist stock(s).',
+                'Automation scan (%s) completed: %d portfolio(s), %d skipped (market closed), %d evaluation(s), %d watchlist stock(s).',
                 $timeframe,
                 $portfolios->count(),
+                $skippedClosedPortfolios,
                 $dispatched,
-                $instruments->count()
+                $instrumentCount
             ));
 
             return self::SUCCESS;

@@ -197,8 +197,19 @@
             </div>
         @endif
 
+        @if (!empty($predStats['calibration_bins']))
+            <div class="mb-3" style="height: 170px; position: relative;">
+                <canvas id="predictionCalibrationChart"></canvas>
+            </div>
+        @endif
+
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <span class="small fw-semibold text-muted">Recent Pre-Outcome Market Predictions</span>
+            <input type="search" class="form-control form-control-sm" style="max-width: 210px;" placeholder="Filter predictions..." aria-label="Filter market predictions" data-table-filter="#predictionsTable">
+        </div>
+
         <div class="table-responsive">
-            <table class="table table-sm table-hover align-middle mb-0 small">
+            <table class="table table-sm table-hover align-middle mb-0 small" id="predictionsTable">
                 <thead class="table-light">
                 <tr>
                     <th>Mode / Horizon</th>
@@ -845,3 +856,31 @@
     </div>
 </div>
 @endsection
+
+@push('scripts')
+@if (!empty($predStats['calibration_bins']))
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<script>
+    (function () {
+        const bins = @json($predStats['calibration_bins'] ?? []);
+        const canvas = document.getElementById('predictionCalibrationChart');
+        if (!canvas || !window.Chart || !bins.length) return;
+        new Chart(canvas.getContext('2d'), {
+            type: 'bar',
+            data: {
+                labels: bins.map(b => b.range),
+                datasets: [
+                    { label: 'Predicted Prob', data: bins.map(b => +(b.avg_predicted * 100).toFixed(1)), backgroundColor: 'rgba(37, 99, 235, 0.55)' },
+                    { label: 'Observed Frequency', data: bins.map(b => +(b.empirical_rate * 100).toFixed(1)), backgroundColor: 'rgba(16, 185, 129, 0.65)' }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                scales: { y: { beginAtZero: true, max: 100, ticks: { callback: v => v + '%' } } }
+            }
+        });
+    })();
+</script>
+@endif
+@endpush

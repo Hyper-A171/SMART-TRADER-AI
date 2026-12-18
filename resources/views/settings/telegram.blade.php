@@ -27,7 +27,10 @@
         <div class="small mb-2">
             Open your Telegram bot{{ $botUsername !== '' ? ' (@'.ltrim($botUsername, '@').')' : '' }} and send:
         </div>
-        <code class="d-block p-2 bg-dark text-white rounded small">/start {{ session('telegram_plain_token') }}</code>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <code class="d-block p-2 bg-dark text-white rounded small flex-grow-1 text-break" id="telegramLinkCommand">/start {{ session('telegram_plain_token') }}</code>
+            <button type="button" class="btn btn-sm btn-outline-dark" data-copy-target="#telegramLinkCommand">Copy</button>
+        </div>
         <div class="text-muted small mt-2">
             Valid for {{ $tokenTtlMinutes }} minutes. Single-use only. Your Telegram username alone is never trusted for authentication.
         </div>
